@@ -1,1109 +1,514 @@
-if not game:IsLoaded() then game.Loaded:Wait() end
-
-local SCRIPT_VERSION = 49
-
-local TeleportService = game:GetService("TeleportService")
-local teleportConnection
-
-pcall(function()
-    teleportConnection = game:GetService("Players").LocalPlayer.OnTeleport:Connect(function(state)
-        if state == Enum.TeleportState.Started then
-            print("[Evade Helper] Teleporting...")
-        end
-    end)
-end)
-
-local AllowedPlaceIds = {
-    [9872472334] = true,
-    [13839327834] = true,
-    [13772394567] = true,
-}
-
-local RUN_IN_ANY_GAME = true
-
-if not RUN_IN_ANY_GAME and not AllowedPlaceIds[game.PlaceId] then 
-    warn("[Evade Helper] Game not in allowed list. PlaceId:", game.PlaceId)
-    return 
-end
-
-local Players = game:GetService("Players")
-local UserInputService = game:GetService("UserInputService")
+--=====================================================================
+--  EVADE v8 — natural bhop + OP air strafe (fling-proof) + bounce + GUI
+--
+--  SPACE      hold = natural bhop chain (always on, vanilla physics)
+--             tap  = jump with OP air strafe
+--  LSHIFT     hold = bounce (speed keep + trimp)
+--  RIGHTCTRL  show/hide panel (drag title bar to move it)
+--=====================================================================
+local Players    = game:GetService("Players")
+local RepStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
-local Lighting = game:GetService("Lighting")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local VirtualUser = game:GetService("VirtualUser")
-local TweenService = game:GetService("TweenService")
+local UserInput  = game:GetService("UserInputService")
 
-local LocalPlayer = Players.LocalPlayer
-local PlayerGui = LocalPlayer:WaitForChild("PlayerGui", 10)
-local Workspace = workspace
+getgenv().AirStrafe = getgenv().AirStrafe or {}
+local cfg = getgenv().AirStrafe
+cfg.power           = cfg.power or 500
+cfg.enableBhopStat  = (cfg.enableBhopStat == nil) or cfg.enableBhopStat
+cfg.emoteSafe       = (cfg.emoteSafe == nil) or cfg.emoteSafe
+cfg.bhopEnabled     = (cfg.bhopEnabled == nil) or cfg.bhopEnabled
+cfg.bounceEnabled   = (cfg.bounceEnabled == nil) or cfg.bounceEnabled
+cfg.groundCheck     = cfg.groundCheck or 3.5
+cfg.hopLock         = cfg.hopLock or 0.05
+cfg.jumpYMin        = cfg.jumpYMin or 20 -- min upward speed at arc start = "real jump"
+cfg.bounceMinSpeed  = cfg.bounceMinSpeed or 140
+cfg.bounceHeight    = cfg.bounceHeight or 90
+cfg.trimpThreshold  = cfg.trimpThreshold or 69
+cfg.trimpMultiplier = cfg.trimpMultiplier or 5
+cfg.scale           = cfg.scale or 90
 
-local State = {
-    ExchangeUnlocked = false,
-}
+local lp = Players.LocalPlayer
 
-local Config = {
-    FOV = 120
-}
+if getgenv().EvadeAirStrafeHooked then
+	if type(getgenv().EvadeAirStrafeUnhook) == "function" then
+		getgenv().EvadeAirStrafeUnhook()
+	else
+		return warn("[v8] old version still hooked — rejoin, then run this")
+	end
+end
+getgenv().EvadeAirStrafeHooked = true
 
--- =====================
--- BHOP VARIABLES
--- =====================
-local BhopHold = false
-local bhopHoldActive = false
-local autoJumpType = "Simulation"
-local wallRunJumpEnabled = false
-local bhopConnection = nil
-local bhopLoaded = false
-local characterBhopConn = nil
-local Character = LocalPlayer.Character
-local currentSpeed = 0
-local GROUND_CHECK_DISTANCE = 3.5
-local MAX_SLOPE_ANGLE = 45
+local funcs
+do
+	local ok, err = pcall(function()
+		funcs = require(RepStorage:WaitForChild("Objects", 10)
+			:WaitForChild("Game", 10):WaitForChild("Character", 10)
+			:WaitForChild("Client", 10):WaitForChild("Movement", 10)
+			:WaitForChild("MoveFunction", 10):WaitForChild("Functions", 10))
+	end)
+	if not ok or type(funcs) ~= "table" or type(funcs.Air) ~= "function" then
+		getgenv().EvadeAirStrafeHooked = nil
+		return warn("[v8] movement module missing (game updated?) — " .. tostring(err))
+	end
+end
+local origAir = funcs.Air
 
-local accelerationMethod = "Acceleration"
-local accelerationValue = -0.5
-local autoAccelerationEnabled = false
-local maxAcceleration = 3
-local minAcceleration = -1
-local maxAutoAccelSpeed = 70
+local isEmoting, vanillaLogged = false, false
+local spaceHeld, shiftHeld = false, false
+local wasAir, hopLock, bounceLock = false, 0, 0
+local airPhase, arcBoostOk, jumpFlag = false, false, false
+local lastSpaceTap = 0
+local conns, panelConns = {}, {}
+local panelGui
+local curMover, curState, curData
+local scaleSamples, scale, scaleLocked = {}, cfg.scale, false
+local writeMode
 
--- =====================
--- SHARED RAYCAST PARAMS
--- =====================
-local sharedRayParams = RaycastParams.new()
-sharedRayParams.FilterType = Enum.RaycastFilterType.Blacklist
-sharedRayParams.IgnoreWater = true
-local rayBlacklist = {}
-local LastRayFilterUpdate = 0
-
-local function RebuildRayBlacklist()
-    local newBlacklist = {}
-    if Character then table.insert(newBlacklist, Character) end
-    for _, player in ipairs(Players:GetPlayers()) do
-        if player.Character and player.Character ~= Character then
-            table.insert(newBlacklist, player.Character)
-        end
-    end
-    rayBlacklist = newBlacklist
-    sharedRayParams.FilterDescendantsInstances = rayBlacklist
+--========== data-store writer (bounce momentum sync) ==========
+local function writeDataVel(data, v3)
+	if not data or writeMode == "none" then return end
+	if not writeMode then
+		local tries = {
+			{ "Set",     function() data:Set("Velocity", v3) end },
+			{ "Set+rep", function() data:Set("Velocity", v3, true) end },
+			{ "raw",     function() data.Data.Velocity = v3 end },
+			{ "Update",  function() data:Update("Velocity", v3) end },
+		}
+		for _, t in ipairs(tries) do
+			if pcall(t[2]) then
+				local ok, got = pcall(data.Get, data, "Velocity")
+				if ok and typeof(got) == "Vector3" and (got - v3).Magnitude < 5 then
+					writeMode = t[1]
+					print("[v8] data write mode: " .. writeMode)
+					return
+				end
+			end
+		end
+		writeMode = "none"
+		warn("[v8] data write unavailable — bounce still works via mover/physics")
+		return
+	end
+	pcall(function()
+		if writeMode == "Set" then data:Set("Velocity", v3)
+		elseif writeMode == "Set+rep" then data:Set("Velocity", v3, true)
+		elseif writeMode == "raw" then data.Data.Velocity = v3
+		elseif writeMode == "Update" then data:Update("Velocity", v3) end
+	end)
 end
 
--- =====================
--- BOUNCE VARIABLES
--- =====================
-local BounceSpeed = 140
-local BounceHeight = 90
-local BounceMultiplier = 5
-local FallSpeedThreshold = 69
-local LastFloorMaterial = Enum.Material.Air
-local LastPosition = Vector3.new()
-local edgeTrimpConnection = nil
-local wasInAir = false
-
--- =====================
--- AIR STRAFE VARIABLES (ONLY BHOP + INF SLIDE)
--- =====================
-local movementInstances = {}
-local AirExploitValue = 500
-local isCurrentlyEmoting = false
-
-local ScriptConns = {}
-local ExScriptConns = {}
-
-local function CacheMovementInstances()
-    local newList = {}
-    pcall(function()
-        for _, v in pairs(getgc(true)) do
-            if type(v) == "table" and rawget(v, "defaultMovementStats") then
-                table.insert(newList, v)
-            end
-        end
-    end)
-    movementInstances = newList
+--========== capture refs + live unit calibration (read-only) ==========
+local function capture(data, char, mover, state)
+	curData, curMover, curState = data, mover, state
+	if scaleLocked or #scaleSamples >= 31 then return end
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then return end
+	local okV, dv = pcall(data.Get, data, "Velocity")
+	if not okV or typeof(dv) ~= "Vector3" then return end
+	local w = hrp.AssemblyLinearVelocity
+	local real = math.sqrt(w.X * w.X + w.Z * w.Z)
+	local imag = math.sqrt(dv.X * dv.X + dv.Z * dv.Z)
+	if real < 8 or imag < 400 then return end
+	local r = imag / real
+	if r < 30 or r > 300 then return end
+	scaleSamples[#scaleSamples + 1] = r
+	table.sort(scaleSamples)
+	scale = scaleSamples[math.ceil(#scaleSamples / 2)]
+	if #scaleSamples >= 15 then
+		scaleLocked = true
+		print(("[v8] velocity unit locked: %.1f"):format(scale))
+	end
 end
 
-local function RevertAirStatsForEmote()
-    pcall(function()
-        for _, instance in ipairs(movementInstances) do
-            if instance and instance.defaultMovementStats and instance.overrideMovementStats then
-                for k, val in pairs(instance.defaultMovementStats) do
-                    local lowerK = string.lower(k)
-                    if lowerK == "airacceleration" or lowerK == "airstrafeacceleration" then
-                        instance.overrideMovementStats[k] = val
-                    end
-                end
-            end
-        end
-    end)
+--=====================================================================
+--  AIR HOOK — boost ONLY on arcs that started as a real jump.
+--  Slide airtime / ledges / slope bumps = pure vanilla (NO FLING).
+--=====================================================================
+funcs.Air = function(dt, m, data, char, stats)
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local vy = hrp and hrp.AssemblyLinearVelocity.Y or 0
+
+	if not airPhase then -- new air arc: decide if the boost may run
+		airPhase = true
+		local st = string.lower(char and char:GetAttribute("State") or "")
+		local sliding = string.find(st, "slide") ~= nil
+		arcBoostOk = (not sliding) and (
+			jumpFlag                              -- game/our jump state fired
+			or vy > cfg.jumpYMin                  -- launched upward = real jump
+			or (tick() - lastSpaceTap) < 0.35     -- space was just tapped
+		)
+		jumpFlag = false
+	end
+
+	local boosted, oA, oS, oB = false
+	if arcBoostOk and type(stats) == "table" and cfg.power > 0
+		and not spaceHeld and not shiftHeld
+		and not (cfg.emoteSafe and isEmoting) then
+		if not vanillaLogged then
+			vanillaLogged = true
+			print(("[v8] vanilla Air stats → AirAccel %s | AirStrafe %s | BhopEnabled %s")
+				:format(tostring(rawget(stats, "AirAcceleration")),
+					tostring(rawget(stats, "AirStrafeAcceleration")),
+					tostring(rawget(stats, "BhopEnabled"))))
+		end
+		oA, oS, oB = rawget(stats, "AirAcceleration"),
+			rawget(stats, "AirStrafeAcceleration"), rawget(stats, "BhopEnabled")
+		pcall(function()
+			stats.AirAcceleration = cfg.power
+			stats.AirStrafeAcceleration = cfg.power
+			if cfg.enableBhopStat then stats.BhopEnabled = true end
+		end)
+		boosted = true
+	end
+	local r1, r2 = origAir(dt, m, data, char, stats)
+	if boosted then
+		pcall(function()
+			stats.AirAcceleration = oA
+			stats.AirStrafeAcceleration = oS
+			if cfg.enableBhopStat then stats.BhopEnabled = oB end
+		end)
+	end
+	pcall(capture, data, char, r1, r2)
+	return r1, r2
 end
 
--- Event-Based Emote Detector (Zero CPU usage)
-local function SetupEmoteDetector(character)
-    if ScriptConns.EmoteStateConn then ScriptConns.EmoteStateConn:Disconnect() end
-    ScriptConns.EmoteStateConn = character:GetAttributeChangedSignal("State"):Connect(function()
-        local currentState = character:GetAttribute("State") or ""
-        isCurrentlyEmoting = string.find(currentState, "Emoting") ~= nil
-    end)
+--=====================================================================
+--  GROUND RAYCAST (shared by bhop + bounce)
+--=====================================================================
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.IgnoreWater = true
+
+local function rebuildBlacklist()
+	local list = { lp.Character }
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= lp and p.Character then list[#list + 1] = p.Character end
+	end
+	rayParams.FilterDescendantsInstances = list
 end
 
--- UNBREAKABLE ENFORCER
--- Completely turns off if Emoting (No Emote Hop Air Strafe)
--- Applies OP Air Strafe only for Bhop and Inf-Slide
-RunService.Stepped:Connect(function()
-    if not Character then return end
-    
-    -- If Emoting, turn off exploit completely (Disables Emote Hop Air Strafe & Prevents slope flings)
-    if isCurrentlyEmoting then
-        RevertAirStatsForEmote()
-        return
-    end
-    
-    -- Safe to enforce exploit for Bhop, Inf-Slide, and Air
-    if AirExploitValue > 0 then
-        pcall(function()
-            for _, instance in ipairs(movementInstances) do
-                if instance and type(instance.overrideMovementStats) == "table" then
-                    instance.overrideMovementStats.AirAcceleration = AirExploitValue
-                    instance.overrideMovementStats.AirStrafeAcceleration = AirExploitValue
-                end
-            end
-        end)
-    end
+local function groundRay(hrp)
+	local hit = workspace:Raycast(hrp.Position, Vector3.new(0, -cfg.groundCheck, 0), rayParams)
+	if not hit or not hit.Instance.CanCollide then return false end
+	return math.deg(math.acos(math.clamp(hit.Normal.Y, -1, 1))) <= 45
+end
+
+--=====================================================================
+--  BOUNCE (LShift)
+--=====================================================================
+local function doBounce(hrp, hum, v)
+	local h = Vector2.new(v.X, v.Z)
+	local hs = h.Magnitude
+	local newVy = (v.Y < -cfg.trimpThreshold)
+		and math.abs(v.Y) * cfg.trimpMultiplier
+		or cfg.bounceHeight
+	local preserved = math.max(hs, cfg.bounceMinSpeed)
+	local hv = hs > 1 and (h / hs) * preserved or Vector2.zero
+
+	hrp.AssemblyLinearVelocity = Vector3.new(hv.X, newVy, hv.Y)
+	hum:ChangeState(Enum.HumanoidStateType.Jumping)
+
+	local iv = Vector3.new(hv.X * scale, 0, hv.Y * scale)
+	pcall(function()
+		if curMover and curMover.BaseMover then
+			curMover.BaseMover.PlaneVelocity = Vector2.new(iv.X, iv.Z)
+		end
+		if curState then curState.Velocity = iv end
+	end)
+	writeDataVel(curData, iv)
+end
+
+--=====================================================================
+--  MAIN LOOP — responsive pre-land bhop + bounce (slide-safe)
+--=====================================================================
+conns.loop = RunService.Heartbeat:Connect(function(dt)
+	hopLock = math.max(0, hopLock - dt)
+	bounceLock = math.max(0, bounceLock - dt)
+
+	local char = lp.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChild("Humanoid")
+	if not (hrp and hum) then return end
+	if hum.Health <= 0 or char:GetAttribute("Downed") then return end
+	if cfg.emoteSafe and isEmoting then return end
+
+	local v = hrp.AssemblyLinearVelocity
+	local descending = v.Y <= 0.5
+	local grounded = groundRay(hrp)
+
+	if grounded and descending then airPhase = false end -- arc over
+	if not grounded then wasAir = true end
+
+	local sliding = string.find(string.lower(char:GetAttribute("State") or ""), "slide") ~= nil
+
+	if cfg.bounceEnabled and shiftHeld and grounded and descending
+		and wasAir and bounceLock <= 0 then
+		doBounce(hrp, hum, v)
+		bounceLock, wasAir = 0.1, false
+	elseif cfg.bhopEnabled and spaceHeld and not shiftHeld and not sliding
+		and grounded and descending and hopLock <= 0 then
+		hum:ChangeState(Enum.HumanoidStateType.Jumping)
+		hopLock, wasAir = cfg.hopLock, false
+	end
 end)
 
--- OPTIMIZED BACKGROUND SCANNER
+--=====================================================================
+--  INPUT
+--=====================================================================
+conns.keyDown = UserInput.InputBegan:Connect(function(input, gp)
+	if gp then return end
+	if input.KeyCode == Enum.KeyCode.Space then
+		spaceHeld = true
+		lastSpaceTap = tick()
+	elseif input.KeyCode == Enum.KeyCode.LeftShift then
+		shiftHeld = true
+	end
+end)
+conns.keyUp = UserInput.InputEnded:Connect(function(input)
+	if input.KeyCode == Enum.KeyCode.Space then spaceHeld = false
+	elseif input.KeyCode == Enum.KeyCode.LeftShift then shiftHeld = false end
+end)
+
+--=====================================================================
+--  CHARACTER WATCHER — jump detection + emote safety + Landed backup
+--=====================================================================
+local function watchCharacter(char)
+	if conns.emote then conns.emote:Disconnect() conns.emote = nil end
+	if conns.state then conns.state:Disconnect() conns.state = nil end
+	isEmoting, wasAir, hopLock, bounceLock = false, false, 0, 0
+	airPhase, arcBoostOk, jumpFlag = false, false, false
+	rebuildBlacklist()
+	if not char then return end
+
+	conns.emote = char:GetAttributeChangedSignal("State"):Connect(function()
+		isEmoting = string.find(char:GetAttribute("State") or "", "Emoting") ~= nil
+	end)
+
+	local hum = char:WaitForChild("Humanoid", 5)
+	if not hum then return end
+	conns.state = hum.StateChanged:Connect(function(_, new)
+		if new == Enum.HumanoidStateType.Jumping then
+			jumpFlag = true
+		elseif new == Enum.HumanoidStateType.Landed
+			or new == Enum.HumanoidStateType.Running
+			or new == Enum.HumanoidStateType.Climbing
+			or new == Enum.HumanoidStateType.Seated
+			or new == Enum.HumanoidStateType.Dead then
+			jumpFlag, airPhase = false, false
+		end
+
+		if new ~= Enum.HumanoidStateType.Landed then return end -- instant backup hop
+		if cfg.emoteSafe and isEmoting then return end
+		local c = lp.Character
+		local h = c and c:FindFirstChild("Humanoid")
+		local r = c and c:FindFirstChild("HumanoidRootPart")
+		if not (h and r) or h.Health <= 0 or c:GetAttribute("Downed") then return end
+		if cfg.bounceEnabled and shiftHeld and bounceLock <= 0 then
+			doBounce(r, h, r.AssemblyLinearVelocity)
+			bounceLock, wasAir = 0.1, false
+		elseif cfg.bhopEnabled and spaceHeld and not shiftHeld and hopLock <= 0
+			and not string.find(string.lower(c:GetAttribute("State") or ""), "slide") then
+			h:ChangeState(Enum.HumanoidStateType.Jumping)
+			hopLock, wasAir = cfg.hopLock, false
+		end
+	end)
+end
+
+conns.charAdded = lp.CharacterAdded:Connect(watchCharacter)
+
 task.spawn(function()
-    while true do
-        task.wait(20)
-        CacheMovementInstances()
-    end
+	while getgenv().EvadeAirStrafeHooked do
+		task.wait(10)
+		if not getgenv().EvadeAirStrafeHooked then break end
+		rebuildBlacklist()
+	end
 end)
 
--- =====================
--- SELF REVIVE VARIABLES
--- =====================
-local hasRevived = false
+--=====================================================================
+--  GUI PANEL — RightCtrl show/hide, drag title bar to move
+--=====================================================================
+do
+	local pg = lp:WaitForChild("PlayerGui")
+	local old = pg:FindFirstChild("EvadePanel")
+	if old then old:Destroy() end
 
--- =====================
--- COLA VARIABLES
--- =====================
-local ColaSettings = {
-    Speed = 1.4,
-    Duration = 3.5,
-    Active = false,
-    HookInstalled = false,
-    OldNamecall = nil,
-}
+	panelGui = Instance.new("ScreenGui")
+	panelGui.Name = "EvadePanel"
+	panelGui.ResetOnSpawn = false
+	panelGui.DisplayOrder = 9999
+	panelGui.Parent = pg
 
--- =====================
--- CORE VARIABLES
--- =====================
-local Humanoid, RootPart, HumanoidRootPart = nil, nil, nil
-local GUI, TimerGUI = nil, nil
-local TimerLabel, StatusLabel = nil, nil
+	local panel = Instance.new("Frame")
+	panel.AnchorPoint = Vector2.new(1, 0)
+	panel.Position = UDim2.new(1, -10, 0, 10)
+	panel.Size = UDim2.fromOffset(212, 170)
+	panel.BackgroundColor3 = Color3.fromRGB(18, 18, 24)
+	panel.BorderSizePixel = 0
+	panel.Active = true
+	panel.Parent = panelGui
+	Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 8)
+	local stroke = Instance.new("UIStroke", panel)
+	stroke.Color = Color3.fromRGB(45, 45, 65)
 
-local holdQ, holdSpace, holdLeftShift = false, false, false
-local currentlyCarrying = false
-local CarryDebounce = 0
-local CARRY_RANGE = 20
+	local bar = Instance.new("Frame")
+	bar.Size = UDim2.new(1, 0, 0, 28)
+	bar.BackgroundColor3 = Color3.fromRGB(24, 24, 34)
+	bar.BorderSizePixel = 0
+	bar.Active = true
+	bar.Parent = panel
+	Instance.new("UICorner", bar).CornerRadius = UDim.new(0, 8)
+	local barFix = Instance.new("Frame")
+	barFix.Size = UDim2.new(1, 0, 0, 8)
+	barFix.Position = UDim2.new(0, 0, 1, -8)
+	barFix.BackgroundColor3 = bar.BackgroundColor3
+	barFix.BorderSizePixel = 0
+	barFix.Parent = bar
 
-local CachedGame = nil
-local FullbrightEnabled = false
-local SavedLighting = nil
-local LastCamera = nil
+	local title = Instance.new("TextLabel")
+	title.BackgroundTransparency = 1
+	title.Size = UDim2.new(1, -16, 1, 0)
+	title.Position = UDim2.fromOffset(10, 0)
+	title.Text = "EVADE STRAFE"
+	title.TextColor3 = Color3.fromRGB(130, 200, 255)
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 12
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Parent = bar
 
-local VEC3_ZERO = Vector3.zero
-local VEC2_ZERO = Vector2.new(0, 0)
-local LastGCTime = 0 -- Fixed: Added missing variable initialization
+	-- drag
+	local dragging, dragStart, startPos
+	bar.InputBegan:Connect(function(io)
+		if io.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging, dragStart, startPos = true, io.Position, panel.Position
+		end
+	end)
+	table.insert(panelConns, UserInput.InputEnded:Connect(function(io)
+		if io.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+	end))
+	table.insert(panelConns, UserInput.InputChanged:Connect(function(io)
+		if dragging and io.UserInputType == Enum.UserInputType.MouseMovement then
+			local d = io.Position - dragStart
+			panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+				startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end))
 
--- =====================
--- MOVEMENT MODULE HOOK
--- =====================
-pcall(function()
-    local m = require(ReplicatedStorage.Modules.Character.CharacterTable.CharacterController.Local.Movement)
-    local originalGetStats = m.getStats
-    m.getStats = function(s, p)
-        local v = originalGetStats(s, p)
-        if not v then return v end
-        
-        local isBhopActive = bhopHoldActive
-        v.BhopEnabled = isBhopActive
-        
-        local method = accelerationMethod or "Acceleration"
-        local accel = accelerationValue or -0.2
+	-- slider factory
+	local function slider(y, labelText, min, max, getValue, setValue)
+		local lab = Instance.new("TextLabel")
+		lab.BackgroundTransparency = 1
+		lab.Size = UDim2.new(1, -80, 0, 14)
+		lab.Position = UDim2.fromOffset(10, y)
+		lab.Text = labelText
+		lab.TextColor3 = Color3.fromRGB(160, 165, 185)
+		lab.Font = Enum.Font.Gotham
+		lab.TextSize = 10
+		lab.TextXAlignment = Enum.TextXAlignment.Left
+		lab.Parent = panel
 
-        if isBhopActive and (method == "Ground Acceleration" or method == "Acceleration") then
-            if method == "No Acceleration" then
-                v.Friction = 5
-            elseif method == "Ground Acceleration" then
-                v.Friction = s:checkGrounded() and accel or 5
-            elseif method == "Acceleration" then
-                if autoAccelerationEnabled then
-                    if currentSpeed > maxAutoAccelSpeed then
-                        v.Friction = maxAcceleration
-                    elseif currentSpeed < maxAutoAccelSpeed then
-                        v.Friction = minAcceleration
-                    else
-                        v.Friction = accel
-                    end
-                else
-                    v.Friction = accel
-                end
-            end
-        else
-            v.Friction = 5
-        end
+		local val = Instance.new("TextLabel")
+		val.BackgroundTransparency = 1
+		val.Size = UDim2.new(0, 60, 0, 14)
+		val.Position = UDim2.new(1, -70, 0, y)
+		val.TextColor3 = Color3.fromRGB(130, 200, 255)
+		val.Font = Enum.Font.Code
+		val.TextSize = 10
+		val.TextXAlignment = Enum.TextXAlignment.Right
+		val.Parent = panel
 
-        return v
-    end
-end)
+		local track = Instance.new("Frame")
+		track.Size = UDim2.new(1, -20, 0, 6)
+		track.Position = UDim2.fromOffset(10, y + 17)
+		track.BackgroundColor3 = Color3.fromRGB(38, 38, 52)
+		track.BorderSizePixel = 0
+		track.Parent = panel
+		Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
 
--- =====================
--- THEME
--- =====================
-local Theme = {
-    Background = Color3.fromRGB(15, 15, 20),
-    Surface = Color3.fromRGB(22, 22, 30),
-    Accent = Color3.fromRGB(88, 101, 242),
-    Success = Color3.fromRGB(87, 242, 135),
-    Danger = Color3.fromRGB(237, 66, 69),
-    TextPrimary = Color3.fromRGB(235, 235, 245),
-    TextSecondary = Color3.fromRGB(148, 155, 175),
-    TextMuted = Color3.fromRGB(88, 95, 115),
-    Border = Color3.fromRGB(40, 40, 55),
-}
+		local fill = Instance.new("Frame")
+		fill.Size = UDim2.new(0, 0, 1, 0)
+		fill.BackgroundColor3 = Color3.fromRGB(88, 130, 235)
+		fill.BorderSizePixel = 0
+		fill.Parent = track
+		Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
 
--- =====================
--- UTILITY FUNCTIONS
--- =====================
-local function SafeGetPath(...)
-    local args = {...}
-    local current = args[1]
-    for i = 2, #args do
-        if not current then return nil end
-        current = current:FindFirstChild(args[i])
-    end
-    return current
+		local function refresh()
+			local a = math.clamp((getValue() - min) / (max - min), 0, 1)
+			fill.Size = UDim2.new(a, 0, 1, 0)
+			val.Text = ("%.0f"):format(getValue())
+		end
+
+		local slidingSlider = false
+		local function apply(x)
+			local rel = x - track.AbsolutePosition.X
+			setValue(min + (max - min) * math.clamp(rel / math.max(track.AbsoluteSize.X, 1), 0, 1))
+			refresh()
+		end
+		track.InputBegan:Connect(function(io)
+			if io.UserInputType == Enum.UserInputType.MouseButton1 then
+				slidingSlider = true
+				apply(io.Position.X)
+			end
+		end)
+		table.insert(panelConns, UserInput.InputEnded:Connect(function(io)
+			if io.UserInputType == Enum.UserInputType.MouseButton1 then slidingSlider = false end
+		end))
+		table.insert(panelConns, UserInput.InputChanged:Connect(function(io)
+			if slidingSlider and io.UserInputType == Enum.UserInputType.MouseMovement then
+				apply(io.Position.X)
+			end
+		end))
+
+		refresh()
+		return y + 36
+	end
+
+	local y = 38
+	y = slider(y, "Air Strafe Power", 0, 1000,
+		function() return cfg.power end,
+		function(v) cfg.power = math.floor(v + 0.5) end)
+	y = slider(y, "Bounce Height", 0, 200,
+		function() return cfg.bounceHeight end,
+		function(v) cfg.bounceHeight = math.floor(v + 0.5) end)
+	y = slider(y, "Bounce Min Speed", 0, 300,
+		function() return cfg.bounceMinSpeed end,
+		function(v) cfg.bounceMinSpeed = math.floor(v + 0.5) end)
+
+	local hint = Instance.new("TextLabel")
+	hint.BackgroundTransparency = 1
+	hint.Size = UDim2.new(1, -20, 0, 12)
+	hint.Position = UDim2.fromOffset(10, y)
+	hint.Text = "SPACE bhop · SHIFT bounce · RCtrl hide"
+	hint.TextColor3 = Color3.fromRGB(95, 100, 120)
+	hint.Font = Enum.Font.Gotham
+	hint.TextSize = 9
+	hint.Parent = panel
+	panel.Size = UDim2.fromOffset(212, y + 22)
+
+	conns.guiToggle = UserInput.InputBegan:Connect(function(input, gp)
+		if gp then return end
+		if input.KeyCode == Enum.KeyCode.RightControl then
+			panelGui.Enabled = not panelGui.Enabled
+		end
+	end)
 end
 
-local function UpdateRayFilter()
-    local now = tick()
-    if now - LastRayFilterUpdate < 3.0 then return end
-    LastRayFilterUpdate = now
-    RebuildRayBlacklist()
+--=====================================================================
+--  UNHOOK
+--=====================================================================
+getgenv().EvadeAirStrafeUnhook = function()
+	pcall(function() funcs.Air = origAir end)
+	for _, c in pairs(conns) do pcall(function() c:Disconnect() end) end
+	table.clear(conns)
+	for _, c in ipairs(panelConns) do pcall(function() c:Disconnect() end) end
+	table.clear(panelConns)
+	if panelGui then pcall(function() panelGui:Destroy() end) panelGui = nil end
+	spaceHeld, shiftHeld = false, false
+	getgenv().EvadeAirStrafeHooked = nil
+	getgenv().EvadeAirStrafeUnhook = nil
+	print("[v8] unhooked — vanilla restored")
 end
 
-local function ForceUpdateRayFilter()
-    LastRayFilterUpdate = 0
-    UpdateRayFilter()
-end
-
-local function SafeCall(func, ...)
-    local success, result = pcall(func, ...)
-    return success and result
-end
-
-local function PeriodicCleanup()
-    local now = tick()
-    if now - LastGCTime >= 90 then
-        LastGCTime = now
-        pcall(function() collectgarbage("step", 100) end)
-    end
-end
-
-local function CleanupRoundConnections()
-    if ScriptConns.Timer then
-        ScriptConns.Timer:Disconnect()
-        ScriptConns.Timer = nil
-    end
-end
-
-local function CleanupAll()
-    for _, conn in pairs(ScriptConns) do SafeCall(function() conn:Disconnect() end) end
-    table.clear(ScriptConns)
-    for _, conn in pairs(ExScriptConns) do SafeCall(function() conn:Disconnect() end) end
-    table.clear(ExScriptConns)
-    if edgeTrimpConnection then SafeCall(function() edgeTrimpConnection:Disconnect() end) edgeTrimpConnection = nil end
-    if bhopConnection then SafeCall(function() bhopConnection:Disconnect() end) bhopConnection = nil end
-    if characterBhopConn then SafeCall(function() characterBhopConn:Disconnect() end) characterBhopConn = nil end
-    getgenv().var156_upvw_arg1 = nil
-    if TimerGUI then SafeCall(function() TimerGUI:Destroy() end) TimerGUI = nil end
-    if GUI then SafeCall(function() GUI:Destroy() end) GUI = nil end
-    CachedGame = nil
-end
-
--- =====================
--- BOUNCE SYSTEM
--- =====================
-local function startBounce()
-    if edgeTrimpConnection then edgeTrimpConnection:Disconnect() end
-    
-    if Character then
-        local rootPart = Character:FindFirstChild("HumanoidRootPart")
-        local humanoid = Character:FindFirstChild("Humanoid")
-        if rootPart then LastPosition = rootPart.Position end
-        if humanoid then LastFloorMaterial = humanoid.FloorMaterial end
-    end
-    
-    wasInAir = false
-    RebuildRayBlacklist()
-    
-    edgeTrimpConnection = RunService.Heartbeat:Connect(function(dt)
-        if not (Character and Humanoid and RootPart) then return end
-        
-        local isOnGround = false
-        local ray = workspace:Raycast(RootPart.Position, Vector3.new(0, -3.5, 0), sharedRayParams)
-        if ray and ray.Instance and ray.Instance.CanCollide then 
-            isOnGround = true 
-        end
-        
-        if isOnGround and wasInAir then
-            local vel = RootPart.Velocity
-            local hVel = Vector3.new(vel.X, 0, vel.Z)
-            local hSpeed = hVel.Magnitude
-            local preservedSpeed = math.max(hSpeed, BounceSpeed)
-            
-            if hSpeed > 1 then
-                local dir = hVel.Unit
-                RootPart.Velocity = Vector3.new(dir.X * preservedSpeed, BounceHeight, dir.Z * preservedSpeed)
-            else
-                RootPart.Velocity = Vector3.new(vel.X, BounceHeight, vel.Z)
-            end
-            Humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
-            wasInAir = false
-        elseif not isOnGround then
-            wasInAir = true
-        end
-        
-        local CurrentPosition = RootPart.Position
-        local Velocity = (CurrentPosition - LastPosition) / dt
-        LastPosition = CurrentPosition
-        
-        local CurrentFloorMaterial = Humanoid.FloorMaterial
-        local IsFalling = Humanoid:GetState() == Enum.HumanoidStateType.Freefall or 
-                          Humanoid:GetState() == Enum.HumanoidStateType.Jumping
-        
-        local EdgeDetected = false
-        if CurrentFloorMaterial ~= LastFloorMaterial and 
-           CurrentFloorMaterial == Enum.Material.Air and 
-           not IsFalling then
-            EdgeDetected = true
-        end
-        
-        if EdgeDetected and Humanoid:GetState() ~= Enum.HumanoidStateType.Freefall then
-            local FallVelocity = Velocity.Y
-            if FallVelocity < -FallSpeedThreshold then
-                local BounceVel = math.abs(FallVelocity) * BounceMultiplier
-                RootPart.Velocity = Vector3.new(RootPart.Velocity.X, BounceVel, RootPart.Velocity.Z)
-            end
-        end
-        
-        LastFloorMaterial = CurrentFloorMaterial
-    end)
-end
-
-local function stopBounce()
-    if edgeTrimpConnection then
-        edgeTrimpConnection:Disconnect()
-        edgeTrimpConnection = nil
-    end
-end
-
--- =====================
--- BHOP SYSTEM
--- =====================
-local function IsOnGround()
-    if not Character or not RootPart or not Humanoid then return false end
-    local rayOrigin = RootPart.Position
-    local rayDirection = Vector3.new(0, -GROUND_CHECK_DISTANCE, 0)
-    local raycastResult = workspace:Raycast(rayOrigin, rayDirection, sharedRayParams)
-    if not raycastResult then return false end
-    
-    if raycastResult.Instance and not raycastResult.Instance.CanCollide then
-        return false
-    end
-    
-    local surfaceNormal = raycastResult.Normal
-    local angle = math.deg(math.acos(surfaceNormal:Dot(Vector3.new(0, 1, 0))))
-    return angle <= MAX_SLOPE_ANGLE
-end
-
-local function updateBhop()
-    if not bhopLoaded then return end
-    if not Character or not Humanoid then return end
-    if RootPart then
-        currentSpeed = (RootPart.Velocity * Vector3.new(1, 0, 1)).Magnitude
-    end
-    if bhopHoldActive then
-        if IsOnGround() then
-            if autoJumpType == "Realistic" then
-                pcall(function()
-                    LocalPlayer.PlayerScripts.Events.temporary_events.JumpReact:Fire()
-                    task.wait(0.1)
-                    LocalPlayer.PlayerScripts.Events.temporary_events.EndJump:Fire()
-                end)
-            else
-                Humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
-            end
-        end
-    end
-    if wallRunJumpEnabled then
-        local state = Character:GetAttribute("State")
-        if state == "Wallrunning" then
-            pcall(function()
-                LocalPlayer.PlayerScripts.Events.temporary_events.JumpReact:Fire()
-                LocalPlayer.PlayerScripts.Events.temporary_events.EndJump:Fire()
-            end)
-        end
-    end
-end
-
-local function loadBhop()
-    if bhopLoaded then return end
-    bhopLoaded = true
-    if bhopConnection then bhopConnection:Disconnect() end
-    bhopConnection = RunService.Heartbeat:Connect(updateBhop)
-end
-
-local function unloadBhop()
-    if not bhopLoaded then return end
-    bhopLoaded = false
-    if bhopConnection then bhopConnection:Disconnect() bhopConnection = nil end
-    bhopHoldActive = false
-end
-
-local function checkBhopState()
-    if bhopHoldActive then loadBhop() else unloadBhop() end
-end
-
-local function setupJumpButton()
-    pcall(function()
-        local touchGui = LocalPlayer:WaitForChild("PlayerGui", 5):WaitForChild("TouchGui", 5)
-        if not touchGui then return end
-        local touchControlFrame = touchGui:WaitForChild("TouchControlFrame", 5)
-        if not touchControlFrame then return end
-        local jumpButton = touchControlFrame:WaitForChild("JumpButton", 5)
-        if not jumpButton then return end
-        jumpButton.MouseButton1Down:Connect(function()
-            if BhopHold then bhopHoldActive = true checkBhopState() end
-        end)
-        jumpButton.MouseButton1Up:Connect(function()
-            bhopHoldActive = false checkBhopState()
-        end)
-    end)
-end
-
--- =====================
--- SELF REVIVE SYSTEM
--- =====================
-local function manualRevive()
-    local character = LocalPlayer.Character
-    if not character then return end
-    local isDowned = character:GetAttribute("Downed")
-    if not isDowned then return end
-    if not hasRevived then
-        hasRevived = true
-        pcall(function()
-            ReplicatedStorage.Events.Player.ChangePlayerMode:FireServer(true)
-        end)
-        task.delay(10, function() hasRevived = false end)
-    end
-end
-
--- =====================
--- STATE CHANGED
--- =====================
-local function OnStateChanged(old, new)
-    if holdLeftShift and (new == Enum.HumanoidStateType.Landed or new == Enum.HumanoidStateType.Running) then
-        if RootPart and Humanoid then
-            local vel = RootPart.Velocity
-            local hVel = Vector3.new(vel.X, 0, vel.Z)
-            local hSpeed = hVel.Magnitude
-            local preservedSpeed = math.max(hSpeed, BounceSpeed)
-            if hSpeed > 1 then
-                local dir = hVel.Unit
-                RootPart.Velocity = Vector3.new(dir.X * preservedSpeed, BounceHeight, dir.Z * preservedSpeed)
-            else
-                RootPart.Velocity = Vector3.new(vel.X, BounceHeight, vel.Z)
-            end
-            Humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
-        end
-    end
-end
-
--- =====================
--- CARRY
--- =====================
-local function DoCarry()
-    if currentlyCarrying or not holdQ then return end 
-    
-    local now = tick()
-    if now - CarryDebounce < 0.1 then return end 
-    
-    local char = LocalPlayer.Character
-    if not char then return end
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    if not hrp then return end
-    
-    local isDowned = SafeCall(function() return char:GetAttribute("Downed") end)
-    if isDowned then return end
-    
-    local myPos = hrp.Position
-    local closestPlayer = nil
-    local closestDist = CARRY_RANGE
-    
-    for _, other in ipairs(Players:GetPlayers()) do
-        if other ~= LocalPlayer and other.Character then
-            local otherHrp = other.Character:FindFirstChild("HumanoidRootPart")
-            if otherHrp then
-                local dist = (myPos - otherHrp.Position).Magnitude
-                
-                if dist <= closestDist then
-                    local otherDowned = SafeCall(function() return other.Character:GetAttribute("Downed") end)
-                    local otherHum = other.Character:FindFirstChild("Humanoid")
-                    local isPhysics = otherHum and otherHum:GetState() == Enum.HumanoidStateType.Physics
-                    
-                    if otherDowned or isPhysics then
-                        closestDist = dist
-                        closestPlayer = other
-                    end
-                end
-            end
-        end
-    end
-    
-    if closestPlayer then
-        SafeCall(function()
-            local event = SafeGetPath(ReplicatedStorage, "Events", "Character", "Interact")
-            if event then 
-                event:FireServer("Carry", true, closestPlayer.Name) 
-            end
-        end)
-        currentlyCarrying = true
-        CarryDebounce = now
-    end
-end
-
--- =====================
--- REVIVE OTHERS
--- =====================
-local function Revive()
-    local character = LocalPlayer.Character
-    if not character then return end
-    local hrp = character:FindFirstChild("HumanoidRootPart")
-    if not hrp then return end
-    local myPos = hrp.Position
-    for _, player in ipairs(Players:GetPlayers()) do
-        if player ~= LocalPlayer and player.Character then
-            local otherHrp = player.Character:FindFirstChild("HumanoidRootPart")
-            local otherDowned = SafeCall(function() return player.Character:GetAttribute("Downed") end)
-            if otherHrp and otherDowned then
-                local dx = myPos.X - otherHrp.Position.X
-                local dy = myPos.Y - otherHrp.Position.Y
-                local dz = myPos.Z - otherHrp.Position.Z
-                if dx*dx + dy*dy + dz*dz <= 225 then
-                    SafeCall(function()
-                        local event = SafeGetPath(ReplicatedStorage, "Events", "Character", "Interact")
-                        if event then event:FireServer("Revive", true, player.Name) end
-                    end)
-                end
-            end
-        end
-    end
-end
-
--- =====================
--- EXCHANGE
--- =====================
-local function ForceEnableExchange()
-    if getgenv().var156_upvw_arg1 then return end
-    getgenv().var156_upvw_arg1 = true
-    State.ExchangeUnlocked = true
-    local player = Players.LocalPlayer
-    local function patchExchange()
-        local exchangeButton = SafeGetPath(player, "PlayerGui", "Menu", "Views", "Default", "MainMenu", "LeftCorner", "Exchange", "ImageButton")
-        local exitButton = SafeGetPath(player, "PlayerGui", "Menu", "Views", "Battlepass", "Exchange", "Center", "Exit", "ImageButton")
-        if exchangeButton then
-            player.PlayerGui.Menu.Views.Default.MainMenu.LeftCorner.Exchange.Visible = true
-            if ExScriptConns.ExchangeClick then ExScriptConns.ExchangeClick:Disconnect() end
-            ExScriptConns.ExchangeClick = exchangeButton.MouseButton1Click:Connect(function()
-                local bp = player.PlayerGui.Menu.Views:FindFirstChild("Battlepass")
-                if bp then bp.Center.Visible = false bp.Exchange.Visible = true end
-            end)
-        end
-        if exitButton then
-            if ExScriptConns.ExitClick then ExScriptConns.ExitClick:Disconnect() end
-            ExScriptConns.ExitClick = exitButton.MouseButton1Click:Connect(function()
-                local bp = player.PlayerGui.Menu.Views:FindFirstChild("Battlepass")
-                if bp then repeat task.wait() until bp.Visible == false bp.Exchange.Visible = false bp.Center.Visible = true end
-            end)
-        end
-    end
-    patchExchange()
-    if ExScriptConns.DescendantAdded then ExScriptConns.DescendantAdded:Disconnect() end
-    ExScriptConns.DescendantAdded = player.PlayerGui.DescendantAdded:Connect(function() task.wait(0.1) patchExchange() end)
-end
-
--- =====================
--- CAMERA FOV
--- =====================
-local function SetFOV()
-    local camera = Workspace.CurrentCamera
-    if camera and camera.FieldOfView ~= Config.FOV then camera.FieldOfView = Config.FOV end
-end
-
-local function SetupCameraFOV()
-    local camera = Workspace.CurrentCamera
-    if camera then
-        LastCamera = camera
-        SetFOV()
-        if ScriptConns.CameraFOV then ScriptConns.CameraFOV:Disconnect() end
-        ScriptConns.CameraFOV = camera:GetPropertyChangedSignal("FieldOfView"):Connect(function()
-            if camera.FieldOfView ~= Config.FOV then camera.FieldOfView = Config.FOV end
-        end)
-    end
-end
-
-ScriptConns.CameraChange = Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
-    local camera = Workspace.CurrentCamera
-    if camera and camera ~= LastCamera then SetupCameraFOV() end
-end)
-
--- =====================
--- COLA HOOK
--- =====================
-local function InstallColaHook()
-    if ColaSettings.HookInstalled then return end
-    local ToolAction = SafeGetPath(ReplicatedStorage, "Events", "Character", "ToolAction")
-    local SpeedBoost = SafeGetPath(ReplicatedStorage, "Events", "Character", "SpeedBoost")
-    if not ToolAction or not SpeedBoost then return end
-    local mt = getrawmetatable(game)
-    if not mt then return end
-    ColaSettings.OldNamecall = mt.__namecall
-    local lastBlock = 0
-    setreadonly(mt, false)
-    mt.__namecall = newcclosure(function(self, ...)
-        if not ColaSettings.Active then
-            return ColaSettings.OldNamecall(self, ...)
-        end
-        local method = getnamecallmethod()
-        if method ~= "FireServer" then
-            return ColaSettings.OldNamecall(self, ...)
-        end
-        local args = {...}
-        if self == ToolAction and args[1] == 0 and args[2] == 20 then
-            local now = tick()
-            if now - lastBlock < 0.5 then return nil end
-            lastBlock = now
-            task.spawn(function()
-                task.wait(0.3)
-                if ColaSettings.Active then
-                    firesignal(SpeedBoost.OnClientEvent, "Cola", ColaSettings.Speed, ColaSettings.Duration, Color3.fromRGB(199, 141, 93))
-                end
-            end)
-            return nil
-        end
-        return ColaSettings.OldNamecall(self, ...)
-    end)
-    setreadonly(mt, true)
-    ColaSettings.HookInstalled = true
-end
-
-local function UninstallColaHook()
-    if not ColaSettings.HookInstalled then return end
-    ColaSettings.Active = false
-    local mt = getrawmetatable(game)
-    if ColaSettings.OldNamecall and mt then
-        setreadonly(mt, false)
-        mt.__namecall = ColaSettings.OldNamecall
-        setreadonly(mt, true)
-    end
-    ColaSettings.HookInstalled = false
-    ColaSettings.OldNamecall = nil
-end
-
-local function ToggleInfiniteCola(state)
-    if state then
-        ColaSettings.Active = true
-        InstallColaHook()
-    else
-        UninstallColaHook()
-    end
-end
-
--- =====================
--- FULLBRIGHT
--- =====================
-local function ToggleFullbright()
-    FullbrightEnabled = not FullbrightEnabled
-    if FullbrightEnabled then
-        SavedLighting = {Lighting.Brightness, Lighting.Ambient, Lighting.OutdoorAmbient, Lighting.ClockTime, Lighting.FogEnd}
-        Lighting.Brightness = 1.2
-        Lighting.Ambient = Color3.fromRGB(90, 90, 90)
-        Lighting.OutdoorAmbient = Color3.fromRGB(90, 90, 90)
-        Lighting.ClockTime = 14
-        Lighting.FogEnd = 5000
-    elseif SavedLighting then
-        Lighting.Brightness = SavedLighting[1]
-        Lighting.Ambient = SavedLighting[2]
-        Lighting.OutdoorAmbient = SavedLighting[3]
-        Lighting.ClockTime = SavedLighting[4]
-        Lighting.FogEnd = SavedLighting[5]
-    end
-end
-
--- =====================
--- TWEEN HELPERS
--- =====================
-local TI_FAST = TweenInfo.new(0.12, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
-local TI_OPEN = TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
-local TI_SLOW = TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
-
-local function Tween(obj, props, tweenInfo)
-    TweenService:Create(obj, tweenInfo or TI_FAST, props):Play()
-end
-
--- =====================
--- GUI HELPERS
--- =====================
-local function CreateToggle(parent, name, text, yPos, callback)
-    local btn = Instance.new("TextButton")
-    btn.Name = name btn.Size = UDim2.new(1, -20, 0, 28) btn.Position = UDim2.new(0, 10, 0, yPos)
-    btn.BackgroundColor3 = Color3.fromRGB(25, 25, 35) btn.Text = "" btn.AutoButtonColor = false btn.BorderSizePixel = 0 btn.Parent = parent
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
-    local label = Instance.new("TextLabel") label.Size = UDim2.new(1, -40, 1, 0) label.Position = UDim2.new(0, 10, 0, 0)
-    label.BackgroundTransparency = 1 label.Text = text label.TextColor3 = Color3.fromRGB(180, 180, 200) label.TextSize = 11
-    label.Font = Enum.Font.Gotham label.TextXAlignment = Enum.TextXAlignment.Left label.Parent = btn
-    local dot = Instance.new("Frame") dot.Size = UDim2.new(0, 8, 0, 8) dot.Position = UDim2.new(1, -18, 0.5, -4)
-    dot.BackgroundColor3 = Color3.fromRGB(80, 80, 100) dot.BorderSizePixel = 0 dot.Parent = btn
-    Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
-    btn.MouseButton1Click:Connect(function()
-        local active = not btn:GetAttribute("Toggled")
-        btn:SetAttribute("Toggled", active)
-        if active then
-            Tween(btn, {BackgroundColor3 = Color3.fromRGB(40, 40, 70)})
-            Tween(dot, {BackgroundColor3 = Color3.fromRGB(88, 101, 242)})
-        else
-            Tween(btn, {BackgroundColor3 = Color3.fromRGB(25, 25, 35)})
-            Tween(dot, {BackgroundColor3 = Color3.fromRGB(80, 80, 100)})
-        end
-        callback(active)
-    end)
-    return btn
-end
-
-local function CreateInput(parent, text, yPos, default, callback)
-    local lbl = Instance.new("TextLabel", parent)
-    lbl.Size = UDim2.new(0, 100, 0, 20) lbl.Position = UDim2.new(0, 10, 0, yPos)
-    lbl.BackgroundTransparency = 1 lbl.Text = text lbl.TextColor3 = Color3.fromRGB(140, 140, 160)
-    lbl.TextSize = 9 lbl.Font = Enum.Font.Gotham lbl.TextXAlignment = Enum.TextXAlignment.Left
-    local inp = Instance.new("TextBox", parent)
-    inp.Size = UDim2.new(0, 45, 0, 20) inp.Position = UDim2.new(1, -55, 0, yPos)
-    inp.BackgroundColor3 = Color3.fromRGB(25, 25, 35) inp.Text = tostring(default)
-    inp.TextColor3 = Color3.fromRGB(180, 180, 200) inp.TextSize = 9 inp.Font = Enum.Font.Gotham inp.BorderSizePixel = 0
-    inp.ClearTextOnFocus = false
-    Instance.new("UICorner", inp).CornerRadius = UDim.new(0, 4)
-    inp.FocusLost:Connect(function() callback(inp.Text) end)
-    return inp
-end
-
-local function CreateSection(parent, text, yPos)
-    local sep = Instance.new("Frame", parent)
-    sep.Size = UDim2.new(1, -20, 0, 1) sep.Position = UDim2.new(0, 10, 0, yPos)
-    sep.BackgroundColor3 = Color3.fromRGB(40, 40, 60) sep.BorderSizePixel = 0
-    local lbl = Instance.new("TextLabel", parent)
-    lbl.Size = UDim2.new(0, 150, 0, 14) lbl.Position = UDim2.new(0, 10, 0, yPos + 4)
-    lbl.BackgroundTransparency = 1 lbl.Text = text lbl.TextColor3 = Color3.fromRGB(88, 101, 242)
-    lbl.TextSize = 9 lbl.Font = Enum.Font.GothamBold lbl.TextXAlignment = Enum.TextXAlignment.Left
-    return yPos + 22
-end
-
-local function CreateButtonGroup(parent, yPos, options, default, callback)
-    local btns = {}
-    local bx = 10
-    for _, opt in ipairs(options) do
-        local b = Instance.new("TextButton", parent)
-        b.Size = UDim2.new(0, 75, 0, 20) b.Position = UDim2.new(0, bx, 0, yPos)
-        b.BackgroundColor3 = (opt == default) and Color3.fromRGB(40, 40, 70) or Color3.fromRGB(25, 25, 35)
-        b.Text = opt b.TextColor3 = (opt == default) and Color3.fromRGB(88, 101, 242) or Color3.fromRGB(150, 150, 170)
-        b.TextSize = 9 b.Font = Enum.Font.Gotham b.BorderSizePixel = 0 b.AutoButtonColor = false
-        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 4)
-        b.MouseButton1Click:Connect(function()
-            callback(opt)
-            for _, bb in ipairs(btns) do
-                bb.BackgroundColor3 = Color3.fromRGB(25, 25, 35)
-                bb.TextColor3 = Color3.fromRGB(150, 150, 170)
-            end
-            b.BackgroundColor3 = Color3.fromRGB(40, 40, 70)
-            b.TextColor3 = Color3.fromRGB(88, 101, 242)
-        end)
-        btns[#btns + 1] = b
-        bx = bx + 79
-    end
-    return btns
-end
-
--- =====================
--- MAIN GUI
--- =====================
-local GUI_HEIGHT = 380
-
-local function CreateMainGUI()
-    if GUI then SafeCall(function() GUI:Destroy() end) end
-    GUI = Instance.new("ScreenGui") GUI.Name = "EvadeHelper" GUI.ResetOnSpawn = false GUI.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-    SafeCall(function() GUI.Parent = game:GetService("CoreGui") end)
-    if not GUI.Parent then GUI.Parent = PlayerGui end
-    
-    local main = Instance.new("Frame") main.Name = "Main" main.Size = UDim2.new(0, 180, 0, 0) main.Position = UDim2.new(0, 20, 0, 50)
-    main.BackgroundColor3 = Color3.fromRGB(15, 15, 22) main.BackgroundTransparency = 0.1 main.BorderSizePixel = 0 main.ClipsDescendants = true main.Parent = GUI
-    Instance.new("UICorner", main).CornerRadius = UDim.new(0, 10)
-    Instance.new("UIStroke", main).Color = Color3.fromRGB(40, 40, 60)
-    
-    local title = Instance.new("TextLabel") title.Size = UDim2.new(1, 0, 0, 30) title.BackgroundColor3 = Color3.fromRGB(20, 20, 30)
-    title.Text = "  EVADE // V" .. SCRIPT_VERSION title.TextColor3 = Color3.fromRGB(88, 101, 242) title.TextSize = 11 title.Font = Enum.Font.GothamBold
-    title.TextXAlignment = Enum.TextXAlignment.Left title.BorderSizePixel = 0 title.Parent = main
-    Instance.new("UICorner", title).CornerRadius = UDim.new(0, 10)
-    local fix = Instance.new("Frame", title) fix.Size = UDim2.new(1,0,0,10) fix.Position = UDim2.new(0,0,1,-10) fix.BackgroundColor3 = title.BackgroundColor3 fix.BorderSizePixel = 0
-    
-    local closeBtn = Instance.new("TextButton", title) closeBtn.Size = UDim2.new(0, 30, 0, 30) closeBtn.Position = UDim2.new(1, -30, 0, 0)
-    closeBtn.BackgroundTransparency = 1 closeBtn.Text = "X" closeBtn.TextColor3 = Color3.fromRGB(200,200,220) closeBtn.TextSize = 12 closeBtn.Font = Enum.Font.GothamBold closeBtn.BorderSizePixel = 0
-    closeBtn.MouseButton1Click:Connect(function()
-        Tween(main, {Size = UDim2.new(0, 180, 0, 0)}, TI_SLOW) task.delay(0.3, function() main.Visible = false end)
-    end)
-    
-    local content = Instance.new("ScrollingFrame") content.Size = UDim2.new(1, 0, 1, -30) content.Position = UDim2.new(0, 0, 0, 30)
-    content.BackgroundTransparency = 1 content.ScrollBarThickness = 0 content.BorderSizePixel = 0 content.CanvasSize = UDim2.new(0, 0, 0, 1200) content.Parent = main
-    
-    local y = 8
-    
-    y = CreateSection(content, "GENERAL", y)
-    CreateToggle(content, "Bright", "Fullbright", y, function(s) if not s then ToggleFullbright() else ToggleFullbright() end end) y = y + 32
-    CreateToggle(content, "Exchange", "Exchange", y, function(s) ForceEnableExchange() end) y = y + 36
-
-    y = CreateSection(content, "SELF REVIVE [R]", y)
-    y = y + 28
-
-    y = CreateSection(content, "BHOP", y)
-    CreateToggle(content, "BhopHold", "Bhop Hold (Space)", y, function(s) BhopHold = s if not s then bhopHoldActive = false checkBhopState() end end) y = y + 32
-    CreateToggle(content, "WallRun", "WallRun Jump", y, function(s) wallRunJumpEnabled = s end) y = y + 28
-    CreateButtonGroup(content, y, {"Simulation", "Realistic"}, autoJumpType, function(v) autoJumpType = v end) y = y + 28
-    CreateButtonGroup(content, y, {"No Accel", "Ground", "Accel"}, "Accel", function(v)
-        if v == "No Accel" then accelerationMethod = "No Acceleration"
-        elseif v == "Ground" then accelerationMethod = "Ground Acceleration"
-        else accelerationMethod = "Acceleration" end
-    end) y = y + 28
-    CreateInput(content, "Friction", y, accelerationValue, function(v) local n = tonumber(v) if n then accelerationValue = n end end) y = y + 26
-    CreateToggle(content, "AutoAccel", "Auto Acceleration", y, function(s) autoAccelerationEnabled = s end) y = y + 32
-
-    y = CreateSection(content, "BOUNCE [Hold LShift]", y)
-    CreateInput(content, "Height", y, BounceHeight, function(v) BounceHeight = tonumber(v) or 90 end) y = y + 32
-
-    y = CreateSection(content, "AIR STRAFE (OP)", y)
-    CreateInput(content, "Exploit Pwr", y, AirExploitValue, function(v) local n = tonumber(v) if n and n > 0 then AirExploitValue = n end end) y = y + 32
-
-    y = CreateSection(content, "CUSTOM COLA", y)
-    CreateToggle(content, "InfCola", "Custom Cola", y, function(s) ToggleInfiniteCola(s) end) y = y + 28
-    local presetX = 10
-    for _, p in ipairs({{n="1.4x",s=1.4},{n="1.8x",s=1.8},{n="2.5x",s=2.5},{n="3.0x",s=3.0}}) do
-        local b = Instance.new("TextButton", content)
-        b.Size = UDim2.new(0, 35, 0, 20) b.Position = UDim2.new(0, presetX, 0, y)
-        b.BackgroundColor3 = Color3.fromRGB(25,25,35) b.Text = p.n b.TextColor3 = Color3.fromRGB(150,150,170)
-        b.TextSize = 9 b.Font = Enum.Font.Gotham b.BorderSizePixel = 0 b.AutoButtonColor = false
-        Instance.new("UICorner", b).CornerRadius = UDim.new(0,4)
-        b.MouseButton1Click:Connect(function() ColaSettings.Speed = p.s end)
-        presetX = presetX + 39
-    end
-    y = y + 26
-    CreateInput(content, "Duration", y, ColaSettings.Duration, function(v) local n = tonumber(v) if n and n > 0 then ColaSettings.Duration = n end end) y = y + 32
-
-    y = CreateSection(content, "FOV", y)
-    local fovX = 10
-    for _, f in ipairs({{n="70",v=70},{n="90",v=90},{n="120",v=120}}) do
-        local b = Instance.new("TextButton", content)
-        b.Size = UDim2.new(0, 45, 0, 20) b.Position = UDim2.new(0, fovX, 0, y)
-        b.BackgroundColor3 = Color3.fromRGB(25,25,35) b.Text = f.n b.TextColor3 = Color3.fromRGB(150,150,170)
-        b.TextSize = 9 b.Font = Enum.Font.Gotham b.BorderSizePixel = 0 b.AutoButtonColor = false
-        Instance.new("UICorner", b).CornerRadius = UDim.new(0,4)
-        b.MouseButton1Click:Connect(function() Config.FOV = f.v SetFOV() end)
-        fovX = fovX + 49
-    end
-    y = y + 30
-    
-    content.CanvasSize = UDim2.new(0, 0, 0, y)
-    main.Size = UDim2.new(0, 180, 0, 0) main.Visible = true
-    Tween(main, {Size = UDim2.new(0, 180, 0, GUI_HEIGHT)}, TI_OPEN)
-end
-
--- =====================
--- TIMER GUI
--- =====================
-local function CreateTimerGUI()
-    if TimerGUI then SafeCall(function() TimerGUI:Destroy() end) end
-    TimerGUI = Instance.new("ScreenGui") TimerGUI.Name = "EvadeTimer" TimerGUI.ResetOnSpawn = false TimerGUI.Parent = PlayerGui
-    local container = Instance.new("Frame", TimerGUI) container.Name = "Timer" container.AnchorPoint = Vector2.new(1, 1)
-    container.Position = UDim2.new(1, -5, 1, -5) container.Size = UDim2.new(0, 80, 0, 35) container.BackgroundTransparency = 1 container.BorderSizePixel = 0
-    StatusLabel = Instance.new("TextLabel", container) StatusLabel.Position = UDim2.new(0.5, 0, 0, 0) StatusLabel.AnchorPoint = Vector2.new(0.5, 0)
-    StatusLabel.Size = UDim2.new(1, 0, 0, 10) StatusLabel.BackgroundTransparency = 1 StatusLabel.Font = Enum.Font.GothamBold
-    StatusLabel.Text = "WAITING" StatusLabel.TextColor3 = Color3.fromRGB(0, 0, 0) StatusLabel.TextSize = 8
-    StatusLabel.TextStrokeTransparency = 0.8 StatusLabel.TextStrokeColor3 = Color3.fromRGB(255, 255, 255)
-    TimerLabel = Instance.new("TextLabel", container) TimerLabel.Position = UDim2.new(0.5, 0, 0, 10) TimerLabel.AnchorPoint = Vector2.new(0.5, 0)
-    TimerLabel.Size = UDim2.new(1, 0, 0, 25) TimerLabel.BackgroundTransparency = 1 TimerLabel.Font = Enum.Font.Code
-    TimerLabel.Text = "0:00" TimerLabel.TextColor3 = Color3.fromRGB(0, 0, 0) TimerLabel.TextSize = 24
-    TimerLabel.TextStrokeTransparency = 0.8 TimerLabel.TextStrokeColor3 = Color3.fromRGB(255, 255, 255)
-end
-
-local function UpdateTimer()
-    if not CachedGame then CachedGame = Workspace:FindFirstChild("Game") end
-    local stats = CachedGame and CachedGame:FindFirstChild("Stats")
-    if not stats then if TimerLabel then TimerLabel.Text = "0:00" end if StatusLabel then StatusLabel.Text = "WAITING" end return end
-    if ScriptConns.Timer then ScriptConns.Timer:Disconnect() ScriptConns.Timer = nil end
-    ScriptConns.Timer = stats:GetAttributeChangedSignal("Timer"):Connect(function()
-        local timer = stats:GetAttribute("Timer") local roundStarted = stats:GetAttribute("RoundStarted")
-        if TimerLabel then local m = math.floor((timer or 0) / 60) local s = (timer or 0) % 60 TimerLabel.Text = string.format("%d:%02d", m, s)
-            TimerLabel.TextColor3 = (roundStarted and timer and timer <= 15) and Theme.Danger or Theme.TextPrimary end
-        if StatusLabel then StatusLabel.Text = roundStarted and "RUNNING" or "WAITING" StatusLabel.TextColor3 = roundStarted and Theme.Success or Theme.TextMuted end
-    end)
-end
-
--- =====================
--- INPUT HANDLING
--- =====================
-UserInputService.InputBegan:Connect(function(input, gameProcessed)
-    if gameProcessed then return end
-    local key = input.KeyCode
-    if key == Enum.KeyCode.Space then
-        holdSpace = true
-        if BhopHold then bhopHoldActive = true checkBhopState() end
-    elseif key == Enum.KeyCode.E then Revive()
-    elseif key == Enum.KeyCode.R then manualRevive()
-    elseif key == Enum.KeyCode.Q then 
-        if currentlyCarrying then
-            SafeCall(function()
-                local event = SafeGetPath(ReplicatedStorage, "Events", "Character", "Interact")
-                if event then event:FireServer("EndCarry") end
-            end)
-            currentlyCarrying = false
-        else
-            holdQ = true
-        end
-    elseif key == Enum.KeyCode.P then ToggleFullbright()
-    elseif key == Enum.KeyCode.LeftShift then
-        holdLeftShift = true
-        startBounce()
-    elseif key == Enum.KeyCode.RightShift then
-        if GUI and GUI:FindFirstChild("Main") then
-            local m = GUI.Main
-            if m.Visible then Tween(m, {Size = UDim2.new(0, 180, 0, 0)}, TI_SLOW) task.delay(0.3, function() m.Visible = false end)
-            else m.Visible = true m.Size = UDim2.new(0, 180, 0, 0) Tween(m, {Size = UDim2.new(0, 180, 0, GUI_HEIGHT)}, TI_OPEN) end
-        end
-    end
-end)
-
-UserInputService.InputEnded:Connect(function(input)
-    local key = input.KeyCode
-    if key == Enum.KeyCode.Space then
-        holdSpace = false
-        if bhopHoldActive then bhopHoldActive = false checkBhopState() end
-    elseif key == Enum.KeyCode.Q then 
-        holdQ = false
-    elseif key == Enum.KeyCode.LeftShift then 
-        holdLeftShift = false
-        stopBounce()
-    end
-end)
-
--- =====================
--- CHARACTER SETUP
--- =====================
-local function SetupCharacter(character)
-    if ScriptConns.StateChangedConn then ScriptConns.StateChangedConn:Disconnect() ScriptConns.StateChangedConn = nil end
-    
-    Character = character
-    Humanoid = character:WaitForChild("Humanoid", 5)
-    RootPart = character:WaitForChild("HumanoidRootPart", 5)
-    HumanoidRootPart = RootPart
-    
-    ForceUpdateRayFilter()
-    hasRevived = false
-    currentlyCarrying = false
-    
-    if Humanoid then 
-        ScriptConns.StateChangedConn = Humanoid.StateChanged:Connect(OnStateChanged)
-    end
-    
-    SetupEmoteDetector(character)
-    setupJumpButton()
-    
-    CacheMovementInstances()
-    
-    if bhopHoldActive then
-        task.delay(0.5, function() checkBhopState() end)
-    end
-end
-
-Players.PlayerAdded:Connect(function(player)
-    player.CharacterAdded:Connect(function() task.delay(0.5, ForceUpdateRayFilter) end)
-    player.CharacterRemoving:Connect(function() task.delay(0.5, ForceUpdateRayFilter) end)
-end)
-Players.PlayerRemoving:Connect(function(player) 
-    if player == LocalPlayer then CleanupAll()
-    else task.delay(0.5, ForceUpdateRayFilter) end 
-end)
-for _, player in ipairs(Players:GetPlayers()) do
-    if player ~= LocalPlayer then
-        player.CharacterAdded:Connect(function() task.delay(0.5, ForceUpdateRayFilter) end)
-        player.CharacterRemoving:Connect(function() task.delay(0.5, ForceUpdateRayFilter) end)
-    end
-end
-
--- =====================
--- MAIN LOOP
--- =====================
-local function StartMainLoop()
-    if ScriptConns.SlowLoop then ScriptConns.SlowLoop:Disconnect() end
-    
-    local carryAccum = 0
-    ScriptConns.SlowLoop = RunService.Heartbeat:Connect(function(dt)
-        if not RootPart or not Humanoid then return end
-        
-        if holdQ then 
-            carryAccum = carryAccum + dt
-            if carryAccum >= 0.1 then
-                carryAccum = 0
-                DoCarry() 
-            end
-        end
-        
-        PeriodicCleanup()
-    end)
-end
-
-if LocalPlayer.Character then SetupCharacter(LocalPlayer.Character) end
-characterBhopConn = LocalPlayer.CharacterAdded:Connect(SetupCharacter)
-
-Workspace.ChildAdded:Connect(function(child)
-    if child.Name == "Game" then
-        CleanupRoundConnections()
-        CachedGame = child
-        task.wait(0.5)
-        ForceUpdateRayFilter()
-        CreateTimerGUI()
-        UpdateTimer()
-        hasRevived = false
-        currentlyCarrying = false
-        
-        CacheMovementInstances()
-    end
-end)
-
-LocalPlayer.Idled:Connect(function()
-    VirtualUser:Button2Down(VEC2_ZERO, Workspace.CurrentCamera.CFrame)
-    task.wait(1)
-    VirtualUser:Button2Up(VEC2_ZERO, Workspace.CurrentCamera.CFrame)
-end)
-
-CreateMainGUI() CreateTimerGUI() UpdateTimer() SetFOV() SetupCameraFOV() ForceUpdateRayFilter() StartMainLoop()
-CacheMovementInstances()
-
-print("[Evade Helper] V" .. SCRIPT_VERSION .. " loaded - Bhop/Slide Only Air Strafe!")
+-- boot
+if lp.Character then task.spawn(watchCharacter, lp.Character) end
+rebuildBlacklist()
+print(("[v8] ready — power %d. HOLD space = natural bhop | TAP space = OP strafe jump | HOLD shift = bounce | RIGHTCTRL = panel. Backslides are fling-proof now.")
+	:format(cfg.power))
