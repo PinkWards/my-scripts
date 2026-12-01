@@ -1,354 +1,463 @@
---=====================================================================
---  CopyAnim — exact pose mirror on another player
---
---  G          toggle on/off
---
---  How it works, and why it is exact:
---    Loading the target's Animation assets requires you to own them, so a
---    track-based copy always loses private emotes and freezes the rig.
---    Motor6D.Transform, however, is evaluated client-side for every
---    character and replicates to you as plain state. So this does not
---    copy animations at all — it copies the resulting joint poses,
---    after the Animator has written them, at render-priority Character+1.
---
---    Per joint, the target's world-relative socket is:
---        their.C0 * their.Transform * their.C1
---    Solving for the value your joint needs:
---        mine.Transform = mine.C0:Inverse() * their.C0
---                       * their.Transform
---                       * their.C1 * mine.C1:Inverse()
---    The two constant terms are precomputed once per joint pair, so the
---    per-frame cost is two CFrame multiplies per joint (~15). This is
---    also why different Rthro scales still line up.
---=====================================================================
-local Players    = game:GetService("Players")
+local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
-local UserInput  = game:GetService("UserInputService")
-
+local UserInputService = game:GetService("UserInputService")
 local LP = Players.LocalPlayer
 
-local CONFIG = {
-    TOGGLE_KEY = Enum.KeyCode.G,
-    MAX_DIST   = 150,   -- studs to acquire a target
-    DROP_DIST  = 260,   -- studs before we let go
-    BIND_NAME  = "CopyAnimPose",
-}
+-- CONFIG
+local TOGGLE_KEY = Enum.KeyCode.G
+local MAX_DIST = 150
 
--- state ---------------------------------------------------------------
+-- STATE
 local copying = false
-local target  = nil
+local target = nil
+local hasTarget = false
 
-local char, hum, root = nil, nil, nil
-local targetChar, targetHum, targetRoot = nil, nil, nil
+-- CACHE
+local char, hum, animator, root = nil, nil, nil, nil
+local targetChar, targetHum, targetAnimator, targetRoot = nil, nil, nil, nil
 
-local posePairs = {}       -- { mine = Motor6D, a = CFrame, b = CFrame, their = Motor6D }
-local animateDisabled = false
+-- ANIMATION STORAGE
+local tracks = {}
 
--- helpers -------------------------------------------------------------
-local function say(fmt, ...)
-    print(("[CopyAnim] " .. fmt):format(...))
-end
-
-local function jointMap(character)
-    local map = {}
-    for _, d in character:GetDescendants() do
-        if d:IsA("Motor6D") then
-            -- tool grips exist only while holding a tool and are not body
-            if d.Name ~= "RightGrip" and d.Name ~= "LeftGrip" then
-                map[d.Name] = d
-            end
-        end
-    end
-    return map
-end
+-- ═══════════════════════════════════════════════════════════════════
+-- CACHE FUNCTIONS
+-- ═══════════════════════════════════════════════════════════════════
 
 local function cacheLocal()
     local c = LP.Character
     if not c then
-        char, hum, root = nil, nil, nil
+        char, hum, animator, root = nil, nil, nil, nil
         return false
     end
+
     char = c
-    hum  = c:FindFirstChildOfClass("Humanoid")
+    hum = c:FindFirstChildOfClass("Humanoid")
     root = c:FindFirstChild("HumanoidRootPart")
-    return hum ~= nil and root ~= nil
+
+    if hum then
+        animator = hum:FindFirstChildOfClass("Animator")
+        if not animator then
+            animator = Instance.new("Animator")
+            animator.Parent = hum
+        end
+    end
+
+    return hum ~= nil and root ~= nil and animator ~= nil
 end
 
 local function cacheTarget()
-    if not target or not target.Character then
-        targetChar, targetHum, targetRoot = nil, nil, nil
+    if not target then
+        targetChar, targetHum, targetAnimator, targetRoot = nil, nil, nil, nil
         return false
     end
-    targetChar = target.Character
-    targetHum  = targetChar:FindFirstChildOfClass("Humanoid")
-    targetRoot = targetChar:FindFirstChild("HumanoidRootPart")
-    return targetHum ~= nil and targetRoot ~= nil
+
+    local tc = target.Character
+    if not tc then
+        targetChar, targetHum, targetAnimator, targetRoot = nil, nil, nil, nil
+        return false
+    end
+
+    targetChar = tc
+    targetHum = tc:FindFirstChildOfClass("Humanoid")
+    targetRoot = tc:FindFirstChild("HumanoidRootPart")
+
+    if targetHum then
+        targetAnimator = targetHum:FindFirstChildOfClass("Animator")
+    end
+
+    return targetHum ~= nil and targetAnimator ~= nil and targetRoot ~= nil
 end
 
--- pair table ----------------------------------------------------------
-local function buildPairs()
-    posePairs = {}
-    if not char or not targetChar then
-        return false
+-- ═══════════════════════════════════════════════════════════════════
+-- ANIMATE SCRIPT CONTROL
+-- ═══════════════════════════════════════════════════════════════════
+
+local function isOurs(track)
+    for _, mine in pairs(tracks) do
+        if mine == track then return true end
+    end
+    return false
+end
+
+local function disableAnimate()
+    if not char then return end
+
+    local animate = char:FindFirstChild("Animate")
+    if animate and animate:IsA("LocalScript") then
+        animate.Disabled = true
     end
 
-    local mineMap  = jointMap(char)
-    local theirMap = jointMap(targetChar)
+    if animator then
+        for _, track in animator:GetPlayingAnimationTracks() do
+            if not isOurs(track) then
+                track:Stop(0.1)
+            end
+        end
+    end
+end
 
-    local missing = {}
-    local built   = 0
+local function enableAnimate()
+    if not char then return end
 
-    for name, mine in pairs(mineMap) do
-        local their = theirMap[name]
-        if their then
-            local ok, a, b = pcall(function()
-                return mine.C0:Inverse() * their.C0,
-                       their.C1 * mine.C1:Inverse()
-            end)
-            if ok and a and b then
-                posePairs[#posePairs + 1] = {
-                    mine = mine,
-                    their = their,
-                    a = a,
-                    b = b,
-                }
-                built += 1
+    local animate = char:FindFirstChild("Animate")
+    if animate and animate:IsA("LocalScript") then
+        animate.Disabled = false
+    end
+end
+
+-- Vanilla locomotion is only surrendered once a copy is provably playing.
+-- Disabling it up front is what froze the character when the target's
+-- assets were refused.
+local vanillaOff = false
+local copyClock = 0
+
+local function setVanilla(off)
+    if vanillaOff == off then return end
+    vanillaOff = off
+    if off then
+        disableAnimate()
+    else
+        enableAnimate()
+    end
+end
+
+-- ═══════════════════════════════════════════════════════════════════
+-- ANIMATION SYNC
+-- ═══════════════════════════════════════════════════════════════════
+
+local function cleanSync()
+    if not copying or not hasTarget then return end
+    if not animator or not targetAnimator then return end
+
+    local ok, targetTracks = pcall(targetAnimator.GetPlayingAnimationTracks, targetAnimator)
+    if not ok or not targetTracks then return end
+
+    local currentActive = {}
+    local live = 0
+
+    -- Get all currently playing animations from target
+    for _, targetTrack in targetTracks do
+        if targetTrack.IsPlaying and targetTrack.Animation then
+            local animId = targetTrack.Animation.AnimationId
+            if animId and animId ~= "" then
+                currentActive[animId] = targetTrack
             end
         end
     end
 
-    for name in pairs(theirMap) do
-        if not mineMap[name] then
-            missing[#missing + 1] = name
+    -- Stop animations that target stopped
+    for animId, myTrack in pairs(tracks) do
+        if not currentActive[animId] then
+            myTrack:Stop(0.1)
+            myTrack:Destroy()
+            tracks[animId] = nil
         end
     end
 
-    if #missing > 0 then
-        say("rig mismatch, %d joints the target has and you do not: %s",
-            #missing, table.concat(missing, ", "))
+    -- Play/sync animations
+    for animId, targetTrack in pairs(currentActive) do
+        local myTrack = tracks[animId]
+
+        -- Create new track if needed
+        if not myTrack then
+            local anim = Instance.new("Animation")
+            anim.AnimationId = animId
+
+            local success, newTrack = pcall(animator.LoadAnimation, animator, anim)
+            if success and newTrack then
+                -- mirror the target's layer instead of flattening everything
+                -- to Action4, where multiple tracks fight at equal rank
+                pcall(function()
+                    newTrack.Priority = targetTrack.Priority
+                end)
+                myTrack = newTrack
+                tracks[animId] = myTrack
+                myTrack:Play(0.1, targetTrack.WeightCurrent, targetTrack.Speed)
+            end
+
+            anim:Destroy()
+        end
+
+        -- Sync existing track
+        if myTrack then
+            -- Ride the drift out with speed. Hard-seeking TimePosition every
+            -- time it passed 50ms teleported you inside the loop each frame,
+            -- which is the jitter. Seek only on a real desync.
+            local length = 0
+            pcall(function() length = myTrack.Length end)
+
+            local drift = myTrack.TimePosition - targetTrack.TimePosition
+            if length > 0 then
+                local half = length * 0.5
+                if drift > half then
+                    drift -= length
+                elseif drift < -half then
+                    drift += length
+                end
+            end
+
+            if math.abs(drift) > 0.25 then
+                myTrack.TimePosition = targetTrack.TimePosition
+                pcall(function() myTrack:AdjustSpeed(targetTrack.Speed) end)
+            else
+                local gain = math.clamp(drift * 4, -0.5, 0.5)
+                pcall(function() myTrack:AdjustSpeed(targetTrack.Speed * (1 + gain)) end)
+            end
+
+            local weightDiff = math.abs(myTrack.WeightCurrent - targetTrack.WeightCurrent)
+            if weightDiff > 0.05 then
+                myTrack:AdjustWeight(targetTrack.WeightCurrent, 0.1)
+            end
+
+            if not myTrack.IsPlaying then
+                myTrack:Play(0.1, targetTrack.WeightCurrent, targetTrack.Speed)
+            end
+
+            live += 1
+        end
     end
 
-    say("pose pairs: %d", built)
-    return built > 0
-end
-
--- vanilla locomotion --------------------------------------------------
-local function setVanillaDisabled(state)
-    if animateDisabled == state or not char then
-        return
-    end
-    animateDisabled = state
-
-    local animate = char:FindFirstChild("Animate")
-    if animate and animate:IsA("LocalScript") then
-        animate.Disabled = state
-    end
-end
-
--- the actual mirror, bound above the Animator's own write -------------
-local function applyPose()
-    if not copying or #posePairs == 0 then
-        return
-    end
-
-    for _, p in ipairs(posePairs) do
-        local ok = pcall(function()
-            p.mine.Transform = p.a * p.their.Transform * p.b
-        end)
-        if not ok then
-            return
+    if live > 0 then
+        copyClock += 1
+        if copyClock > 10 and not vanillaOff then
+            setVanilla(true)
+        end
+    else
+        copyClock = 0
+        if vanillaOff then
+            setVanilla(false)
         end
     end
 end
 
--- acquisition ---------------------------------------------------------
+-- ═══════════════════════════════════════════════════════════════════
+-- STOP ALL ANIMATIONS
+-- ═══════════════════════════════════════════════════════════════════
+
+local function stopAllTracks()
+    for animId, track in pairs(tracks) do
+        if track then
+            track:Stop(0.1)
+            track:Destroy()
+        end
+    end
+    table.clear(tracks)
+
+    if animator then
+        for _, track in animator:GetPlayingAnimationTracks() do
+            track:Stop(0.1)
+        end
+    end
+end
+
+-- ═══════════════════════════════════════════════════════════════════
+-- FIND NEAREST PLAYER
+-- ═══════════════════════════════════════════════════════════════════
+
 local function findNearest()
-    if not root or not root.Parent then
-        cacheLocal()
-    end
-    if not root then
-        return nil
-    end
+    if not root then return nil end
 
     local myPos = root.Position
-    local best, bestDist = nil, CONFIG.MAX_DIST
+    local bestPlayer, bestDist = nil, MAX_DIST
 
     for _, player in Players:GetPlayers() do
         if player ~= LP and player.Character then
-            local pRoot = player.Character:FindFirstChild("HumanoidRootPart")
-            if pRoot then
-                local d = (myPos - pRoot.Position).Magnitude
-                if d < bestDist then
-                    best, bestDist = player, d
+            local playerRoot = player.Character:FindFirstChild("HumanoidRootPart")
+            if playerRoot then
+                local dist = (myPos - playerRoot.Position).Magnitude
+                if dist < bestDist then
+                    bestPlayer = player
+                    bestDist = dist
                 end
             end
         end
     end
 
-    return best, bestDist
+    return bestPlayer
 end
 
-local function attach()
-    if not buildPairs() then
-        return false
+-- ═══════════════════════════════════════════════════════════════════
+-- MAIN LOOP
+-- ═══════════════════════════════════════════════════════════════════
+
+RunService.RenderStepped:Connect(function()
+    if copying and hasTarget then
+        cleanSync()
     end
-    setVanillaDisabled(true)
-    return true
+end)
+
+-- Check if target still valid
+local cacheTimer = 0
+RunService.Heartbeat:Connect(function(dt)
+    if not copying then return end
+
+    cacheTimer += dt
+    if cacheTimer < 1 then return end
+    cacheTimer = 0
+
+    if hasTarget and target then
+        if not target.Parent then
+            print("⚠️ Target left")
+            hasTarget = false
+            target = nil
+            stopAllTracks()
+            setVanilla(false)
+        elseif target.Character ~= targetChar then
+            cacheTarget()
+        end
+    end
+end)
+
+-- ═══════════════════════════════════════════════════════════════════
+-- TARGET HANDLING
+-- ═══════════════════════════════════════════════════════════════════
+
+local targetConnections = {}
+
+local function cleanupTargetConnections()
+    for _, conn in pairs(targetConnections) do
+        if conn then conn:Disconnect() end
+    end
+    table.clear(targetConnections)
 end
+
+local function setupTargetConnections()
+    cleanupTargetConnections()
+
+    if not target then return end
+
+    targetConnections.charAdded = target.CharacterAdded:Connect(function()
+        task.wait(0.5)
+        cacheTarget()
+        if copying and hasTarget then
+            vanillaOff = false
+            copyClock = 0
+        end
+    end)
+
+    if target.Character then
+        local targetHumanoid = target.Character:FindFirstChildOfClass("Humanoid")
+        if targetHumanoid then
+            targetConnections.died = targetHumanoid.Died:Connect(function()
+                stopAllTracks()
+            end)
+        end
+    end
+end
+
+-- ═══════════════════════════════════════════════════════════════════
+-- START / STOP
+-- ═══════════════════════════════════════════════════════════════════
 
 local function start()
-    if copying then
-        return
-    end
+    if copying then return end
+
     if not cacheLocal() then
-        say("no character")
+        print("❌ No character")
         return
     end
 
     local nearest = findNearest()
     if not nearest then
-        say("nobody within %d studs", CONFIG.MAX_DIST)
+        print("❌ No player nearby")
         return
     end
 
     target = nearest
+
     if not cacheTarget() then
-        say("target has no humanoid")
+        print("❌ Target has no animator")
         target = nil
         return
     end
 
     copying = true
-    if not attach() then
-        say("nothing to mirror on %s", target.Name)
-        copying = false
-        target = nil
-        return
-    end
+    hasTarget = true
 
-    say("mirroring %s", target.Name)
+    stopAllTracks()
+    vanillaOff = false
+    copyClock = 0
+    setupTargetConnections()
+
+    print("✅ Copying: " .. target.Name)
 end
 
 local function stop()
-    if not copying then
-        return
-    end
+    if not copying then return end
+
     copying = false
-    setVanillaDisabled(false)
+    hasTarget = false
 
-    posePairs = {}
+    cleanupTargetConnections()
+    stopAllTracks()
+    setVanilla(false)
+
     target = nil
-    targetChar, targetHum, targetRoot = nil, nil, nil
+    targetChar = nil
+    targetHum = nil
+    targetAnimator = nil
+    targetRoot = nil
 
-    say("stopped")
+    print("❌ Stopped")
 end
 
--- loops ---------------------------------------------------------------
--- Bind above RenderPriority.Character so the write lands after the Animator
--- evaluates, otherwise our pose is one frame stale and visibly jitters.
-RunService:BindToRenderStep(CONFIG.BIND_NAME, Enum.RenderPriority.Character.Value + 1, applyPose)
+-- ═══════════════════════════════════════════════════════════════════
+-- INPUT
+-- ═══════════════════════════════════════════════════════════════════
 
-RunService.Heartbeat:Connect(function()
-    if not copying then
-        return
-    end
-
-    if not target or not target.Parent then
-        say("target left")
-        stop()
-        return
-    end
-
-    if not char or char ~= LP.Character then
-        cacheLocal()
-        if not char then
-            return
-        end
-        if not attach() then
-            say("character reset, no pairs")
-            return
-        end
-    end
-
-    if target.Character ~= targetChar then
-        cacheTarget()
-        if targetChar and not attach() then
-            say("target respawned, no pairs")
-        end
-        return
-    end
-
-    if not targetRoot or not root then
-        cacheTarget()
-        cacheLocal()
-        if not targetRoot or not root then
-            return
-        end
-    end
-
-    if (root.Position - targetRoot.Position).Magnitude > CONFIG.DROP_DIST then
-        local nxt = findNearest()
-        if not nxt then
-            say("target out of range")
-            stop()
-            return
-        end
-        target = nxt
-        cacheTarget()
-        if attach() then
-            say("retargeted %s", nxt.Name)
-        end
+UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then return end
+    if input.KeyCode == TOGGLE_KEY then
+        if copying then stop() else start() end
     end
 end)
 
--- inputs and lifecycle ------------------------------------------------
-UserInput.InputBegan:Connect(function(input, processed)
-    if processed then
-        return
-    end
-    if input.KeyCode == CONFIG.TOGGLE_KEY then
-        if copying then
-            stop()
-        else
-            start()
-        end
-    end
-end)
+-- ═══════════════════════════════════════════════════════════════════
+-- PLAYER LEFT
+-- ═══════════════════════════════════════════════════════════════════
 
 Players.PlayerRemoving:Connect(function(player)
     if player == target then
-        say("target disconnected")
         stop()
     end
 end)
 
-LP.CharacterAdded:Connect(function(newChar)
-    posePairs = {}
-    char, hum, root = nil, nil, nil
-    animateDisabled = false
+-- ═══════════════════════════════════════════════════════════════════
+-- CHARACTER RESPAWN
+-- ═══════════════════════════════════════════════════════════════════
 
-    local newHum  = newChar:WaitForChild("Humanoid", 10)
+LP.CharacterAdded:Connect(function(newChar)
+    table.clear(tracks)
+    char, hum, animator, root = nil, nil, nil, nil
+
+    local newHum = newChar:WaitForChild("Humanoid", 10)
     local newRoot = newChar:WaitForChild("HumanoidRootPart", 10)
-    if not newHum or not newRoot then
-        return
-    end
+    if not newHum or not newRoot then return end
 
     char = newChar
-    hum  = newHum
+    hum = newHum
     root = newRoot
 
-    task.wait(0.2)
+    animator = newHum:FindFirstChildOfClass("Animator")
+    if not animator then
+        animator = Instance.new("Animator")
+        animator.Parent = newHum
+    end
 
-    if copying then
+    task.wait(0.2)
+    if copying and hasTarget then
         cacheTarget()
-        if not attach() then
-            say("no pairs after respawn")
-        end
+        vanillaOff = false
+        copyClock = 0
     end
 end)
+
+-- ═══════════════════════════════════════════════════════════════════
+-- INIT
+-- ═══════════════════════════════════════════════════════════════════
 
 cacheLocal()
 
 print("════════════════════════════════")
-print("  CopyAnim — press [G]")
+print("  Animation Copy - Press [G]")
 print("════════════════════════════════")
