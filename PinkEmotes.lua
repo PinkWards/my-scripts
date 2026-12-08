@@ -88,6 +88,31 @@ local function getChar()
     return c, c and c:FindFirstChildOfClass("Humanoid")
 end
 
+-- ============ TRIP INTERLOCK ============ --
+-- A trip belongs to the humanoid. Every write path below checks this first, so nothing in
+-- this file can cancel IY's tripov while FallingDown / Ragdoll / GettingUp is active.
+local TRIP_STATES = {
+    [Enum.HumanoidStateType.FallingDown] = true,
+    [Enum.HumanoidStateType.Ragdoll] = true,
+    [Enum.HumanoidStateType.GettingUp] = true,
+}
+
+local function isTripping(hum)
+    if not hum then return true end
+    local ok, state = pcall(function() return hum:GetState() end)
+    if not ok then return true end
+    return TRIP_STATES[state] == true
+end
+
+local function waitForTripToEnd(hum, maxSeconds)
+    local deadline = os.clock() + (maxSeconds or 6)
+    while hum.Parent and os.clock() < deadline and isTripping(hum) do
+        task.wait(0.1)
+    end
+    return not isTripping(hum)
+end
+
+
 -- ============ PERSISTENCE ============ --
 local function saveFile(name, data)
     if writefile then
@@ -194,6 +219,11 @@ end
 local function playEmote(name, id)
     local char, hum = getChar()
     if not hum then return false end
+    -- an emote at Action priority outranks the get-up animation; if the body is mid-trip,
+    -- queue instead of stacking a second animation on top of it
+    if isTripping(hum) then
+        if not waitForTripToEnd(hum, 6) then return false end
+    end
     local desc = hum:FindFirstChildOfClass("HumanoidDescription")
     if not desc then return false end
 
@@ -231,15 +261,18 @@ local frozenSnapshot = nil
 
 local function freezeCharacter()
     local char = player.Character
-    if not char then return end
+    if not char then return false end
     local hum = char:FindFirstChildOfClass("Humanoid")
-    if not hum then return end
+    if not hum then return false end
+    -- PlatformStand cancels FallingDown outright. Never take the body away mid-trip.
+    if isTripping(hum) then return false end
     if not frozenSnapshot then
         frozenSnapshot = {walk = hum.WalkSpeed, jump = hum.JumpPower}
     end
     pcall(function() hum.WalkSpeed = 0 end)
     pcall(function() hum.JumpPower = 0 end)
     pcall(function() hum.PlatformStand = true end)
+    return true
 end
 
 local function unfreezeCharacter()
@@ -247,6 +280,17 @@ local function unfreezeCharacter()
     if not char then return end
     local hum = char:FindFirstChildOfClass("Humanoid")
     if not hum then return end
+    if isTripping(hum) then
+        -- restore locomotion, but leave the state machine alone: ChangeState here is what
+        -- cuts a trip short
+        local snap = frozenSnapshot
+        frozenSnapshot = nil
+        if snap then
+            pcall(function() hum.WalkSpeed = snap.walk end)
+            pcall(function() hum.JumpPower = snap.jump end)
+        end
+        return
+    end
     pcall(function() hum.PlatformStand = false end)
     local snap = frozenSnapshot
     frozenSnapshot = nil
@@ -260,7 +304,7 @@ local function unfreezeCharacter()
 end
 
 local function resumeGrounded(hum)
-    if not hum then return end
+    if not hum or isTripping(hum) then return end
     pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
 end
 
@@ -412,7 +456,18 @@ end
 -- Freeze, do the slot work, always unfreeze. A throw between the two used to leave
 -- PlatformStand on and locomotion at zero, which is the heavy, stiff character.
 local function withFreeze(hum, work)
-    freezeCharacter()
+    -- clicking an animation while you are on the floor waits for the trip instead of
+    -- cancelling it. Six seconds is past any real trip, so a wedge does not block forever.
+    if isTripping(hum) then
+        if not waitForTripToEnd(hum, 6) then
+            notify("Animation", "Trip in progress - not applying", 2)
+            return nil
+        end
+    end
+    if not freezeCharacter() then
+        notify("Animation", "Character busy - not applying", 2)
+        return nil
+    end
     task.wait(0.1)
     pcall(stopAllTracks)
     local ok, result = pcall(work)
@@ -1922,8 +1977,12 @@ end
 -- Restart the character's Animate controller. A Disabled flip tears down the old script
 -- context and starts a new one, which is the only thing that reloads idle/walk/run after
 -- the tracks were stopped underneath it.
-local function reloadAnimate(char)
+local function reloadAnimate(char, force)
     if not char then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    -- Animate owns the GettingUp track. Flipping it mid-fall deletes the get-up animation
+    -- and the body snaps upright: that reads as the script fighting the trip.
+    if not force and isTripping(hum) then return false end
     local animate = char:FindFirstChild("Animate")
     if not animate then return false end
     pcall(function() animate.Disabled = true end)
@@ -1933,10 +1992,11 @@ local function reloadAnimate(char)
     return true
 end
 
-local function hardReset(forceGetUp)
+local function hardReset(forceGetUp, allowTrip)
     local char, hum = getChar()
     if not char or not hum then return false end
     if hum.Health <= 0 then return false end
+    if not allowTrip and isTripping(hum) then return false end
 
     killTracks(hum, false)
 
@@ -1952,7 +2012,7 @@ local function hardReset(forceGetUp)
         end
     end)
 
-    reloadAnimate(char)
+    reloadAnimate(char, true)
 
     if forceGetUp then
         pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
@@ -1963,17 +2023,17 @@ local function hardReset(forceGetUp)
 
     -- still nothing playing after the reload: one more flip, this time after the state push
     if trackCount(hum) == 0 then
-        reloadAnimate(char)
+        reloadAnimate(char, true)
     end
     return true
 end
 
-local function guardedReset(forceGetUp)
+local function guardedReset(forceGetUp, allowTrip)
     if recoveryBusy then return end
     if (os.clock() - lastResetAt) < 1.2 then return end
     recoveryBusy = true
     lastResetAt = os.clock()
-    pcall(hardReset, forceGetUp)
+    pcall(hardReset, forceGetUp, allowTrip)
     recoveryBusy = false
 end
 
@@ -2056,7 +2116,7 @@ task.spawn(function()
                 fallSince = fallSince or os.clock()
                 -- five seconds of FallingDown is not a trip any more, the body is wedged
                 if (os.clock() - fallSince) > 5.0 then
-                    guardedReset(true)
+                    guardedReset(true, true)
                     fallSince = nil
                 end
             else
@@ -2108,7 +2168,7 @@ if getgenv().PinkEmotes then
         if recoveryBusy then return end
         recoveryBusy = true
         lastResetAt = os.clock()
-        pcall(hardReset, true)
+        pcall(hardReset, true, true)
         recoveryBusy = false
     end
 
