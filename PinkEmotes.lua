@@ -223,28 +223,45 @@ end
 
 
 -- ============ FREEZE / UNFREEZE ============ --
+-- Never anchor the character. Anchored set from a LocalScript does not replicate, so the
+-- server keeps simulating you while your client holds the part still: the character reads
+-- as heavy, rubber-bands, and the humanoid gets stuck between states. PlatformStand plus
+-- zeroed locomotion is server-legal and always comes back.
+local frozenSnapshot = nil
+
 local function freezeCharacter()
     local char = player.Character
     if not char then return end
     local hum = char:FindFirstChildOfClass("Humanoid")
-    if hum then hum.PlatformStand = true end
-    task.spawn(function()
-        for _, part in ipairs(char:GetDescendants()) do
-            if part:IsA("BasePart") and not part.Anchored then part.Anchored = true end
-        end
-    end)
+    if not hum then return end
+    if not frozenSnapshot then
+        frozenSnapshot = {walk = hum.WalkSpeed, jump = hum.JumpPower}
+    end
+    pcall(function() hum.WalkSpeed = 0 end)
+    pcall(function() hum.JumpPower = 0 end)
+    pcall(function() hum.PlatformStand = true end)
 end
 
 local function unfreezeCharacter()
     local char = player.Character
     if not char then return end
     local hum = char:FindFirstChildOfClass("Humanoid")
-    if hum then hum.PlatformStand = false end
-    task.spawn(function()
-        for _, part in ipairs(char:GetDescendants()) do
-            if part:IsA("BasePart") and part.Anchored then part.Anchored = false end
-        end
-    end)
+    if not hum then return end
+    pcall(function() hum.PlatformStand = false end)
+    local snap = frozenSnapshot
+    frozenSnapshot = nil
+    if snap then
+        pcall(function() hum.WalkSpeed = snap.walk end)
+        pcall(function() hum.JumpPower = snap.jump end)
+    end
+    -- Freefall is not a grounded state. Pushing it while standing leaves the humanoid
+    -- playing no idle and crawling around on the fall animation.
+    pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
+end
+
+local function resumeGrounded(hum)
+    if not hum then return end
+    pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
 end
 
 local function stopAllTracks()
@@ -392,20 +409,31 @@ local function setSlotAnimations(animate, slotName, anims)
     return applied
 end
 
+-- Freeze, do the slot work, always unfreeze. A throw between the two used to leave
+-- PlatformStand on and locomotion at zero, which is the heavy, stiff character.
+local function withFreeze(hum, work)
+    freezeCharacter()
+    task.wait(0.1)
+    pcall(stopAllTracks)
+    local ok, result = pcall(work)
+    if not ok then
+        warn("[PinkEmotes] slot apply failed: " .. tostring(result))
+    end
+    unfreezeCharacter()
+    task.wait(0.05)
+    resumeGrounded(hum)
+    return ok and result or nil
+end
+
 local function applySlotWithFreeze(animate, slotName, anims)
     local char = player.Character
     if not char then return 0 end
     local hum = char:FindFirstChildOfClass("Humanoid")
     if not hum then return 0 end
 
-    freezeCharacter()
-    wait(0.1)
-    stopAllTracks()
-    local applied = setSlotAnimations(animate, slotName, anims)
-    hum:ChangeState(Enum.HumanoidStateType.Freefall)
-    wait(0.1)
-    unfreezeCharacter()
-    return applied
+    return withFreeze(hum, function()
+        return setSlotAnimations(animate, slotName, anims)
+    end) or 0
 end
 
 local function applyAllSlotsWithFreeze(animate, allAnimData)
@@ -414,17 +442,13 @@ local function applyAllSlotsWithFreeze(animate, allAnimData)
     local hum = char:FindFirstChildOfClass("Humanoid")
     if not hum then return 0 end
 
-    freezeCharacter()
-    wait(0.1)
-    stopAllTracks()
-    local totalApplied = 0
-    for slotName, anims in pairs(allAnimData) do
-        totalApplied = totalApplied + setSlotAnimations(animate, slotName, anims)
-    end
-    hum:ChangeState(Enum.HumanoidStateType.Freefall)
-    wait(0.1)
-    unfreezeCharacter()
-    return totalApplied
+    return withFreeze(hum, function()
+        local totalApplied = 0
+        for slotName, anims in pairs(allAnimData) do
+            totalApplied = totalApplied + setSlotAnimations(animate, slotName, anims)
+        end
+        return totalApplied
+    end) or 0
 end
 
 local function collectBundleAnimData(bundled, slotFilter)
@@ -572,14 +596,10 @@ local function revertSlotWithFreeze(slotName)
     if not char then return false end
     local hum = char:FindFirstChildOfClass("Humanoid")
     if not hum then return false end
-    freezeCharacter()
-    wait(0.1)
-    stopAllTracks()
-    local reverted = revertSlot(slotName)
-    hum:ChangeState(Enum.HumanoidStateType.Freefall)
-    wait(0.1)
-    unfreezeCharacter()
-    return reverted
+
+    return withFreeze(hum, function()
+        return revertSlot(slotName)
+    end) or false
 end
 
 local function revertAllSlotsWithFreeze()
@@ -587,17 +607,14 @@ local function revertAllSlotsWithFreeze()
     if not char then return false end
     local hum = char:FindFirstChildOfClass("Humanoid")
     if not hum then return false end
-    freezeCharacter()
-    wait(0.1)
-    stopAllTracks()
-    local anyReverted = false
-    for _, slotName in ipairs(ANIM_SLOT_NAMES) do
-        if revertSlot(slotName) then anyReverted = true end
-    end
-    hum:ChangeState(Enum.HumanoidStateType.Freefall)
-    wait(0.1)
-    unfreezeCharacter()
-    return anyReverted
+
+    return withFreeze(hum, function()
+        local anyReverted = false
+        for _, slotName in ipairs(ANIM_SLOT_NAMES) do
+            if revertSlot(slotName) then anyReverted = true end
+        end
+        return anyReverted
+    end) or false
 end
 
 -- ============ FORWARD DECLS ============ --
@@ -709,16 +726,19 @@ local TabLayout = Instance.new("UIListLayout")
 TabLayout.FillDirection = Enum.FillDirection.Horizontal
 TabLayout.Padding = UDim.new(0, 4)
 TabLayout.SortOrder = Enum.SortOrder.LayoutOrder
-TabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+TabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Left
 TabLayout.Parent = TabBar
 
 local TAB_TRANSPARENCY = 0.18
 local TAB_TEXT = Color3.fromRGB(255, 255, 255)
+-- three tabs spanning the full bar: (100% - the two 4px gaps) split three ways, so the strip
+-- starts and ends exactly where the search row does instead of floating centred
+local TAB_WIDTH = UDim2.new(1 / 3, -8 / 3, 1, 0)
 
 local function makeTab(order, text, key)
     local b = Instance.new("TextButton")
     b.LayoutOrder = order
-    b.Size = UDim2.new(0.30, 0, 1, 0)
+    b.Size = TAB_WIDTH
     b.Parent = TabBar
     styleButton(b, text, 10)
     b.BackgroundTransparency = TAB_TRANSPARENCY
@@ -1671,6 +1691,8 @@ local function onCharacterAdded(char)
     loadedTracks = {}
     State.applyingAnim = false
     originalAnimData = nil
+    -- a snapshot from the previous body is meaningless; walking around frozen is worse
+    frozenSnapshot = nil
 
     if State.config.AutoReapplyEnabled then
         task.wait(1)
@@ -1738,6 +1760,8 @@ task.spawn(function()
 end)
 
 _G.PinkEmotesCleanup = function()
+    -- never leave the body frozen on unload; the snapshot is the only copy of WalkSpeed
+    if frozenSnapshot then pcall(unfreezeCharacter) end
     pcall(function() ScreenGui:Destroy() end)
     getgenv().PinkEmotes = nil
     _G.PinkEmotesCleanup = nil
@@ -1808,8 +1832,12 @@ local function hardReset(forceGetUp)
 
     killTracks(hum, false)
 
+    -- unfreezeCharacter restores WalkSpeed/JumpPower from the snapshot. Clearing
+    -- PlatformStand alone leaves WalkSpeed at 0 and that is the "heavy" walk.
+    pcall(unfreezeCharacter)
     pcall(function() if hum.PlatformStand then hum.PlatformStand = false end end)
     pcall(function() hum.AutoRotate = true end)
+    -- clean up parts left anchored by a build before this one stopped using Anchored
     pcall(function()
         for _, part in ipairs(char:GetDescendants()) do
             if part:IsA("BasePart") and part.Anchored then part.Anchored = false end
@@ -1885,15 +1913,27 @@ end
 
 -- Poll covers the trip that lands before this script loads, plus the PlatformStand that
 -- IY's volatile trip and this build's freeze pass both leave behind.
-local standSince, fallSince = nil, nil
+local standSince, fallSince, applySince = nil, nil, nil
+local APPLY_STUCK_AFTER = 10
 
 task.spawn(function()
     while task.wait(0.2) do
         pcall(function()
             local char, hum = getChar()
             if not char or not hum or hum.Health <= 0 then
-                standSince, fallSince = nil, nil
+                standSince, fallSince, applySince = nil, nil, nil
                 return
+            end
+
+            -- a crashed apply pass leaves this true forever and every branch below skips
+            if State.applyingAnim then
+                applySince = applySince or os.clock()
+                if (os.clock() - applySince) > APPLY_STUCK_AFTER then
+                    State.applyingAnim = false
+                    applySince = nil
+                end
+            else
+                applySince = nil
             end
 
             if hum.PlatformStand and not State.applyingAnim then
@@ -1942,5 +1982,37 @@ if getgenv().PinkEmotes then
         lastResetAt = os.clock()
         pcall(hardReset, true)
         recoveryBusy = false
+    end
+
+    -- pastes the actual machine state, so a bad trip can be read instead of guessed at
+    getgenv().PinkEmotes.diag = function()
+        local char, hum = getChar()
+        if not char or not hum then
+            print("[PinkEmotes] no character")
+            return
+        end
+        local animator = hum:FindFirstChildOfClass("Animator")
+        local tracks = {}
+        if animator then
+            for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+                tracks[#tracks + 1] = string.format("%s w=%.2f p=%s len=%.2f",
+                    track.Name, track.WeightCurrent or 0, tostring(track.Priority),
+                    track.Length or 0)
+            end
+        end
+        local anchored = 0
+        for _, part in ipairs(char:GetDescendants()) do
+            if part:IsA("BasePart") and part.Anchored then anchored = anchored + 1 end
+        end
+        local animate = char:FindFirstChild("Animate")
+        print(string.format(
+            "[PinkEmotes] state=%s platformStand=%s walk=%.1f jump=%.1f health=%.0f\n" ..
+            "  animate=%s anchoredParts=%d tracks=%d applyingAnim=%s frozen=%s\n  %s",
+            tostring(hum:GetState()), tostring(hum.PlatformStand), hum.WalkSpeed,
+            hum.JumpPower, hum.Health,
+            animate and ("disabled=" .. tostring(animate.Disabled)) or "missing",
+            anchored, #tracks, tostring(State.applyingAnim),
+            tostring(frozenSnapshot ~= nil),
+            table.concat(tracks, "\n  ")))
     end
 end
