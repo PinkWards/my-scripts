@@ -2015,4 +2015,29 @@ if getgenv().PinkEmotes then
             tostring(frozenSnapshot ~= nil),
             table.concat(tracks, "\n  ")))
     end
+
+    -- factory reset for the animation stack: throw away the character's Animate (including
+    -- any custom slot this menu wrote into it) and rebuild it from StarterCharacterScripts
+    getgenv().PinkEmotes.restore = function()
+        local char, hum = getChar()
+        if not char or not hum then print("[PinkEmotes] no character"); return end
+        local starterPlayer = game:GetService("StarterPlayer")
+        local scripts = starterPlayer:FindFirstChild("StarterCharacterScripts")
+        local src = scripts and scripts:FindFirstChild("Animate")
+        if not src then
+            print("[PinkEmotes] no StarterCharacterScripts.Animate in this place")
+            return
+        end
+        pcall(unfreezeCharacter)
+        killTracks(hum, false)
+        local old = char:FindFirstChild("Animate")
+        if old then pcall(function() old:Destroy() end) end
+        local copy = src:Clone()
+        copy.Parent = char
+        State.config.CustomAnimSlots = {}
+        originalAnimData = nil
+        SaveConfig()
+        captureOriginalAnims()
+        print("[PinkEmotes] Animate rebuilt from StarterCharacterScripts, custom slots cleared")
+    end
 end
