@@ -1763,6 +1763,8 @@ getgenv().PinkEmotes = {
 -- Animate to restart until core tracks are actually playing again.
 
 local recoveryBusy = false
+-- a game that legitimately runs no idle tracks would otherwise get a reset every poll tick
+local lastResetAt = -10
 
 local function trackCount(hum)
     local animator = hum and hum:FindFirstChildOfClass("Animator")
@@ -1832,7 +1834,9 @@ end
 
 local function guardedReset(forceGetUp)
     if recoveryBusy then return end
+    if (os.clock() - lastResetAt) < 1.2 then return end
     recoveryBusy = true
+    lastResetAt = os.clock()
     pcall(hardReset, forceGetUp)
     recoveryBusy = false
 end
@@ -1931,5 +1935,12 @@ do
 end
 
 if getgenv().PinkEmotes then
-    getgenv().PinkEmotes.fix = function() guardedReset(true) end
+    -- manual heal, ignores the automatic cooldown
+    getgenv().PinkEmotes.fix = function()
+        if recoveryBusy then return end
+        recoveryBusy = true
+        lastResetAt = os.clock()
+        pcall(hardReset, true)
+        recoveryBusy = false
+    end
 end
