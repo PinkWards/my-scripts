@@ -868,15 +868,11 @@ PickerScroll.Position = UDim2.new(0, 0, 0, 62)
 PickerScroll.BackgroundTransparency = 1
 PickerScroll.BorderSizePixel = 0
 PickerScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-PickerScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
 PickerScroll.ScrollBarThickness = 3
 PickerScroll.ScrollBarImageColor3 = Color3.fromRGB(110, 110, 110)
 PickerScroll.Parent = PickerFrame
 
-local PickerLayout = Instance.new("UIListLayout")
-PickerLayout.Padding = UDim.new(0, 2)
-PickerLayout.SortOrder = Enum.SortOrder.LayoutOrder
-PickerLayout.Parent = PickerScroll
+-- rows are placed by offset; a layout would fight the virtual scroll window
 
 -- --- Bottom bar ---
 local BottomBar = Instance.new("Frame")
@@ -1276,6 +1272,7 @@ setTab = function(key)
     PickerFrame.Visible = false
     PageFrame.Visible = gridTab
     CustomActions.Visible = not gridTab
+    EmoteName.Visible = gridTab
 
     if key == "animation" and #State.animsData == 0 then
         task.spawn(function()
@@ -1331,6 +1328,115 @@ closePicker = function()
     CustomFrame.Visible = true
 end
 
+-- Virtual list: every bundle is reachable by scrolling; only visible rows exist.
+local PICKER_ROW_H = 30
+local PICKER_GAP = 2
+local pickerItems = {}
+local pickerRows = {}
+
+local function applyPicked(item, row)
+    if State.pickerApplying then return end
+    State.pickerApplying = true
+    local slot = State.pickerSlot
+    local label = "  " .. tostring(item.name)
+    row.Text = "  Applying..."
+    row.TextColor3 = Color3.fromRGB(110, 235, 130)
+
+    task.spawn(function()
+        local bundled = item.bundledItems or getBundled(item.id)
+        if not bundled then
+            row.Text = label
+            row.TextColor3 = Color3.fromRGB(235, 235, 235)
+            notify("Custom Anim", "No bundle data for: " .. tostring(item.name), 3)
+            State.pickerApplying = false
+            return
+        end
+
+        local ok = applySlotFromBundle(slot, {id = item.id, name = item.name, bundledItems = bundled})
+        row.Text = label
+        row.TextColor3 = Color3.fromRGB(235, 235, 235)
+        State.pickerApplying = false
+
+        if ok then
+            refreshCustomLabels()
+            notify("Custom Anim", slot .. " set from: " .. tostring(item.name), 3)
+            closePicker()
+        else
+            notify("Custom Anim", "Could not extract " .. slot .. " from: " .. tostring(item.name), 3)
+        end
+    end)
+end
+
+local function ensurePickerRows(n)
+    while #pickerRows < n do
+        local b = Instance.new("TextButton")
+        b.BackgroundColor3 = Color3.fromRGB(8, 8, 8)
+        b.BackgroundTransparency = 0.05
+        b.Size = UDim2.new(1, -4, 0, PICKER_ROW_H - PICKER_GAP)
+        b.Font = Enum.Font.Gotham
+        b.Text = ""
+        b.TextColor3 = Color3.fromRGB(235, 235, 235)
+        b.TextSize = 12
+        b.TextXAlignment = Enum.TextXAlignment.Left
+        b.BorderSizePixel = 0
+        b.AutoButtonColor = true
+        b.Visible = false
+        newCorner(b, 4)
+        b.Parent = PickerScroll
+        b.MouseButton1Click:Connect(function()
+            local idx = b:GetAttribute("itemIndex")
+            local item = idx and pickerItems[idx]
+            if item then applyPicked(item, b) end
+        end)
+        pickerRows[#pickerRows + 1] = b
+    end
+end
+
+local function renderPicker()
+    local count = #pickerItems
+    PickerScroll.CanvasSize = UDim2.fromOffset(0, count * PICKER_ROW_H)
+
+    local viewH = PickerScroll.AbsoluteSize.Y
+    if viewH <= 0 then viewH = 400 end
+    local top = PickerScroll.CanvasPosition.Y
+    local first = math.max(1, math.floor(top / PICKER_ROW_H))
+    local want = math.ceil(viewH / PICKER_ROW_H) + 2
+    if first + want - 1 > count then want = math.max(0, count - first + 1) end
+
+    ensurePickerRows(math.max(want, 1))
+    for i, b in ipairs(pickerRows) do
+        local idx = first + i - 1
+        if i <= want and pickerItems[idx] then
+            b.Visible = true
+            b.Position = UDim2.fromOffset(0, (idx - 1) * PICKER_ROW_H)
+            b:SetAttribute("itemIndex", idx)
+            b.Text = "  " .. tostring(pickerItems[idx].name)
+        else
+            b.Visible = false
+            b:SetAttribute("itemIndex", nil)
+        end
+    end
+end
+
+local function rebuildPickerList(term)
+    term = (term or ""):lower()
+    pickerItems = {}
+    local src = State.animsData
+    if term == "" then
+        for i = 1, #src do pickerItems[i] = src[i] end
+    elseif term:match("^%d+$") then
+        for i = 1, #src do
+            if tostring(src[i].id) == term then pickerItems[#pickerItems + 1] = src[i] end
+        end
+    else
+        for i = 1, #src do
+            if tostring(src[i].name):lower():find(term, 1, true) then pickerItems[#pickerItems + 1] = src[i] end
+        end
+    end
+    PickerScroll.CanvasPosition = Vector2.new(0, 0)
+    renderPicker()
+end
+
 openPicker = function(slotName)
     State.pickerSlot = slotName
     State.pickerApplying = false
@@ -1339,85 +1445,29 @@ openPicker = function(slotName)
     PickerFrame.Visible = true
     CustomFrame.Visible = false
 
-    for _, child in pairs(PickerScroll:GetChildren()) do
-        if child:IsA("TextButton") then child:Destroy() end
-    end
-
     if #State.animsData == 0 then
-        local row = Instance.new("TextLabel")
-        row.BackgroundTransparency = 1
-        row.Size = UDim2.new(1, 0, 0, 30)
-        row.Font = Enum.Font.Gotham
-        row.Text = "Animation list still loading..."
-        row.TextColor3 = Color3.fromRGB(140, 140, 140)
-        row.TextSize = 12
-        row.Parent = PickerScroll
+        pickerItems = {}
+        renderPicker()
         return
     end
-
-    for i = 1, math.min(60, #State.animsData) do
-        local item = State.animsData[i]
-        local row = Instance.new("TextButton")
-        row.LayoutOrder = i
-        row.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-        row.BackgroundTransparency = 0.45
-        row.Size = UDim2.new(1, -4, 0, 30)
-        row.Font = Enum.Font.Gotham
-        row.Text = "  " .. tostring(item.name)
-        row.TextColor3 = Color3.fromRGB(225, 225, 225)
-        row.TextSize = 12
-        row.TextXAlignment = Enum.TextXAlignment.Left
-        row.BorderSizePixel = 0
-        row.AutoButtonColor = true
-        newCorner(row, 4)
-        row.Parent = PickerScroll
-
-        row.MouseButton1Click:Connect(function()
-            if State.pickerApplying then return end
-            State.pickerApplying = true
-            local slot = State.pickerSlot
-            row.Text = "  Applying..."
-            row.TextColor3 = Color3.fromRGB(110, 235, 130)
-
-            task.spawn(function()
-                local bundled = item.bundledItems or getBundled(item.id)
-                if not bundled then
-                    row.Text = "  " .. item.name
-                    row.TextColor3 = Color3.fromRGB(225, 225, 225)
-                    notify("Custom Anim", "No bundle data for: " .. item.name, 3)
-                    State.pickerApplying = false
-                    return
-                end
-
-                local ok = applySlotFromBundle(slot, {id = item.id, name = item.name, bundledItems = bundled})
-                row.Text = "  " .. item.name
-                row.TextColor3 = Color3.fromRGB(225, 225, 225)
-                State.pickerApplying = false
-
-                if ok then
-                    refreshCustomLabels()
-                    notify("Custom Anim", slot .. " set from: " .. item.name, 3)
-                    closePicker()
-                else
-                    notify("Custom Anim", "Could not extract " .. slot .. " from: " .. item.name, 3)
-                end
-            end)
-        end)
-    end
+    rebuildPickerList("")
 end
 
 local pickerDebounce = nil
 PickerSearch:GetPropertyChangedSignal("Text"):Connect(function()
     if pickerDebounce then pcall(function() task.cancel(pickerDebounce) end) end
-    pickerDebounce = task.delay(0.35, function()
-        local term = PickerSearch.Text:lower()
-        for _, child in pairs(PickerScroll:GetChildren()) do
-            if child:IsA("TextButton") then
-                child.Visible = (term == "" or child.Text:lower():find(term, 1, true) ~= nil)
-            end
-        end
+    pickerDebounce = task.delay(0.3, function()
+        rebuildPickerList(PickerSearch.Text)
         pickerDebounce = nil
     end)
+end)
+
+PickerScroll:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
+    if PickerFrame.Visible then renderPicker() end
+end)
+
+PickerScroll:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+    if PickerFrame.Visible then renderPicker() end
 end)
 
 PickerBack.MouseButton1Click:Connect(closePicker)
@@ -1426,8 +1476,8 @@ for idx, slotName in ipairs(ANIM_SLOT_NAMES) do
     local row = Instance.new("Frame")
     row.Name = "Row_" .. slotName
     row.LayoutOrder = idx
-    row.BackgroundColor3 = Color3.new(0, 0, 0)
-    row.BackgroundTransparency = 0.5
+    row.BackgroundColor3 = Color3.new(0.06, 0.06, 0.06)
+    row.BackgroundTransparency = 0.05
     row.Size = UDim2.new(1, 0, 0, 38)
     row.BorderSizePixel = 0
     newCorner(row, 6)
