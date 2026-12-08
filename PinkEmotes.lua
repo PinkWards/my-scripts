@@ -717,7 +717,9 @@ styleButton(ReButton, "RE", 12)
 -- --- Tab strip ---
 local TabBar = Instance.new("Frame")
 TabBar.BackgroundTransparency = 1
-TabBar.Size = UDim2.new(1, 0, 0.052, 0)
+-- same box as the search field: 0.90 of the bar minus its 4px. Tabs then start and end on
+-- the search row and the grid instead of running under the RE button.
+TabBar.Size = UDim2.new(0.90, -4, 0.052, 0)
 TabBar.Position = UDim2.new(0, 0, 0.078, 0)
 TabBar.BorderSizePixel = 0
 TabBar.Parent = BackFrame
@@ -1811,6 +1813,111 @@ local function killTracks(hum, keepCore)
     pcall(cleanupAllTracks)
 end
 
+-- ============ LOCOMOTION FALLBACK ============ --
+-- When Animate stops producing idle/walk/run there is no call that forces it back: the
+-- animation assets live in that script's folder and only it plays them. Instead of leaving
+-- the body rigid, load the same ids straight off the character's Animate folder and drive
+-- them here. The moment Animate plays anything again, this steps out of the way.
+local FALLBACK_ASSETS = {
+    idle = "rbxassetid://507766666",
+    run  = "rbxassetid://507777826",
+}
+
+local fallback = { tracks = {}, active = false, announced = false, attempts = 0 }
+
+local function collectFallbackIds(char, slot)
+    local ids = {}
+    local animate = char and char:FindFirstChild("Animate")
+    local folder = animate and animate:FindFirstChild(slot)
+    if folder then
+        for _, anim in ipairs(folder:GetChildren()) do
+            if anim:IsA("Animation") and anim.AnimationId ~= "" then
+                ids[#ids + 1] = anim.AnimationId
+            end
+        end
+    end
+    if #ids == 0 and FALLBACK_ASSETS[slot] then
+        ids[1] = FALLBACK_ASSETS[slot]
+    end
+    return ids
+end
+
+local function buildFallback(char, hum)
+    local animator = hum:FindFirstChildOfClass("Animator")
+    if not animator then return false end
+    fallback.tracks = {}
+    for _, slot in ipairs({"idle", "run"}) do
+        local made = {}
+        for _, id in ipairs(collectFallbackIds(char, slot)) do
+            local anim = Instance.new("Animation")
+            anim.AnimationId = id
+            local ok, track = pcall(function() return animator:LoadAnimation(anim) end)
+            anim:Destroy()
+            if ok and typeof(track) == "Instance" then
+                track.Looped = true
+                track.Priority = (slot == "idle") and Enum.AnimationPriority.Idle
+                    or Enum.AnimationPriority.Movement
+                made[#made + 1] = track
+            end
+        end
+        fallback.tracks[slot] = made
+    end
+    return #fallback.tracks.idle > 0
+end
+
+local function fallbackOwns()
+    local n = 0
+    for _, list in pairs(fallback.tracks) do
+        for _, track in ipairs(list) do
+            if track.IsPlaying then n = n + 1 end
+        end
+    end
+    return n
+end
+
+local function stopFallback()
+    for _, list in pairs(fallback.tracks) do
+        for _, track in ipairs(list) do
+            pcall(function() track:Stop(0.15) end)
+        end
+    end
+    fallback.tracks = {}
+    fallback.active = false
+end
+
+local function syncFallback(hum)
+    if not fallback.active then return end
+    local moving = hum.MoveDirection.Magnitude > 0.1
+    for _, track in ipairs(fallback.tracks.idle or {}) do
+        if moving then
+            pcall(function() track:Stop(0.2) end)
+        elseif not track.IsPlaying then
+            pcall(function() track:Play(0.2) end)
+        end
+    end
+    for _, track in ipairs(fallback.tracks.run or {}) do
+        if moving then
+            if not track.IsPlaying then pcall(function() track:Play(0.2) end) end
+        else
+            pcall(function() track:Stop(0.2) end)
+        end
+    end
+end
+
+local function ensureFallback()
+    local char, hum = getChar()
+    if not char or not hum then return end
+    if fallback.active then return end
+    if not buildFallback(char, hum) then return end
+    fallback.active = true
+    syncFallback(hum)
+    if not fallback.announced then
+        fallback.announced = true
+        warn("[PinkEmotes] Animate produced no tracks after recovery - fallback locomotion is " ..
+             "running. Run getgenv().PinkEmotes.diag() and send the output.")
+    end
+end
+
 -- Restart the character's Animate controller. A Disabled flip tears down the old script
 -- context and starts a new one, which is the only thing that reloads idle/walk/run after
 -- the tracks were stopped underneath it.
@@ -1882,6 +1989,9 @@ local function superviseHumanoid(hum)
             -- kill the emote the frame the fall starts; it sits at Action priority and
             -- outranks the get-up for as long as it runs
             pcall(function() killTracks(hum, true) end)
+            -- the fall is a fresh chance for Animate to come back, so drop our stand-ins
+            stopFallback()
+            fallback.attempts = 0
 
             -- anything still down after this is stuck, not falling: push it up
             for _, delay in ipairs({0.9, 1.7, 2.6}) do
@@ -1908,6 +2018,8 @@ local function superviseHumanoid(hum)
 
     hum.Died:Connect(function()
         recoveryBusy = false
+        stopFallback()
+        fallback.attempts = 0
     end)
 end
 
@@ -1957,8 +2069,30 @@ task.spawn(function()
                 fallSince = nil
                 -- upright, idle state, nothing animating: the pose that never unsticks
                 if (state == Enum.HumanoidStateType.Running or state == Enum.HumanoidStateType.Landed)
-                and not State.applyingAnim and trackCount(hum) == 0 then
-                    guardedReset(false)
+                and not State.applyingAnim then
+                    local ours = fallbackOwns()
+                    local others = trackCount(hum) - ours
+                    if fallback.active then
+                        syncFallback(hum)
+                    end
+                    if others <= 0 then
+                        if fallback.active then
+                            -- Animate is still dead; ours is playing, stop poking it
+                        elseif fallback.attempts < 2 then
+                            fallback.attempts = fallback.attempts + 1
+                            guardedReset(false)
+                        else
+                            ensureFallback()
+                        end
+                    elseif fallback.active then
+                        -- Animate came back on its own: hand locomotion back to it
+                        stopFallback()
+                        fallback.attempts = 0
+                    else
+                        fallback.attempts = 0
+                    end
+                elseif fallback.active then
+                    syncFallback(hum)
                 end
             end
         end)
