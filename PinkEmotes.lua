@@ -1,4 +1,4 @@
--- PinkEmotes (grid edition) — PinkWards backend, OGemotes look, tabbed + paged
+-- PinkEmotes (grid edition) - PinkWards backend, OGemotes look, tabbed + paged
 -- Always build. A stale guard from the old wheel build used to swallow this script
 -- silently, which left the native emote wheel on screen and no grid.
 if _G.PinkEmotesCleanup then pcall(_G.PinkEmotesCleanup) end
@@ -664,7 +664,7 @@ BackFrame.BackgroundTransparency = 1
 BackFrame.BorderSizePixel = 0
 BackFrame.Parent = ScreenGui
 
--- --- Top bar: Close | Random | Search | Sort ---
+-- --- Top bar: search + RE, nothing else ---
 local TopBar = Instance.new("Frame")
 TopBar.BackgroundTransparency = 1
 TopBar.Size = UDim2.new(1, 0, 0.072, 0)
@@ -672,24 +672,10 @@ TopBar.Position = UDim2.new(0, 0, 0, 0)
 TopBar.BorderSizePixel = 0
 TopBar.Parent = BackFrame
 
-local CloseButton = Instance.new("TextButton")
-CloseButton.Position = UDim2.new(0, 0, 0.5, 0)
-CloseButton.AnchorPoint = Vector2.new(0, 0.5)
-CloseButton.Size = UDim2.new(0.10, 0, 0.92, 0)
-CloseButton.Parent = TopBar
-styleButton(CloseButton, "Close", 12)
-
-local RandomButton = Instance.new("TextButton")
-RandomButton.Position = UDim2.new(0.105, 0, 0.5, 0)
-RandomButton.AnchorPoint = Vector2.new(0, 0.5)
-RandomButton.Size = UDim2.new(0.115, 0, 0.92, 0)
-RandomButton.Parent = TopBar
-styleButton(RandomButton, "Random", 12)
-
 local SearchBar = Instance.new("TextBox")
-SearchBar.Position = UDim2.new(0.225, 0, 0.5, 0)
+SearchBar.Position = UDim2.new(0, 0, 0.5, 0)
 SearchBar.AnchorPoint = Vector2.new(0, 0.5)
-SearchBar.Size = UDim2.new(0.545, 0, 0.92, 0)
+SearchBar.Size = UDim2.new(0.90, -4, 0.92, 0)
 SearchBar.BackgroundColor3 = Color3.new(0, 0, 0)
 SearchBar.BackgroundTransparency = 0.15
 SearchBar.BorderSizePixel = 0
@@ -705,18 +691,11 @@ SearchBar.Parent = TopBar
 newCorner(SearchBar)
 
 local ReButton = Instance.new("TextButton")
-ReButton.Position = UDim2.new(0.775, 0, 0.5, 0)
-ReButton.AnchorPoint = Vector2.new(0, 0.5)
-ReButton.Size = UDim2.new(0.075, 0, 0.92, 0)
+ReButton.Position = UDim2.new(1, 0, 0.5, 0)
+ReButton.AnchorPoint = Vector2.new(1, 0.5)
+ReButton.Size = UDim2.new(0.09, 0, 0.92, 0)
 ReButton.Parent = TopBar
 styleButton(ReButton, "RE", 12)
-
-local SortButton = Instance.new("TextButton")
-SortButton.Position = UDim2.new(1, 0, 0.5, 0)
-SortButton.AnchorPoint = Vector2.new(1, 0.5)
-SortButton.Size = UDim2.new(0.11, 0, 0.92, 0)
-SortButton.Parent = TopBar
-styleButton(SortButton, "Sort", 12)
 
 -- --- Tab strip ---
 local TabBar = Instance.new("Frame")
@@ -730,16 +709,20 @@ local TabLayout = Instance.new("UIListLayout")
 TabLayout.FillDirection = Enum.FillDirection.Horizontal
 TabLayout.Padding = UDim.new(0, 4)
 TabLayout.SortOrder = Enum.SortOrder.LayoutOrder
+TabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
 TabLayout.Parent = TabBar
+
+local TAB_TRANSPARENCY = 0.18
+local TAB_TEXT = Color3.fromRGB(255, 255, 255)
 
 local function makeTab(order, text, key)
     local b = Instance.new("TextButton")
     b.LayoutOrder = order
-    b.Size = UDim2.new(0.25, 0, 1, 0)
+    b.Size = UDim2.new(0.30, 0, 1, 0)
     b.Parent = TabBar
     styleButton(b, text, 10)
-    b.BackgroundTransparency = 0.30
-    b.TextColor3 = Color3.fromRGB(175, 175, 175)
+    b.BackgroundTransparency = TAB_TRANSPARENCY
+    b.TextColor3 = TAB_TEXT
     b.MouseButton1Click:Connect(function() setTab(key) end)
     return b
 end
@@ -748,16 +731,11 @@ UI.TabEmote = makeTab(1, "EMOTES", "emote")
 UI.TabAnim  = makeTab(2, "ANIMATIONS", "animation")
 UI.TabCustom = makeTab(3, "CUSTOM ANIM", "custom")
 
+-- all three tabs share one look; the content below tells you which one is open
 local function paintTabs()
-    local map = {emote = UI.TabEmote, animation = UI.TabAnim, custom = UI.TabCustom}
-    for key, b in pairs(map) do
-        if key == State.tab then
-            b.BackgroundTransparency = 0.05
-            b.TextColor3 = Color3.new(1, 1, 1)
-        else
-            b.BackgroundTransparency = 0.30
-            b.TextColor3 = Color3.fromRGB(175, 175, 175)
-        end
+    for _, b in pairs({UI.TabEmote, UI.TabAnim, UI.TabCustom}) do
+        b.BackgroundTransparency = TAB_TRANSPARENCY
+        b.TextColor3 = TAB_TEXT
     end
 end
 
@@ -1558,7 +1536,6 @@ ClearAllBtn.MouseButton1Click:Connect(function()
 end)
 
 -- ============ TOP BAR EVENTS ============ --
-CloseButton.MouseButton1Click:Connect(function() ScreenGui.Enabled = false end)
 
 local searchDebounce = nil
 SearchBar:GetPropertyChangedSignal("Text"):Connect(function()
@@ -1570,10 +1547,6 @@ SearchBar:GetPropertyChangedSignal("Text"):Connect(function()
         searchItems(SearchBar.Text)
         searchDebounce = nil
     end)
-end)
-
-SortButton.MouseButton1Click:Connect(function()
-    SortFrame.Visible = not SortFrame.Visible
 end)
 
 local function paintAutoReapply()
@@ -1600,18 +1573,6 @@ ReButton.MouseButton1Click:Connect(function()
             elseif last then applyAnim(last) end
         end)
     end
-end)
-
-RandomButton.MouseButton1Click:Connect(function()
-    local list = State.combinedCache
-    if #list == 0 then notify("Random", "Nothing loaded yet", 2); return end
-    local pick = list[math.random(1, #list)]
-    if State.mode == "animation" then
-        applyAnim(pick.data)
-    else
-        task.spawn(function() playEmote(pick.data.id) end)
-    end
-    EmoteName.Text = tostring(pick.data.name)
 end)
 
 -- ============ DATA FETCH ============ --
@@ -1793,111 +1754,182 @@ getgenv().PinkEmotes = {
 }
 
 -- ============ TRIP / STIFF-POSE RECOVERY ============ --
--- IY's trip does humanoid:ChangeState(FallingDown) and throws the root forward. The freeze
--- pass in this build sets PlatformStand and anchors every BasePart; if a trip lands inside
--- or right after one, the humanoid ends up on its feet with no idle/walk/run tracks and you
--- stand there stiff. Unanchor, clear the flag, restart Animate, push the state machine.
+-- IY trip = humanoid:ChangeState(FallingDown) + root velocity; `trip <n> true` also sets
+-- PlatformStand for 1.5s. Two things then leave you stiff on your feet:
+--   1. the character's Animate controller keeps the last emote (Action priority) playing,
+--   2. the freeze pass in this build anchors every BasePart and sets PlatformStand, so the
+--      humanoid lands holding a pose with no idle/walk/run tracks running.
+-- This block kills the emote on the falling edge, then watches the state machine and forces
+-- Animate to restart until core tracks are actually playing again.
 
-local function stopActionTracks()
-    local _, hum = getChar()
-    if not hum then return end
-    local animator = hum:FindFirstChildOfClass("Animator")
-    if not animator then return end
-    for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
-        local p = track.Priority
-        if p == Enum.AnimationPriority.Action or p == Enum.AnimationPriority.Action2
-        or p == Enum.AnimationPriority.Action3 or p == Enum.AnimationPriority.Action4 then
-            pcall(function() track:Stop(0); track:Destroy() end)
+local recoveryBusy = false
+
+local function trackCount(hum)
+    local animator = hum and hum:FindFirstChildOfClass("Animator")
+    if not animator then return 0 end
+    local ok, tracks = pcall(function() return animator:GetPlayingAnimationTracks() end)
+    return (ok and #tracks) or 0
+end
+
+local function killTracks(hum, keepCore)
+    pcall(function()
+        local animator = hum:FindFirstChildOfClass("Animator")
+        if not animator then return end
+        for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+            local p = track.Priority
+            if not keepCore or (p ~= Enum.AnimationPriority.Core and p ~= Enum.AnimationPriority.Idle) then
+                pcall(function() track:Stop(0); track:Destroy() end)
+            end
         end
-    end
-    loadedTracks = {}
+    end)
+    pcall(cleanupAllTracks)
 end
 
-local function restartAnimateScript(char)
-    if not char then return end
+-- Restart the character's Animate controller. A Disabled flip tears down the old script
+-- context and starts a new one, which is the only thing that reloads idle/walk/run after
+-- the tracks were stopped underneath it.
+local function reloadAnimate(char)
+    if not char then return false end
     local animate = char:FindFirstChild("Animate")
-    if not animate then return end
+    if not animate then return false end
     pcall(function() animate.Disabled = true end)
-    task.wait(0.08)
+    task.wait(0.06)
     pcall(function() animate.Disabled = false end)
+    task.wait(0.06)
+    return true
 end
 
-local function repairCharacter(forceState)
+local function hardReset(forceGetUp)
     local char, hum = getChar()
-    if not char or not hum then return end
-    stopActionTracks()
+    if not char or not hum then return false end
+    if hum.Health <= 0 then return false end
+
+    killTracks(hum, false)
+
     pcall(function() if hum.PlatformStand then hum.PlatformStand = false end end)
+    pcall(function() hum.AutoRotate = true end)
     pcall(function()
         for _, part in ipairs(char:GetDescendants()) do
             if part:IsA("BasePart") and part.Anchored then part.Anchored = false end
         end
     end)
-    restartAnimateScript(char)
-    if forceState then
+
+    reloadAnimate(char)
+
+    if forceGetUp then
         pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
-        task.wait(0.35)
-        pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
-        restartAnimateScript(char)
+        task.wait(0.22)
     end
+    pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
+    task.wait(0.12)
+
+    -- still nothing playing after the reload: one more flip, this time after the state push
+    if trackCount(hum) == 0 then
+        reloadAnimate(char)
+    end
+    return true
 end
 
+local function guardedReset(forceGetUp)
+    if recoveryBusy then return end
+    recoveryBusy = true
+    pcall(hardReset, forceGetUp)
+    recoveryBusy = false
+end
+
+local FALL_STATES = {
+    [Enum.HumanoidStateType.FallingDown] = true,
+    [Enum.HumanoidStateType.Ragdoll] = true,
+}
+
+local function superviseHumanoid(hum)
+    if not hum then return end
+
+    hum.StateChanged:Connect(function(_, newState)
+        if FALL_STATES[newState] then
+            -- kill the emote the frame the fall starts; it sits at Action priority and
+            -- outranks the get-up for as long as it runs
+            pcall(function() killTracks(hum, true) end)
+
+            -- anything still down after this is stuck, not falling: push it up
+            for _, delay in ipairs({0.9, 1.7, 2.6}) do
+                task.delay(delay, function()
+                    if not hum.Parent then return end
+                    local state = hum:GetState()
+                    if FALL_STATES[state] then
+                        guardedReset(true)
+                    end
+                end)
+            end
+        elseif newState == Enum.HumanoidStateType.GettingUp
+            or newState == Enum.HumanoidStateType.Running
+            or newState == Enum.HumanoidStateType.Landed then
+            -- on your feet with zero tracks is the stiff pose
+            task.delay(0.45, function()
+                if not hum.Parent or recoveryBusy then return end
+                if trackCount(hum) == 0 then
+                    guardedReset(false)
+                end
+            end)
+        end
+    end)
+
+    hum.Died:Connect(function()
+        recoveryBusy = false
+    end)
+end
+
+-- Poll covers the trip that lands before this script loads, plus the PlatformStand that
+-- IY's volatile trip and this build's freeze pass both leave behind.
 local standSince, fallSince = nil, nil
 
 task.spawn(function()
     while task.wait(0.2) do
         pcall(function()
             local char, hum = getChar()
-            if not char or not hum then
+            if not char or not hum or hum.Health <= 0 then
                 standSince, fallSince = nil, nil
                 return
             end
 
             if hum.PlatformStand and not State.applyingAnim then
                 standSince = standSince or os.clock()
-                if os.clock() - standSince > 1.5 then
-                    repairCharacter(false)
+                if (os.clock() - standSince) > 1.4 then
+                    guardedReset(false)
                     standSince = nil
                 end
             else
                 standSince = nil
             end
 
-            if hum:GetState() == Enum.HumanoidStateType.FallingDown
-            or hum:GetState() == Enum.HumanoidStateType.Ragdoll then
+            local state = hum:GetState()
+            if FALL_STATES[state] then
                 fallSince = fallSince or os.clock()
-                if os.clock() - fallSince > 1.2 then
-                    repairCharacter(true)
+                if (os.clock() - fallSince) > 1.0 then
+                    guardedReset(true)
                     fallSince = nil
                 end
             else
                 fallSince = nil
+                -- upright, idle state, nothing animating: the pose that never unsticks
+                if (state == Enum.HumanoidStateType.Running or state == Enum.HumanoidStateType.Landed)
+                and not State.applyingAnim and trackCount(hum) == 0 then
+                    guardedReset(false)
+                end
             end
         end)
     end
 end)
 
-local function watchHumanoid(hum)
-    if not hum then return end
-
-    hum.StateChanged:Connect(function(_, newState)
-        if State.applyingAnim then return end
-        if newState == Enum.HumanoidStateType.FallingDown
-        or newState == Enum.HumanoidStateType.Ragdoll
-        or newState == Enum.HumanoidStateType.GettingUp then
-            stopActionTracks()
-        end
-    end)
-
-    hum.Died:Connect(function()
-        standSince, fallSince = nil, nil
+do
+    local _, hum = getChar()
+    if hum then superviseHumanoid(hum) end
+    player.CharacterAdded:Connect(function(char)
+        local h = char:WaitForChild("Humanoid", 15)
+        if h then superviseHumanoid(h) end
     end)
 end
 
-do
-    local _, hum = getChar()
-    if hum then watchHumanoid(hum) end
-    player.CharacterAdded:Connect(function(char)
-        local h = char:WaitForChild("Humanoid", 10)
-        if h then watchHumanoid(h) end
-    end)
+if getgenv().PinkEmotes then
+    getgenv().PinkEmotes.fix = function() guardedReset(true) end
 end
