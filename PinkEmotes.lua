@@ -629,7 +629,7 @@ end
 local function styleButton(b, text, textSize)
     b.BorderSizePixel = 0
     b.BackgroundColor3 = Color3.new(0, 0, 0)
-    b.BackgroundTransparency = 0.3
+    b.BackgroundTransparency = 0.12
     b.TextColor3 = Color3.new(1, 1, 1)
     b.Font = Enum.Font.GothamBold
     b.TextScaled = false
@@ -691,7 +691,7 @@ SearchBar.Position = UDim2.new(0.225, 0, 0.5, 0)
 SearchBar.AnchorPoint = Vector2.new(0, 0.5)
 SearchBar.Size = UDim2.new(0.545, 0, 0.92, 0)
 SearchBar.BackgroundColor3 = Color3.new(0, 0, 0)
-SearchBar.BackgroundTransparency = 0.3
+SearchBar.BackgroundTransparency = 0.15
 SearchBar.BorderSizePixel = 0
 SearchBar.Font = Enum.Font.GothamBold
 SearchBar.PlaceholderText = "Search by name or ID..."
@@ -738,8 +738,8 @@ local function makeTab(order, text, key)
     b.Size = UDim2.new(0.25, 0, 1, 0)
     b.Parent = TabBar
     styleButton(b, text, 10)
-    b.BackgroundTransparency = 0.55
-    b.TextColor3 = Color3.fromRGB(150, 150, 150)
+    b.BackgroundTransparency = 0.30
+    b.TextColor3 = Color3.fromRGB(175, 175, 175)
     b.MouseButton1Click:Connect(function() setTab(key) end)
     return b
 end
@@ -752,11 +752,11 @@ local function paintTabs()
     local map = {emote = UI.TabEmote, animation = UI.TabAnim, custom = UI.TabCustom}
     for key, b in pairs(map) do
         if key == State.tab then
-            b.BackgroundTransparency = 0.3
+            b.BackgroundTransparency = 0.05
             b.TextColor3 = Color3.new(1, 1, 1)
         else
-            b.BackgroundTransparency = 0.55
-            b.TextColor3 = Color3.fromRGB(150, 150, 150)
+            b.BackgroundTransparency = 0.30
+            b.TextColor3 = Color3.fromRGB(175, 175, 175)
         end
     end
 end
@@ -893,17 +893,17 @@ PageFrame.BorderSizePixel = 0
 PageFrame.Parent = BottomBar
 
 local PageLeft = Instance.new("TextButton")
-PageLeft.Size = UDim2.new(0.075, 0, 0.88, 0)
-PageLeft.Position = UDim2.new(0.345, 0, 0.5, 0)
+PageLeft.Size = UDim2.new(0.08, 0, 0.88, 0)
+PageLeft.Position = UDim2.new(0.315, 0, 0.5, 0)
 PageLeft.AnchorPoint = Vector2.new(0, 0.5)
 PageLeft.Parent = PageFrame
 styleButton(PageLeft, "<")
 
 local PageLabel = Instance.new("TextBox")
 PageLabel.BackgroundColor3 = Color3.new(0, 0, 0)
-PageLabel.BackgroundTransparency = 0.3
+PageLabel.BackgroundTransparency = 0.12
 PageLabel.BorderSizePixel = 0
-PageLabel.Size = UDim2.new(0.175, 0, 0.88, 0)
+PageLabel.Size = UDim2.new(0.16, 0, 0.88, 0)
 PageLabel.Position = UDim2.new(0.5, 0, 0.5, 0)
 PageLabel.AnchorPoint = Vector2.new(0.5, 0.5)
 PageLabel.Font = Enum.Font.GothamBold
@@ -916,8 +916,8 @@ PageLabel.Parent = PageFrame
 newCorner(PageLabel)
 
 local PageRight = Instance.new("TextButton")
-PageRight.Size = UDim2.new(0.075, 0, 0.88, 0)
-PageRight.Position = UDim2.new(0.655, 0, 0.5, 0)
+PageRight.Size = UDim2.new(0.08, 0, 0.88, 0)
+PageRight.Position = UDim2.new(0.685, 0, 0.5, 0)
 PageRight.AnchorPoint = Vector2.new(1, 0.5)
 PageRight.Parent = PageFrame
 styleButton(PageRight, ">")
