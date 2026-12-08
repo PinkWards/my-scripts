@@ -615,8 +615,8 @@ local UI = {}
 local FavoriteOff = "rbxassetid://10651060677"
 local FavoriteOn  = "rbxassetid://10651061109"
 
-local CELL = 46
-local CELL_PAD = 3
+local CELL = 52
+local CELL_PAD = 4
 local STEP = CELL + CELL_PAD
 
 local function newCorner(parent, radius)
@@ -657,7 +657,7 @@ end
 
 local BackFrame = Instance.new("Frame")
 BackFrame.Name = "BackFrame"
-BackFrame.Size = UDim2.new(0.52, 0, 0.62, 0)
+BackFrame.Size = UDim2.new(0.62, 0, 0.74, 0)
 BackFrame.AnchorPoint = Vector2.new(0.5, 0.5)
 BackFrame.Position = UDim2.new(0.5, 0, 0.5, 0)
 BackFrame.BackgroundTransparency = 1
