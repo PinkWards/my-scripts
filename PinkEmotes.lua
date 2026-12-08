@@ -2028,6 +2028,18 @@ local function stopActionTracks()
     State.currentEmoteTrack = nil
 end
 
+-- The Animate controller was toggled off and on here from 40b7bb8 until caaf532 dropped it.
+-- Without that restart the humanoid is on its feet with no idle/walk/run tracks running:
+-- the stiff standing pose. Put it back.
+local function restartAnimateScript(char)
+    if not char then return end
+    local animate = char:FindFirstChild("Animate")
+    if not animate then return end
+    pcall(function() animate.Disabled = true end)
+    task.wait(0.08)
+    pcall(function() animate.Disabled = false end)
+end
+
 local function repairCharacter()
     local char, hum = getChar()
     if not char or not hum then return end
@@ -2037,6 +2049,7 @@ local function repairCharacter()
             if part:IsA("BasePart") and part.Anchored then part.Anchored = false end
         end
     end)
+    restartAnimateScript(char)
 end
 
 local platformStandSince = nil
@@ -2069,6 +2082,7 @@ task.spawn(function()
                     pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
                     task.wait(0.35)
                     pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
+                    restartAnimateScript(char)
                     fallSince = nil
                 end
             else
