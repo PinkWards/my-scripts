@@ -1,9 +1,12 @@
-if _G.EmotesGUIRunning then return end
+-- PinkEmotes (grid edition) — PinkWards backend, OGemotes look, tabbed + paged
+-- Always build. A stale guard from the old wheel build used to swallow this script
+-- silently, which left the native emote wheel on screen and no grid.
+if _G.PinkEmotesCleanup then pcall(_G.PinkEmotesCleanup) end
 _G.EmotesGUIRunning = true
+_G.PinkEmotesRunning = true
 
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
-local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local CoreGui = game:GetService("CoreGui")
 local StarterGui = game:GetService("StarterGui")
@@ -14,27 +17,22 @@ local player = Players.LocalPlayer
 local EMOTE_URL = "https://raw.githubusercontent.com/PinkWards/emote-sniper/refs/heads/main/EmoteSniper.json"
 local ANIM_URL = "https://raw.githubusercontent.com/PinkWards/emote-sniper/refs/heads/main/AnimationSniper.json"
 
+-- ============ STATE ============ --
 local State = {
-    mode = "emote",
+    tab = "emote",          -- "emote" | "animation" | "custom"
+    mode = "emote",         -- drives favorites bucket + active grid list
     currentPage = 1,
-    itemsPerPage = 8,
     totalPages = 1,
+    itemsPerPage = 60,
     emotesData = {},
     animsData = {},
     filteredEmotes = {},
     filteredAnims = {},
     favEmotes = {},
     favAnims = {},
-    favEnabled = false,
     isLoadingEmotes = false,
     isLoadingAnims = false,
-    currentEmoteTrack = nil,
-    lastAction = 0,
     favSetVersion = 0,
-    guiCreated = false,
-    wheelCache = nil,
-    lastWheelCheck = 0,
-    autoReapplyEnabled = false,
     favFileName = "FavoriteEmotes.json",
     favAnimFileName = "FavoriteAnimation.json",
     favLookupEmote = {},
@@ -42,26 +40,21 @@ local State = {
     normalListCache = nil,
     normalListCacheVersion = -1,
     normalListCacheMode = "",
-    lastSearchTerm = "",
-    lastDisplayPage = -1,
-    lastDisplayMode = "",
-    lastDisplayFavVer = -1,
-    currentOperationToken = 0,
-    hudEditorActive = false,
-    favoriteIconId = "rbxassetid://97307461910825",
-    globalClickConn = nil,
-    currentPageItems = {},
     applyingAnim = false,
+    lastSearchTerm = "",
+    cacheDirty = true,
+    combinedCache = {},
+    pickerSlot = "",
+    pickerApplying = false,
     config = {
         NotifyEnabled = true,
-        HUDPositions = {},
         AutoReapplyEnabled = false,
         CustomAnimSlots = {},
+        SortOrder = "favfirst",
     }
 }
 
 getgenv().lastAnim = getgenv().lastAnim or nil
-
 local ConfigPath = "PinkWards/Config.json"
 
 local function SaveConfig()
@@ -73,42 +66,10 @@ end
 local function LoadConfig()
     if isfile and isfile(ConfigPath) then
         local ok, data = pcall(function() return HttpService:JSONDecode(readfile(ConfigPath)) end)
-        if ok and data then
-            for k, v in pairs(data) do State.config[k] = v end
-        end
+        if ok and data then for k, v in pairs(data) do State.config[k] = v end end
     end
-    State.autoReapplyEnabled = State.config.AutoReapplyEnabled or false
     if not State.config.CustomAnimSlots then State.config.CustomAnimSlots = {} end
-end
-
-local Themes = {}
-local currentThemeName = "Default"
-local DefaultTheme = {
-    Background = {30, 30, 30},
-    ImageColor = {255, 255, 255},
-    IconColors = {
-        Left = {180, 180, 180},
-        Right = {180, 180, 180},
-        Favorite = {255, 170, 50},
-        Mode = {255, 255, 255},
-        Auto = {255, 255, 255}
-    },
-}
-
-local function LoadThemes() Themes = {Default = DefaultTheme} end
-
-local function GetIconColor(key)
-    local theme = Themes[currentThemeName]
-    if theme and theme.IconColors and theme.IconColors[key] then
-        local c = theme.IconColors[key]
-        return Color3.fromRGB(c[1], c[2], c[3])
-    end
-    return Color3.fromRGB(255, 255, 255)
-end
-
-local function TableToColor(t)
-    if not t then return Color3.fromRGB(255, 255, 255) end
-    return Color3.fromRGB(t[1] or 255, t[2] or 255, t[3] or 255)
+    if not State.config.SortOrder then State.config.SortOrder = "favfirst" end
 end
 
 local function notify(title, content, duration)
@@ -124,22 +85,10 @@ end
 
 local function getChar()
     local c = player.Character
-    return c, c and c:FindFirstChild("Humanoid")
+    return c, c and c:FindFirstChildOfClass("Humanoid")
 end
 
-local function getWheel()
-    local t = tick()
-    if State.wheelCache and State.wheelCache.Parent and t - State.lastWheelCheck < 1 then
-        return State.wheelCache
-    end
-    State.lastWheelCheck = t
-    local ok, w = pcall(function()
-        return CoreGui.RobloxGui.EmotesMenu.Children.Main.EmotesWheel
-    end)
-    State.wheelCache = ok and w or nil
-    return State.wheelCache
-end
-
+-- ============ PERSISTENCE ============ --
 local function saveFile(name, data)
     if writefile then
         if not isfolder("PinkWards") then pcall(function() makefolder("PinkWards") end) end
@@ -175,12 +124,14 @@ local function loadLastAnim()
     if data and data.id then getgenv().lastAnim = data end
 end
 
+-- ============ FAVORITES ============ --
 local function rebuildFavLookup()
     State.favLookupEmote = {}
     for _, v in ipairs(State.favEmotes) do State.favLookupEmote[tostring(v.id)] = true end
     State.favLookupAnim = {}
     for _, v in ipairs(State.favAnims) do State.favLookupAnim[tostring(v.id)] = true end
     State.normalListCacheVersion = -1
+    State.cacheDirty = true
     State.favSetVersion = State.favSetVersion + 1
 end
 
@@ -215,15 +166,18 @@ local function getNormalList()
     return result
 end
 
+-- ============ EMOTE PLAYBACK ============ --
+-- Emotes are HumanoidDescription entries, not raw animations: LoadAnimation on one
+-- yields a zero-length track. PlayEmoteAndGetAnimTrackById is the only path that works.
 local loadedTracks = {}
 local currentLoadId = 0
+local lastEmoteAt = 0
 
 local function cleanupAllTracks()
     for i = #loadedTracks, 1, -1 do
         pcall(function() loadedTracks[i]:Stop(0); loadedTracks[i]:Destroy() end)
     end
     loadedTracks = {}
-    State.currentEmoteTrack = nil
 end
 
 local function forceResetAnimator()
@@ -232,85 +186,43 @@ local function forceResetAnimator()
     pcall(function()
         local animator = hum:FindFirstChild("Animator")
         if animator then
-            for _, track in pairs(animator:GetPlayingAnimationTracks()) do track:Stop(0); track:Destroy() end
+            for _, track in pairs(animator:GetPlayingAnimationTracks()) do track:Stop(0) end
         end
-    end)
-    pcall(function()
-        hum:ChangeState(Enum.HumanoidStateType.GettingUp)
-        task.wait(0.05)
-        hum:ChangeState(Enum.HumanoidStateType.Running)
     end)
 end
 
-local function stopCurrentEmote()
-    currentLoadId = currentLoadId + 1
-    if State.currentEmoteTrack then
-        pcall(function() State.currentEmoteTrack:Stop(0); State.currentEmoteTrack:Destroy() end)
-        State.currentEmoteTrack = nil
-    end
-    for i = #loadedTracks, 1, -1 do
-        local track = loadedTracks[i]
-        local isPlaying = false
-        pcall(function() isPlaying = track.IsPlaying end)
-        if not isPlaying then
-            pcall(function() track:Stop(0); track:Destroy() end)
-            table.remove(loadedTracks, i)
-        end
-    end
-end
-
-local function playEmote(emoteId)
+local function playEmote(name, id)
     local char, hum = getChar()
     if not hum then return false end
-    stopCurrentEmote()
-    currentLoadId = currentLoadId + 1
-    local myLoadId = currentLoadId
+    local desc = hum:FindFirstChildOfClass("HumanoidDescription")
+    if not desc then return false end
 
-    if #loadedTracks >= 25 then
-        cleanupAllTracks()
-        forceResetAnimator()
-        task.wait(0.1)
-        char, hum = getChar()
-        if not hum then return false end
-    end
-
-    local animator = hum:FindFirstChild("Animator")
-    if not animator then return false end
-
-    pcall(function()
-        for _, track in pairs(animator:GetPlayingAnimationTracks()) do
-            if track.Priority == Enum.AnimationPriority.Action then track:Stop(0) end
-        end
-    end)
-
-    local anim = Instance.new("Animation")
-    anim.AnimationId = "rbxassetid://" .. emoteId
-    local ok, track = pcall(function() return animator:LoadAnimation(anim) end)
-    pcall(function() anim:Destroy() end)
-
-    if myLoadId ~= currentLoadId then
-        if ok and track then pcall(function() track:Stop(0); track:Destroy() end) end
+    if hum.RigType == Enum.HumanoidRigType.R6 then
+        notify("R6?", "You gotta be R15 dude", 3)
         return false
     end
-    if not ok or not track then forceResetAnimator(); return false end
 
-    pcall(function() track.Priority = Enum.AnimationPriority.Action; track.Looped = true end)
-    if myLoadId ~= currentLoadId then pcall(function() track:Stop(0); track:Destroy() end); return false end
+    local numericId = tonumber(id) or id
+    -- Register under a name derived from the id, never the display name: adding the
+    -- same asset twice under different names makes the emote API fail silently.
+    local emoteName = "Pink_" .. tostring(numericId)
 
-    local playOk = pcall(function() track:Play(0.1) end)
-    if not playOk then pcall(function() track:Stop(0); track:Destroy() end); forceResetAnimator(); return false end
-    if myLoadId ~= currentLoadId then pcall(function() track:Stop(0); track:Destroy() end); return false end
+    pcall(function() desc:AddEmote(emoteName, numericId) end)
 
-    State.currentEmoteTrack = track
-    table.insert(loadedTracks, track)
-    track.Stopped:Connect(function()
-        if State.currentEmoteTrack == track then State.currentEmoteTrack = nil end
-    end)
-    return true
+    -- Emotes are not loadable with Animator:LoadAnimation (zero-length track).
+    -- This is the only call that yields a real, weighted track.
+    local ok, played = pcall(function() return hum:PlayEmoteAndGetAnimTrackById(numericId) end)
+    if ok and played then return true end
+
+    -- A first-time emote streams its animation and reports false while it loads;
+    -- the same call succeeds a moment later.
+    task.wait(0.25)
+    local ok2, played2 = pcall(function() return hum:PlayEmoteAndGetAnimTrackById(numericId) end)
+    return ok2 and played2 == true
 end
 
--- ============ FREEZE / UNFREEZE (from working script) ============ --
 
+-- ============ FREEZE / UNFREEZE ============ --
 local function freezeCharacter()
     local char = player.Character
     if not char then return end
@@ -318,9 +230,7 @@ local function freezeCharacter()
     if hum then hum.PlatformStand = true end
     task.spawn(function()
         for _, part in ipairs(char:GetDescendants()) do
-            if part:IsA("BasePart") and not part.Anchored then
-                part.Anchored = true
-            end
+            if part:IsA("BasePart") and not part.Anchored then part.Anchored = true end
         end
     end)
 end
@@ -332,9 +242,7 @@ local function unfreezeCharacter()
     if hum then hum.PlatformStand = false end
     task.spawn(function()
         for _, part in ipairs(char:GetDescendants()) do
-            if part:IsA("BasePart") and part.Anchored then
-                part.Anchored = false
-            end
+            if part:IsA("BasePart") and part.Anchored then part.Anchored = false end
         end
     end)
 end
@@ -345,16 +253,12 @@ local function stopAllTracks()
     local hum = char:FindFirstChildOfClass("Humanoid")
     if not hum then return end
     pcall(function()
-        for _, track in ipairs(hum:GetPlayingAnimationTracks()) do
-            track:Stop(0)
-        end
+        for _, track in ipairs(hum:GetPlayingAnimationTracks()) do track:Stop(0) end
     end)
 end
 
--- ============ ANIMATION APPLICATION SYSTEM ============ --
-
+-- ============ ANIMATION ENGINE ============ --
 local ANIM_SLOT_NAMES = {"idle", "walk", "run", "jump", "climb", "fall", "swim", "swimidle"}
-
 local validSlotLookup = {}
 for _, name in ipairs(ANIM_SLOT_NAMES) do validSlotLookup[name:lower()] = name end
 
@@ -377,11 +281,7 @@ local function captureOriginalAnims()
                     local weight = 1
                     local wObj = anim:FindFirstChild("Weight")
                     if wObj and wObj:IsA("NumberValue") then weight = wObj.Value end
-                    table.insert(originalAnimData[slotName], {
-                        id = anim.AnimationId,
-                        name = anim.Name,
-                        weight = weight
-                    })
+                    table.insert(originalAnimData[slotName], {id = anim.AnimationId, name = anim.Name, weight = weight})
                 end
             end
         end
@@ -397,18 +297,13 @@ local function revertSlot(slotName)
 
     local folder = nil
     for _, child in pairs(animate:GetChildren()) do
-        if child.Name:lower() == slotName:lower() then
-            folder = child
-            break
-        end
+        if child.Name:lower() == slotName:lower() then folder = child; break end
     end
     if not folder then return false end
 
     local existingAnims = {}
     for _, child in pairs(folder:GetChildren()) do
-        if child:IsA("Animation") then
-            table.insert(existingAnims, child)
-        end
+        if child:IsA("Animation") then table.insert(existingAnims, child) end
     end
 
     local origAnims = originalAnimData[slotName]
@@ -416,42 +311,31 @@ local function revertSlot(slotName)
         if i <= #existingAnims then
             existingAnims[i].AnimationId = aData.id
             local wObj = existingAnims[i]:FindFirstChild("Weight")
-            if wObj and wObj:IsA("NumberValue") then
-                wObj.Value = aData.weight
-            end
+            if wObj and wObj:IsA("NumberValue") then wObj.Value = aData.weight end
         end
     end
-
     for i = #origAnims + 1, #existingAnims do
         pcall(function() existingAnims[i]:Destroy() end)
     end
-
     return true
 end
 
 local function loadAssetObjects(assetId)
-    local ok, objs = pcall(function()
-        return game:GetObjects("rbxassetid://" .. tostring(assetId))
-    end)
+    local ok, objs = pcall(function() return game:GetObjects("rbxassetid://" .. tostring(assetId)) end)
     if ok and objs and #objs > 0 then return objs end
-
     ok, objs = pcall(function()
         local model = game:GetService("InsertService"):LoadAsset(tonumber(assetId))
         return {model}
     end)
     if ok and objs and #objs > 0 then return objs end
-
     return nil
 end
 
 local function extractAnimDataFromObject(obj)
     local result = {}
-
     local function scanContainer(parent)
         for _, child in pairs(parent:GetChildren()) do
-            local lowerName = child.Name:lower()
-            local slotName = validSlotLookup[lowerName]
-
+            local slotName = validSlotLookup[child.Name:lower()]
             if slotName then
                 if not result[slotName] then result[slotName] = {} end
                 for _, anim in pairs(child:GetChildren()) do
@@ -459,21 +343,14 @@ local function extractAnimDataFromObject(obj)
                         local weight = 1
                         local wObj = anim:FindFirstChild("Weight")
                         if wObj and wObj:IsA("NumberValue") then weight = wObj.Value end
-                        table.insert(result[slotName], {
-                            id = anim.AnimationId,
-                            name = anim.Name,
-                            weight = weight
-                        })
+                        table.insert(result[slotName], {id = anim.AnimationId, name = anim.Name, weight = weight})
                     end
                 end
             else
-                if not child:IsA("Animation") and #child:GetChildren() > 0 then
-                    scanContainer(child)
-                end
+                if not child:IsA("Animation") and #child:GetChildren() > 0 then scanContainer(child) end
             end
         end
     end
-
     scanContainer(obj)
     return result
 end
@@ -481,18 +358,13 @@ end
 local function setSlotAnimations(animate, slotName, anims)
     local folder = nil
     for _, child in pairs(animate:GetChildren()) do
-        if child.Name:lower() == slotName:lower() then
-            folder = child
-            break
-        end
+        if child.Name:lower() == slotName:lower() then folder = child; break end
     end
     if not folder then return 0 end
 
     local existingAnims = {}
     for _, child in pairs(folder:GetChildren()) do
-        if child:IsA("Animation") then
-            table.insert(existingAnims, child)
-        end
+        if child:IsA("Animation") then table.insert(existingAnims, child) end
     end
 
     local applied = 0
@@ -504,29 +376,22 @@ local function setSlotAnimations(animate, slotName, anims)
                 wObj.Value = aData.weight
             elseif aData.weight ~= 1 then
                 local w = Instance.new("NumberValue")
-                w.Name = "Weight"
-                w.Value = aData.weight
-                w.Parent = existingAnims[i]
+                w.Name = "Weight"; w.Value = aData.weight; w.Parent = existingAnims[i]
             end
         else
             local newAnim = Instance.new("Animation")
-            newAnim.Name = aData.name
-            newAnim.AnimationId = aData.id
+            newAnim.Name = aData.name; newAnim.AnimationId = aData.id
             if aData.weight ~= 1 then
                 local w = Instance.new("NumberValue")
-                w.Name = "Weight"
-                w.Value = aData.weight
-                w.Parent = newAnim
+                w.Name = "Weight"; w.Value = aData.weight; w.Parent = newAnim
             end
             newAnim.Parent = folder
         end
         applied = applied + 1
     end
-
     return applied
 end
 
--- This matches the working script's exact pattern
 local function applySlotWithFreeze(animate, slotName, anims)
     local char = player.Character
     if not char then return 0 end
@@ -535,16 +400,11 @@ local function applySlotWithFreeze(animate, slotName, anims)
 
     freezeCharacter()
     wait(0.1)
-
     stopAllTracks()
-
     local applied = setSlotAnimations(animate, slotName, anims)
-
     hum:ChangeState(Enum.HumanoidStateType.Freefall)
-
     wait(0.1)
     unfreezeCharacter()
-
     return applied
 end
 
@@ -556,25 +416,41 @@ local function applyAllSlotsWithFreeze(animate, allAnimData)
 
     freezeCharacter()
     wait(0.1)
-
     stopAllTracks()
-
     local totalApplied = 0
     for slotName, anims in pairs(allAnimData) do
         totalApplied = totalApplied + setSlotAnimations(animate, slotName, anims)
     end
-
     hum:ChangeState(Enum.HumanoidStateType.Freefall)
-
     wait(0.1)
     unfreezeCharacter()
-
     return totalApplied
+end
+
+local function collectBundleAnimData(bundled, slotFilter)
+    local allAnimData = {}
+    for _, assetIds in pairs(bundled) do
+        for _, assetId in pairs(assetIds) do
+            local objs = loadAssetObjects(assetId)
+            if objs then
+                for _, obj in pairs(objs) do
+                    local extracted = extractAnimDataFromObject(obj)
+                    for sn, anims in pairs(extracted) do
+                        if not slotFilter or sn:lower() == slotFilter:lower() then
+                            if not allAnimData[sn] or #allAnimData[sn] == 0 then allAnimData[sn] = anims end
+                        end
+                    end
+                    pcall(function() obj:Destroy() end)
+                end
+            end
+        end
+    end
+    return allAnimData
 end
 
 local function applyAnim(data)
     if not data then return end
-    if State.applyingAnim then return end
+    if State.applyingAnim then notify("Animation", "Already applying, wait...", 3); return end
     State.applyingAnim = true
 
     task.spawn(function()
@@ -585,34 +461,15 @@ local function applyAnim(data)
         if not animate or not hum then State.applyingAnim = false; return end
 
         captureOriginalAnims()
-
         local bundled = data.bundledItems or getBundled(data.id)
-        if not bundled then State.applyingAnim = false; return end
+        if not bundled then State.applyingAnim = false; notify("Animation", "No bundle data", 3); return end
 
         getgenv().lastAnim = {id = data.id, name = data.name, bundledItems = bundled}
         saveLastAnim()
-
         notify("Animation", "Loading: " .. tostring(data.name or "Animation") .. "...", 2)
 
-        local allAnimData = {}
-
-        for key, assetIds in pairs(bundled) do
-            for _, assetId in pairs(assetIds) do
-                local objs = loadAssetObjects(assetId)
-                if objs then
-                    for _, obj in pairs(objs) do
-                        local extracted = extractAnimDataFromObject(obj)
-                        for slotName, anims in pairs(extracted) do
-                            if not allAnimData[slotName] or #allAnimData[slotName] == 0 then
-                                allAnimData[slotName] = anims
-                            end
-                        end
-                        pcall(function() obj:Destroy() end)
-                    end
-                end
-            end
-        end
-
+        local allAnimData = collectBundleAnimData(bundled, nil)
+        if player.Character ~= char then State.applyingAnim = false; return end
         local totalApplied = applyAllSlotsWithFreeze(animate, allAnimData)
 
         notify("Animation", "Applied: " .. tostring(data.name or "Animation") .. " (" .. totalApplied .. " slots)", 3)
@@ -620,7 +477,7 @@ local function applyAnim(data)
     end)
 end
 
-local function applySlotFromBundle(slotName, bundleData, skipFreeze)
+local function applySlotFromBundle(slotName, bundleData)
     if not bundleData then return false end
     local char = player.Character
     if not char then return false end
@@ -629,58 +486,30 @@ local function applySlotFromBundle(slotName, bundleData, skipFreeze)
     if not animate or not hum then return false end
 
     captureOriginalAnims()
-
     local bundled = bundleData.bundledItems or getBundled(bundleData.id)
     if not bundled then return false end
 
+    local extracted = collectBundleAnimData(bundled, slotName)
     local targetAnims = nil
-
-    for key, assetIds in pairs(bundled) do
-        for _, assetId in pairs(assetIds) do
-            local objs = loadAssetObjects(assetId)
-            if objs then
-                for _, obj in pairs(objs) do
-                    local extracted = extractAnimDataFromObject(obj)
-                    for sn, anims in pairs(extracted) do
-                        if sn:lower() == slotName:lower() then
-                            if not targetAnims or #targetAnims == 0 then
-                                targetAnims = anims
-                            end
-                        end
-                    end
-                    pcall(function() obj:Destroy() end)
-                end
-            end
-        end
+    for sn, anims in pairs(extracted) do
+        if sn:lower() == slotName:lower() then targetAnims = anims; break end
     end
-
     if not targetAnims or #targetAnims == 0 then return false end
 
-    local applied
-    if skipFreeze then
-        applied = setSlotAnimations(animate, slotName, targetAnims)
-    else
-        applied = applySlotWithFreeze(animate, slotName, targetAnims)
-    end
-
+    local applied = applySlotWithFreeze(animate, slotName, targetAnims)
     if applied > 0 then
         State.config.CustomAnimSlots[slotName] = {id = bundleData.id, name = bundleData.name}
         SaveConfig()
         return true
     end
-
     return false
 end
 
 local function applyAllCustomSlots()
     if not State.config.CustomAnimSlots or not next(State.config.CustomAnimSlots) then
-        notify("Custom Anim", "No custom slots configured", 3)
-        return
+        notify("Custom Anim", "No custom slots configured", 3); return
     end
-    if State.applyingAnim then
-        notify("Custom Anim", "Already applying, please wait...", 3)
-        return
-    end
+    if State.applyingAnim then notify("Custom Anim", "Already applying, please wait...", 3); return end
     State.applyingAnim = true
 
     task.spawn(function()
@@ -691,51 +520,23 @@ local function applyAllCustomSlots()
         if not animate or not hum then State.applyingAnim = false; return end
 
         captureOriginalAnims()
-
         notify("Custom Anim", "Applying all custom slots...", 2)
 
         local allAnimData = {}
-
         for slotName, info in pairs(State.config.CustomAnimSlots) do
             if type(info) == "table" and info.id then
                 local bundled = getBundled(info.id)
-                if not bundled then
-                    for _, a in ipairs(State.animsData) do
-                        if tostring(a.id) == tostring(info.id) and a.bundledItems then
-                            bundled = a.bundledItems
-                            break
-                        end
-                    end
-                end
-
                 if bundled then
-                    for key, assetIds in pairs(bundled) do
-                        for _, assetId in pairs(assetIds) do
-                            local objs = loadAssetObjects(assetId)
-                            if objs then
-                                for _, obj in pairs(objs) do
-                                    local extracted = extractAnimDataFromObject(obj)
-                                    for sn, anims in pairs(extracted) do
-                                        if sn:lower() == slotName:lower() then
-                                            if not allAnimData[sn] or #allAnimData[sn] == 0 then
-                                                allAnimData[sn] = anims
-                                            end
-                                        end
-                                    end
-                                    pcall(function() obj:Destroy() end)
-                                end
-                            end
-                        end
+                    for sn, anims in pairs(collectBundleAnimData(bundled, slotName)) do
+                        if not allAnimData[sn] or #allAnimData[sn] == 0 then allAnimData[sn] = anims end
                     end
                 end
             end
         end
 
         local totalApplied = applyAllSlotsWithFreeze(animate, allAnimData)
-
         local slotCount = 0
         for _ in pairs(State.config.CustomAnimSlots) do slotCount = slotCount + 1 end
-
         notify("Custom Anim", "Applied " .. slotCount .. " slots (" .. totalApplied .. " anims)", 3)
         State.applyingAnim = false
     end)
@@ -743,7 +544,6 @@ end
 
 local function reapplyCustomSlots()
     if not State.config.CustomAnimSlots or not next(State.config.CustomAnimSlots) then return end
-
     local char = player.Character
     if not char then return end
     local animate = char:FindFirstChild("Animate")
@@ -754,45 +554,17 @@ local function reapplyCustomSlots()
     captureOriginalAnims()
 
     local allAnimData = {}
-
     for slotName, info in pairs(State.config.CustomAnimSlots) do
         if type(info) == "table" and info.id then
             local bundled = getBundled(info.id)
-            if not bundled then
-                for _, a in ipairs(State.animsData) do
-                    if tostring(a.id) == tostring(info.id) and a.bundledItems then
-                        bundled = a.bundledItems
-                        break
-                    end
-                end
-            end
-
             if bundled then
-                for key, assetIds in pairs(bundled) do
-                    for _, assetId in pairs(assetIds) do
-                        local objs = loadAssetObjects(assetId)
-                        if objs then
-                            for _, obj in pairs(objs) do
-                                local extracted = extractAnimDataFromObject(obj)
-                                for sn, anims in pairs(extracted) do
-                                    if sn:lower() == slotName:lower() then
-                                        if not allAnimData[sn] or #allAnimData[sn] == 0 then
-                                            allAnimData[sn] = anims
-                                        end
-                                    end
-                                end
-                                pcall(function() obj:Destroy() end)
-                            end
-                        end
-                    end
+                for sn, anims in pairs(collectBundleAnimData(bundled, slotName)) do
+                    if not allAnimData[sn] or #allAnimData[sn] == 0 then allAnimData[sn] = anims end
                 end
             end
         end
     end
-
-    if next(allAnimData) then
-        applyAllSlotsWithFreeze(animate, allAnimData)
-    end
+    if next(allAnimData) then applyAllSlotsWithFreeze(animate, allAnimData) end
 end
 
 local function revertSlotWithFreeze(slotName)
@@ -800,19 +572,13 @@ local function revertSlotWithFreeze(slotName)
     if not char then return false end
     local hum = char:FindFirstChildOfClass("Humanoid")
     if not hum then return false end
-
     freezeCharacter()
     wait(0.1)
-
     stopAllTracks()
-
     local reverted = revertSlot(slotName)
-
     hum:ChangeState(Enum.HumanoidStateType.Freefall)
-
     wait(0.1)
     unfreezeCharacter()
-
     return reverted
 end
 
@@ -821,69 +587,594 @@ local function revertAllSlotsWithFreeze()
     if not char then return false end
     local hum = char:FindFirstChildOfClass("Humanoid")
     if not hum then return false end
-
     freezeCharacter()
     wait(0.1)
-
     stopAllTracks()
-
     local anyReverted = false
     for _, slotName in ipairs(ANIM_SLOT_NAMES) do
         if revertSlot(slotName) then anyReverted = true end
     end
-
     hum:ChangeState(Enum.HumanoidStateType.Freefall)
-
     wait(0.1)
     unfreezeCharacter()
-
     return anyReverted
 end
 
-local function updateFavIcon(img, id, isFav)
-    local star = img:FindFirstChild("FavStar")
-    if isFav then
-        if not star then
-            star = Instance.new("ImageLabel")
-            star.Name = "FavStar"
-            star.Size = UDim2.new(0.25, 0, 0.25, 0)
-            star.Position = UDim2.new(0.7, 0, 0, 0)
-            star.BackgroundTransparency = 1
-            star.ZIndex = img.ZIndex + 10
-            star.Image = State.favoriteIconId
-            star.ScaleType = Enum.ScaleType.Fit
-            star.Parent = img
+-- ============ FORWARD DECLS ============ --
+local refreshGrid
+local updatePageDisplay
+local toggleFav
+local openPicker
+local closePicker
+local refreshCustomLabels
+local setTab
+local searchItems
+
+-- ============ GUI: CONSTANTS + HELPERS ============ --
+local UI = {}
+local FavoriteOff = "rbxassetid://10651060677"
+local FavoriteOn  = "rbxassetid://10651061109"
+
+local CELL = 46
+local CELL_PAD = 3
+local STEP = CELL + CELL_PAD
+
+local function newCorner(parent, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius or 6)
+    c.Parent = parent
+    return c
+end
+
+local function styleButton(b, text, textSize)
+    b.BorderSizePixel = 0
+    b.BackgroundColor3 = Color3.new(0, 0, 0)
+    b.BackgroundTransparency = 0.3
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Font = Enum.Font.GothamBold
+    b.TextScaled = false
+    b.TextSize = textSize or 12
+    b.Text = text or ""
+    newCorner(b)
+    return b
+end
+
+-- ============ GUI BUILD ============ --
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "PinkEmotesGrid"
+ScreenGui.DisplayOrder = 2
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Enabled = false
+
+local hiddenUI = gethui or get_hidden_gui
+if hiddenUI then
+    ScreenGui.Parent = hiddenUI()
+else
+    pcall(function() syn.protect_gui(ScreenGui) end)
+    ScreenGui.Parent = CoreGui
+end
+
+local BackFrame = Instance.new("Frame")
+BackFrame.Name = "BackFrame"
+BackFrame.Size = UDim2.new(0.52, 0, 0.62, 0)
+BackFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+BackFrame.Position = UDim2.new(0.5, 0, 0.5, 0)
+BackFrame.BackgroundTransparency = 1
+BackFrame.BorderSizePixel = 0
+BackFrame.Parent = ScreenGui
+
+-- --- Top bar: Close | Random | Search | Sort ---
+local TopBar = Instance.new("Frame")
+TopBar.BackgroundTransparency = 1
+TopBar.Size = UDim2.new(1, 0, 0.072, 0)
+TopBar.Position = UDim2.new(0, 0, 0, 0)
+TopBar.BorderSizePixel = 0
+TopBar.Parent = BackFrame
+
+local CloseButton = Instance.new("TextButton")
+CloseButton.Position = UDim2.new(0, 0, 0.5, 0)
+CloseButton.AnchorPoint = Vector2.new(0, 0.5)
+CloseButton.Size = UDim2.new(0.10, 0, 0.92, 0)
+CloseButton.Parent = TopBar
+styleButton(CloseButton, "Close", 12)
+
+local RandomButton = Instance.new("TextButton")
+RandomButton.Position = UDim2.new(0.105, 0, 0.5, 0)
+RandomButton.AnchorPoint = Vector2.new(0, 0.5)
+RandomButton.Size = UDim2.new(0.115, 0, 0.92, 0)
+RandomButton.Parent = TopBar
+styleButton(RandomButton, "Random", 12)
+
+local SearchBar = Instance.new("TextBox")
+SearchBar.Position = UDim2.new(0.225, 0, 0.5, 0)
+SearchBar.AnchorPoint = Vector2.new(0, 0.5)
+SearchBar.Size = UDim2.new(0.545, 0, 0.92, 0)
+SearchBar.BackgroundColor3 = Color3.new(0, 0, 0)
+SearchBar.BackgroundTransparency = 0.3
+SearchBar.BorderSizePixel = 0
+SearchBar.Font = Enum.Font.GothamBold
+SearchBar.PlaceholderText = "Search by name or ID..."
+SearchBar.PlaceholderColor3 = Color3.fromRGB(155, 155, 155)
+SearchBar.Text = ""
+SearchBar.TextColor3 = Color3.new(1, 1, 1)
+SearchBar.TextScaled = false
+SearchBar.TextSize = 12
+SearchBar.ClearTextOnFocus = false
+SearchBar.Parent = TopBar
+newCorner(SearchBar)
+
+local ReButton = Instance.new("TextButton")
+ReButton.Position = UDim2.new(0.775, 0, 0.5, 0)
+ReButton.AnchorPoint = Vector2.new(0, 0.5)
+ReButton.Size = UDim2.new(0.075, 0, 0.92, 0)
+ReButton.Parent = TopBar
+styleButton(ReButton, "RE", 12)
+
+local SortButton = Instance.new("TextButton")
+SortButton.Position = UDim2.new(1, 0, 0.5, 0)
+SortButton.AnchorPoint = Vector2.new(1, 0.5)
+SortButton.Size = UDim2.new(0.11, 0, 0.92, 0)
+SortButton.Parent = TopBar
+styleButton(SortButton, "Sort", 12)
+
+-- --- Tab strip ---
+local TabBar = Instance.new("Frame")
+TabBar.BackgroundTransparency = 1
+TabBar.Size = UDim2.new(1, 0, 0.052, 0)
+TabBar.Position = UDim2.new(0, 0, 0.078, 0)
+TabBar.BorderSizePixel = 0
+TabBar.Parent = BackFrame
+
+local TabLayout = Instance.new("UIListLayout")
+TabLayout.FillDirection = Enum.FillDirection.Horizontal
+TabLayout.Padding = UDim.new(0, 4)
+TabLayout.SortOrder = Enum.SortOrder.LayoutOrder
+TabLayout.Parent = TabBar
+
+local function makeTab(order, text, key)
+    local b = Instance.new("TextButton")
+    b.LayoutOrder = order
+    b.Size = UDim2.new(0.25, 0, 1, 0)
+    b.Parent = TabBar
+    styleButton(b, text, 10)
+    b.BackgroundTransparency = 0.55
+    b.TextColor3 = Color3.fromRGB(150, 150, 150)
+    b.MouseButton1Click:Connect(function() setTab(key) end)
+    return b
+end
+
+UI.TabEmote = makeTab(1, "EMOTES", "emote")
+UI.TabAnim  = makeTab(2, "ANIMATIONS", "animation")
+UI.TabCustom = makeTab(3, "CUSTOM ANIM", "custom")
+
+local function paintTabs()
+    local map = {emote = UI.TabEmote, animation = UI.TabAnim, custom = UI.TabCustom}
+    for key, b in pairs(map) do
+        if key == State.tab then
+            b.BackgroundTransparency = 0.3
+            b.TextColor3 = Color3.new(1, 1, 1)
+        else
+            b.BackgroundTransparency = 0.55
+            b.TextColor3 = Color3.fromRGB(150, 150, 150)
         end
-        star.Visible = true
-        star.ImageColor3 = GetIconColor("Favorite")
-    elseif star then
-        star.Visible = false
     end
 end
 
-local function getItemForIndex(index)
-    if index < 1 or index > #State.currentPageItems then return nil end
-    return State.currentPageItems[index]
+-- --- Content ---
+local Content = Instance.new("Frame")
+Content.BackgroundTransparency = 1
+Content.Size = UDim2.new(1, 0, 0.792, 0)
+Content.Position = UDim2.new(0, 0, 0.136, 0)
+Content.BorderSizePixel = 0
+Content.ClipsDescendants = true
+Content.Parent = BackFrame
+
+-- grid
+local Frame = Instance.new("ScrollingFrame")
+Frame.Name = "Grid"
+Frame.Size = UDim2.new(1, 0, 1, 0)
+Frame.CanvasSize = UDim2.new(0, 0, 0, 0)
+Frame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+Frame.ScrollingDirection = Enum.ScrollingDirection.Y
+Frame.BackgroundTransparency = 1
+Frame.ScrollBarThickness = 3
+Frame.ScrollBarImageColor3 = Color3.fromRGB(110, 110, 110)
+Frame.BorderSizePixel = 0
+Frame.Parent = Content
+
+local FramePadding = Instance.new("UIPadding")
+FramePadding.PaddingLeft = UDim.new(0, 4)
+FramePadding.PaddingRight = UDim.new(0, 8)
+FramePadding.PaddingTop = UDim.new(0, 2)
+FramePadding.Parent = Frame
+
+local Grid = Instance.new("UIGridLayout")
+Grid.CellSize = UDim2.new(0, CELL, 0, CELL)
+Grid.CellPadding = UDim2.new(0, CELL_PAD, 0, CELL_PAD)
+Grid.SortOrder = Enum.SortOrder.LayoutOrder
+Grid.Parent = Frame
+
+-- custom slots page
+local CustomFrame = Instance.new("ScrollingFrame")
+CustomFrame.Name = "CustomSlots"
+CustomFrame.Size = UDim2.new(1, 0, 1, 0)
+CustomFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+CustomFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+CustomFrame.BackgroundTransparency = 1
+CustomFrame.ScrollBarThickness = 3
+CustomFrame.ScrollBarImageColor3 = Color3.fromRGB(110, 110, 110)
+CustomFrame.BorderSizePixel = 0
+CustomFrame.Visible = false
+CustomFrame.Parent = Content
+
+local CustomLayout = Instance.new("UIListLayout")
+CustomLayout.Padding = UDim.new(0, 5)
+CustomLayout.SortOrder = Enum.SortOrder.LayoutOrder
+CustomLayout.Parent = CustomFrame
+
+local CustomPad = Instance.new("UIPadding")
+CustomPad.PaddingLeft = UDim.new(0, 2)
+CustomPad.PaddingRight = UDim.new(0, 8)
+CustomPad.PaddingTop = UDim.new(0, 2)
+CustomPad.Parent = CustomFrame
+
+-- bundle picker page
+local PickerFrame = Instance.new("Frame")
+PickerFrame.Name = "Picker"
+PickerFrame.Size = UDim2.new(1, 0, 1, 0)
+PickerFrame.BackgroundTransparency = 1
+PickerFrame.Visible = false
+PickerFrame.Parent = Content
+
+local PickerTitle = Instance.new("TextLabel")
+PickerTitle.BackgroundTransparency = 1
+PickerTitle.Size = UDim2.new(1, -110, 0, 26)
+PickerTitle.Position = UDim2.new(0, 2, 0, 0)
+PickerTitle.Font = Enum.Font.GothamBold
+PickerTitle.Text = "Pick bundle for: idle"
+PickerTitle.TextColor3 = Color3.new(1, 1, 1)
+PickerTitle.TextSize = 13
+PickerTitle.TextXAlignment = Enum.TextXAlignment.Left
+PickerTitle.Parent = PickerFrame
+
+local PickerBack = Instance.new("TextButton")
+PickerBack.Size = UDim2.new(0, 64, 0, 26)
+PickerBack.Position = UDim2.new(1, -64, 0, 0)
+PickerBack.Parent = PickerFrame
+styleButton(PickerBack, "Back")
+PickerBack.TextScaled = false
+PickerBack.TextSize = 12
+
+local PickerSearch = Instance.new("TextBox")
+PickerSearch.BackgroundColor3 = Color3.new(0, 0, 0)
+PickerSearch.BackgroundTransparency = 0.3
+PickerSearch.BorderSizePixel = 0
+PickerSearch.Size = UDim2.new(1, -8, 0, 28)
+PickerSearch.Position = UDim2.new(0, 0, 0, 30)
+PickerSearch.Font = Enum.Font.Gotham
+PickerSearch.PlaceholderText = "Search bundles..."
+PickerSearch.PlaceholderColor3 = Color3.fromRGB(140, 140, 140)
+PickerSearch.Text = ""
+PickerSearch.TextColor3 = Color3.new(1, 1, 1)
+PickerSearch.TextSize = 12
+PickerSearch.ClearTextOnFocus = false
+PickerSearch.Parent = PickerFrame
+newCorner(PickerSearch)
+
+local PickerScroll = Instance.new("ScrollingFrame")
+PickerScroll.Size = UDim2.new(1, 0, 1, -62)
+PickerScroll.Position = UDim2.new(0, 0, 0, 62)
+PickerScroll.BackgroundTransparency = 1
+PickerScroll.BorderSizePixel = 0
+PickerScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+PickerScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+PickerScroll.ScrollBarThickness = 3
+PickerScroll.ScrollBarImageColor3 = Color3.fromRGB(110, 110, 110)
+PickerScroll.Parent = PickerFrame
+
+local PickerLayout = Instance.new("UIListLayout")
+PickerLayout.Padding = UDim.new(0, 2)
+PickerLayout.SortOrder = Enum.SortOrder.LayoutOrder
+PickerLayout.Parent = PickerScroll
+
+-- --- Bottom bar ---
+local BottomBar = Instance.new("Frame")
+BottomBar.BackgroundTransparency = 1
+BottomBar.Size = UDim2.new(1, 0, 0.060, 0)
+BottomBar.Position = UDim2.new(0, 0, 0.934, 0)
+BottomBar.BorderSizePixel = 0
+BottomBar.Parent = BackFrame
+
+local PageFrame = Instance.new("Frame")
+PageFrame.BackgroundTransparency = 1
+PageFrame.Size = UDim2.new(1, 0, 1, 0)
+PageFrame.BorderSizePixel = 0
+PageFrame.Parent = BottomBar
+
+local PageLeft = Instance.new("TextButton")
+PageLeft.Size = UDim2.new(0.075, 0, 0.88, 0)
+PageLeft.Position = UDim2.new(0.345, 0, 0.5, 0)
+PageLeft.AnchorPoint = Vector2.new(0, 0.5)
+PageLeft.Parent = PageFrame
+styleButton(PageLeft, "<")
+
+local PageLabel = Instance.new("TextBox")
+PageLabel.BackgroundColor3 = Color3.new(0, 0, 0)
+PageLabel.BackgroundTransparency = 0.3
+PageLabel.BorderSizePixel = 0
+PageLabel.Size = UDim2.new(0.175, 0, 0.88, 0)
+PageLabel.Position = UDim2.new(0.5, 0, 0.5, 0)
+PageLabel.AnchorPoint = Vector2.new(0.5, 0.5)
+PageLabel.Font = Enum.Font.GothamBold
+PageLabel.Text = "1 / 1"
+PageLabel.TextColor3 = Color3.new(1, 1, 1)
+PageLabel.TextScaled = false
+PageLabel.TextSize = 12
+PageLabel.ClearTextOnFocus = false
+PageLabel.Parent = PageFrame
+newCorner(PageLabel)
+
+local PageRight = Instance.new("TextButton")
+PageRight.Size = UDim2.new(0.075, 0, 0.88, 0)
+PageRight.Position = UDim2.new(0.655, 0, 0.5, 0)
+PageRight.AnchorPoint = Vector2.new(1, 0.5)
+PageRight.Parent = PageFrame
+styleButton(PageRight, ">")
+
+local CustomActions = Instance.new("Frame")
+CustomActions.BackgroundTransparency = 1
+CustomActions.Size = UDim2.new(1, 0, 1, 0)
+CustomActions.BorderSizePixel = 0
+CustomActions.Visible = false
+CustomActions.Parent = BottomBar
+
+local CustomActionsLayout = Instance.new("UIListLayout")
+CustomActionsLayout.FillDirection = Enum.FillDirection.Horizontal
+CustomActionsLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+CustomActionsLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+CustomActionsLayout.Padding = UDim.new(0, 10)
+CustomActionsLayout.Parent = CustomActions
+
+local ApplyAllBtn = Instance.new("TextButton")
+ApplyAllBtn.LayoutOrder = 1
+ApplyAllBtn.Size = UDim2.new(0, 150, 0.94, 0)
+ApplyAllBtn.Parent = CustomActions
+styleButton(ApplyAllBtn, "Apply All")
+ApplyAllBtn.BackgroundColor3 = Color3.fromRGB(35, 140, 55)
+
+local ClearAllBtn = Instance.new("TextButton")
+ClearAllBtn.LayoutOrder = 2
+ClearAllBtn.Size = UDim2.new(0, 150, 0.94, 0)
+ClearAllBtn.Parent = CustomActions
+styleButton(ClearAllBtn, "Clear All")
+ClearAllBtn.BackgroundColor3 = Color3.fromRGB(160, 45, 45)
+
+-- --- Name label (under the panel) ---
+local EmoteName = Instance.new("TextLabel")
+EmoteName.TextScaled = false
+EmoteName.TextSize = 12
+EmoteName.AnchorPoint = Vector2.new(0.5, 0)
+EmoteName.Position = UDim2.new(0.5, 0, 1.004, 0)
+EmoteName.Size = UDim2.new(0.36, 0, 0.032, 0)
+EmoteName.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+EmoteName.BackgroundTransparency = 0.15
+EmoteName.TextColor3 = Color3.new(1, 1, 1)
+EmoteName.Font = Enum.Font.GothamBold
+EmoteName.BorderSizePixel = 0
+EmoteName.Text = "Select an emote"
+EmoteName.Parent = BackFrame
+newCorner(EmoteName)
+
+-- --- Sort menu ---
+local SortFrame = Instance.new("Frame")
+SortFrame.Visible = false
+SortFrame.BorderSizePixel = 0
+SortFrame.AnchorPoint = Vector2.new(1, 0)
+SortFrame.Position = UDim2.new(1, 0, 0.001, 0)
+SortFrame.Size = UDim2.new(0.28, 0, 0, 0)
+SortFrame.AutomaticSize = Enum.AutomaticSize.Y
+SortFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+SortFrame.BackgroundTransparency = 0.1
+SortFrame.ZIndex = 100
+SortFrame.Parent = BackFrame
+newCorner(SortFrame)
+
+local SortList = Instance.new("UIListLayout")
+SortList.Padding = UDim.new(0, 2)
+SortList.HorizontalAlignment = Enum.HorizontalAlignment.Center
+SortList.SortOrder = Enum.SortOrder.LayoutOrder
+SortList.Parent = SortFrame
+
+local SortPad = Instance.new("UIPadding")
+SortPad.PaddingTop = UDim.new(0, 4)
+SortPad.PaddingBottom = UDim.new(0, 4)
+SortPad.Parent = SortFrame
+
+local function makeSortOption(order, text, key)
+    local b = Instance.new("TextButton")
+    b.LayoutOrder = order
+    b.Size = UDim2.new(0.94, 0, 0, 28)
+    b.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Text = text
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 13
+    b.BorderSizePixel = 0
+    b.ZIndex = 101
+    b.AutoButtonColor = true
+    newCorner(b, 4)
+    b.Parent = SortFrame
+    b.MouseButton1Click:Connect(function()
+        SortFrame.Visible = false
+        State.config.SortOrder = key
+        SaveConfig()
+        State.currentPage = 1
+        State.cacheDirty = true
+        refreshGrid()
+    end)
 end
 
-local function handleSector(index)
-    local now = tick()
-    if now - State.lastAction < 0.2 then return end
-    State.lastAction = now
+makeSortOption(1, "Favorites First", "favfirst")
+makeSortOption(2, "A - Z", "az")
+makeSortOption(3, "Z - A", "za")
 
-    local item = getItemForIndex(index)
-    if not item then return end
+-- ============ GRID POOL ============ --
+local buttonPool = {}
+local btnDataMap = {}
 
-    if State.favEnabled then
-        toggleFav(item.id, item.name, item.bundledItems)
-    elseif State.mode == "animation" then
-        applyAnim(item)
+local function ensurePoolSize(count)
+    while #buttonPool < count do
+        local i = #buttonPool + 1
+        local btn = Instance.new("ImageButton")
+        btn.Name = "PoolBtn_" .. i
+        btn.BackgroundColor3 = Color3.new(0, 0, 0)
+        btn.BackgroundTransparency = 0.5
+        btn.BorderSizePixel = 0
+        btn.Visible = false
+        btn.LayoutOrder = i
+        btn.ScaleType = Enum.ScaleType.Crop
+        newCorner(btn, 6)
+
+        local fav = Instance.new("ImageButton")
+        fav.Name = "favorite"
+        fav.Image = FavoriteOff
+        fav.AnchorPoint = Vector2.new(0.5, 0.5)
+        fav.Size = UDim2.new(0.30, 0, 0.30, 0)
+        fav.Position = UDim2.new(0.86, 0, 0.86, 0)
+        fav.BorderSizePixel = 0
+        fav.BackgroundTransparency = 1
+        fav.ZIndex = 3
+        fav.Parent = btn
+
+        btn.MouseButton1Click:Connect(function()
+            local item = btnDataMap[btn]
+            if not item then return end
+            if State.mode == "animation" then
+                applyAnim(item.data)
+                ScreenGui.Enabled = false
+            else
+                ScreenGui.Enabled = false
+                task.spawn(function() playEmote(item.data.name, item.data.id) end)
+            end
+            EmoteName.Text = item.data.name
+        end)
+
+        fav.MouseButton1Click:Connect(function()
+            local item = btnDataMap[btn]
+            if item then toggleFav(item.data.id, item.data.name, item.data.bundledItems) end
+        end)
+
+        btn.MouseEnter:Connect(function()
+            local item = btnDataMap[btn]
+            if item then EmoteName.Text = item.data.name end
+        end)
+
+        btn.Parent = Frame
+        buttonPool[i] = btn
+    end
+end
+
+local function getItemsPerPage()
+    local absX = Frame.AbsoluteSize.X
+    local absY = Frame.AbsoluteSize.Y
+    if absX > 0 and absY > 0 then
+        local cols = math.max(1, math.floor((absX - 12) / STEP))
+        local rows = math.max(1, math.floor((absY - 4) / STEP))
+        return math.max(1, cols * rows)
+    end
+    return 60
+end
+
+-- ============ GRID RENDER ============ --
+local function rebuildCombined()
+    local list = State.mode == "animation" and State.filteredAnims or State.filteredEmotes
+    local favs = State.mode == "animation" and State.favAnims or State.favEmotes
+    local lookup = State.mode == "animation" and State.favLookupAnim or State.favLookupEmote
+
+    local normalList = {}
+    for i = 1, #list do
+        if not lookup[tostring(list[i].id)] then normalList[#normalList + 1] = list[i] end
+    end
+
+    local order = State.config.SortOrder or "favfirst"
+    if order == "az" then
+        table.sort(normalList, function(a, b) return tostring(a.name):lower() < tostring(b.name):lower() end)
+        table.sort(favs, function(a, b) return tostring(a.name):lower() < tostring(b.name):lower() end)
+    elseif order == "za" then
+        table.sort(normalList, function(a, b) return tostring(a.name):lower() > tostring(b.name):lower() end)
+        table.sort(favs, function(a, b) return tostring(a.name):lower() > tostring(b.name):lower() end)
+    end
+
+    local combined = {}
+    if order == "favfirst" then
+        for _, v in ipairs(favs) do combined[#combined + 1] = {data = v, isFav = true} end
+        for _, v in ipairs(normalList) do combined[#combined + 1] = {data = v, isFav = false} end
     else
-        task.spawn(function() playEmote(item.id) end)
+        for _, v in ipairs(normalList) do combined[#combined + 1] = {data = v, isFav = false} end
+    end
+    State.combinedCache = combined
+    State.cacheDirty = false
+end
+
+updatePageDisplay = function()
+    local total = math.max(1, math.ceil(#State.combinedCache / State.itemsPerPage))
+    State.totalPages = total
+    if State.currentPage > total then State.currentPage = total end
+    if State.currentPage < 1 then State.currentPage = 1 end
+    if not PageLabel:IsFocused() then
+        PageLabel.Text = State.currentPage .. " / " .. total
     end
 end
 
-function toggleFav(id, name, bundled)
+refreshGrid = function()
+    State.itemsPerPage = getItemsPerPage()
+    ensurePoolSize(State.itemsPerPage)
+    if State.cacheDirty then rebuildCombined() end
+
+    local combined = State.combinedCache
+    local totalPages = math.max(1, math.ceil(#combined / State.itemsPerPage))
+    State.totalPages = totalPages
+    if State.currentPage > totalPages then State.currentPage = totalPages end
+    if State.currentPage < 1 then State.currentPage = 1 end
+    if not PageLabel:IsFocused() then
+        PageLabel.Text = State.currentPage .. " / " .. totalPages
+    end
+
+    local startIdx = (State.currentPage - 1) * State.itemsPerPage + 1
+    local endIdx = math.min(startIdx + State.itemsPerPage - 1, #combined)
+
+    for i = 1, #buttonPool do
+        local btn = buttonPool[i]
+        local itemIdx = startIdx + i - 1
+        if itemIdx <= endIdx and combined[itemIdx] then
+            local item = combined[itemIdx]
+            btnDataMap[btn] = item
+            btn.Visible = true
+            if State.mode == "animation" then
+                btn.Image = "rbxthumb://type=BundleThumbnail&id=" .. tostring(item.data.id) .. "&w=420&h=420"
+            else
+                btn.Image = "rbxthumb://type=Asset&id=" .. tostring(item.data.id) .. "&w=150&h=150"
+            end
+            local fav = btn:FindFirstChild("favorite")
+            if fav then fav.Image = item.isFav and FavoriteOn or FavoriteOff end
+        else
+            btn.Visible = false
+            btnDataMap[btn] = nil
+        end
+    end
+end
+
+Frame:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+    local newIPP = getItemsPerPage()
+    if newIPP ~= State.itemsPerPage then
+        State.itemsPerPage = newIPP
+        if ScreenGui.Enabled then refreshGrid() end
+    end
+end)
+
+-- ============ FAVORITES TOGGLE ============ --
+toggleFav = function(id, name, bundled)
     local list = State.mode == "animation" and State.favAnims or State.favEmotes
     local found, idx = false, 0
     for i, v in ipairs(list) do
@@ -892,169 +1183,22 @@ function toggleFav(id, name, bundled)
 
     if found then
         table.remove(list, idx)
-        notify("Favorites", "Removed: " .. name, 3)
+        notify("Favorites", "Removed: " .. tostring(name), 2)
     else
         local entry = {id = id, name = name}
         if State.mode == "animation" then entry.bundledItems = bundled or getBundled(id) end
         table.insert(list, entry)
-        notify("Favorites", "Added: " .. name, 3)
+        notify("Favorites", "Added: " .. tostring(name), 2)
     end
 
     saveFile(State.mode == "animation" and State.favAnimFileName or State.favFileName, list)
     rebuildFavLookup()
-    State.totalPages = calcPages()
-    updatePageDisplay()
-    updateDisplay(true)
+    refreshGrid()
 end
 
-local function calcPages()
-    local favs = State.mode == "animation" and State.favAnims or State.favEmotes
-    local normalList = getNormalList()
-    local pages = 0
-    if #favs > 0 then pages = pages + math.ceil(#favs / State.itemsPerPage) end
-    if #normalList > 0 then pages = pages + math.ceil(#normalList / State.itemsPerPage) end
-    return math.max(pages, 1)
-end
-
-local function updatePageDisplay()
-    if UI and UI.PagesLabel and UI.PageNumBox then
-        UI.PagesLabel.Text = tostring(State.totalPages)
-        UI.PageNumBox.Text = tostring(State.currentPage)
-    end
-end
-
-local function getWheelButtons()
-    local wheel = getWheel()
-    if not wheel then return nil end
-    local front = wheel:FindFirstChild("Front")
-    if not front then return nil end
-    local btns = front:FindFirstChild("EmotesButtons")
-    if not btns then return nil end
-
-    local buttonList = {}
-    for _, child in pairs(btns:GetChildren()) do
-        if child:IsA("ImageLabel") then
-            buttonList[#buttonList + 1] = child
-        end
-    end
-    table.sort(buttonList, function(a, b) return tonumber(a.Name) < tonumber(b.Name) end)
-    return buttonList
-end
-
-local function getHoveredButtonIndex()
-    local buttonList = getWheelButtons()
-    if not buttonList then return nil end
-
-    local mousePos = UserInputService:GetMouseLocation()
-    local inset = GuiService:GetGuiInset()
-    local adjustedY = mousePos.Y - inset.Y
-
-    for i, btn in ipairs(buttonList) do
-        if btn.Image ~= "" then
-            local absPos = btn.AbsolutePosition
-            local absSize = btn.AbsoluteSize
-            if mousePos.X >= absPos.X and mousePos.X <= absPos.X + absSize.X
-                and adjustedY >= absPos.Y and adjustedY <= absPos.Y + absSize.Y then
-                return i
-            end
-        end
-    end
-    return nil
-end
-
-local function updateDisplay(force)
-    if not force
-        and State.lastDisplayPage == State.currentPage
-        and State.lastDisplayMode == State.mode
-        and State.lastDisplayFavVer == State.favSetVersion then
-        return
-    end
-
-    local char, hum = getChar()
-    if not char or not hum then return end
-
-    local desc = hum:FindFirstChildOfClass("HumanoidDescription")
-    if not desc then
-        for i = 1, 10 do
-            task.wait(0.1)
-            desc = hum:FindFirstChildOfClass("HumanoidDescription")
-            if desc then break end
-        end
-        if not desc then return end
-    end
-
-    State.lastDisplayPage = State.currentPage
-    State.lastDisplayMode = State.mode
-    State.lastDisplayFavVer = State.favSetVersion
-
-    local favs = State.mode == "animation" and State.favAnims or State.favEmotes
-    local items = {}
-    local itemsPerPage = State.itemsPerPage
-    local favPages = #favs > 0 and math.ceil(#favs / itemsPerPage) or 0
-
-    if State.currentPage <= favPages and #favs > 0 then
-        local startIdx = (State.currentPage - 1) * itemsPerPage + 1
-        local endIdx = math.min(startIdx + itemsPerPage - 1, #favs)
-        for i = startIdx, endIdx do
-            if favs[i] then
-                local item = {id = tonumber(favs[i].id), name = favs[i].name}
-                if State.mode == "animation" then item.bundledItems = favs[i].bundledItems or getBundled(favs[i].id) end
-                items[#items + 1] = item
-            end
-        end
-    else
-        local normalList = getNormalList()
-        local adjPage = State.currentPage - favPages
-        local startIdx = (adjPage - 1) * itemsPerPage + 1
-        local endIdx = math.min(startIdx + itemsPerPage - 1, #normalList)
-        for i = startIdx, endIdx do
-            if normalList[i] then items[#items + 1] = normalList[i] end
-        end
-    end
-
-    State.currentPageItems = items
-
-    local emoteTable = {}
-    local equipped = {}
-    for _, item in ipairs(items) do
-        emoteTable[item.name] = {item.id}
-        equipped[#equipped + 1] = item.name
-    end
-
-    pcall(function() desc:SetEmotes(emoteTable); desc:SetEquippedEmotes(equipped) end)
-
-    local token = State.currentOperationToken + 1
-    State.currentOperationToken = token
-
-    task.delay(0.15, function()
-        if token ~= State.currentOperationToken then return end
-        local buttonList = getWheelButtons()
-        if not buttonList then return end
-
-        for i = 1, #buttonList do
-            local child = buttonList[i]
-            if i <= #items then
-                local item = items[i]
-                if State.mode == "animation" then
-                    child.Image = "rbxthumb://type=BundleThumbnail&id=" .. item.id .. "&w=420&h=420"
-                else
-                    child.Image = "rbxthumb://type=Asset&id=" .. item.id .. "&w=420&h=420"
-                end
-                updateFavIcon(child, item.id, isInFav(item.id))
-                child.ImageColor3 = Color3.new(1, 1, 1)
-            else
-                child.Image = ""
-                local star = child:FindFirstChild("FavStar")
-                if star then star.Visible = false end
-            end
-        end
-    end)
-end
-
-local function searchItems(term)
+-- ============ SEARCH ============ --
+searchItems = function(term)
     term = term:lower()
-    if term == State.lastSearchTerm then return end
-    State.lastSearchTerm = term
     local source = State.mode == "animation" and State.animsData or State.emotesData
 
     if term == "" then
@@ -1062,14 +1206,14 @@ local function searchItems(term)
         else State.filteredEmotes = State.emotesData end
     else
         local result = {}
-        local isIdSearch = term:match("^%d+$")
+        local isIdSearch = term:match("^%d+$") ~= nil
         if isIdSearch then
             for i = 1, #source do
                 if tostring(source[i].id) == term then result[#result + 1] = source[i]; break end
             end
         else
             for i = 1, #source do
-                if source[i].name:lower():find(term, 1, true) then result[#result + 1] = source[i] end
+                if tostring(source[i].name):lower():find(term, 1, true) then result[#result + 1] = source[i] end
             end
         end
         if State.mode == "animation" then State.filteredAnims = result
@@ -1078,29 +1222,62 @@ local function searchItems(term)
 
     State.normalListCacheVersion = -1
     State.currentPage = 1
-    State.totalPages = calcPages()
-    updatePageDisplay()
-    updateDisplay(true)
+    State.cacheDirty = true
+    refreshGrid()
 end
 
-local function prevPage()
-    State.currentPage = State.currentPage <= 1 and State.totalPages or State.currentPage - 1
-    updatePageDisplay(); updateDisplay(true)
+-- ============ PAGE NAV ============ --
+local function gotoPageNum(num)
+    local total = math.max(1, math.ceil(#State.combinedCache / State.itemsPerPage))
+    State.currentPage = math.clamp(math.floor(num), 1, total)
+    refreshGrid()
 end
 
-local function nextPage()
-    State.currentPage = State.currentPage >= State.totalPages and 1 or State.currentPage + 1
-    updatePageDisplay(); updateDisplay(true)
-end
+PageLeft.MouseButton1Click:Connect(function()
+    if State.tab == "custom" then return end
+    local total = math.max(1, math.ceil(#State.combinedCache / State.itemsPerPage))
+    if total <= 1 then return end
+    if State.currentPage > 1 then State.currentPage = State.currentPage - 1
+    else State.currentPage = total end
+    refreshGrid()
+end)
 
-local function goToPage(num)
-    State.currentPage = math.clamp(num, 1, State.totalPages)
-    updatePageDisplay(); updateDisplay(true)
-end
+PageRight.MouseButton1Click:Connect(function()
+    if State.tab == "custom" then return end
+    local total = math.max(1, math.ceil(#State.combinedCache / State.itemsPerPage))
+    if total <= 1 then return end
+    if State.currentPage < total then State.currentPage = State.currentPage + 1
+    else State.currentPage = 1 end
+    refreshGrid()
+end)
 
-local function toggleMode()
-    State.mode = State.mode == "emote" and "animation" or "emote"
-    if State.mode == "animation" and #State.animsData == 0 then
+PageLabel.Focused:Connect(function()
+    local total = math.max(1, math.ceil(#State.combinedCache / State.itemsPerPage))
+    PageLabel.Text = tostring(State.currentPage)
+    PageLabel.CursorPosition = #PageLabel.Text + 1
+end)
+
+PageLabel.FocusLost:Connect(function()
+    local num = tonumber((PageLabel.Text:gsub("[^%d]", "")))
+    if num then gotoPageNum(num) else refreshGrid() end
+end)
+
+-- ============ TABS ============ --
+setTab = function(key)
+    State.tab = key
+    if key == "emote" or key == "animation" then
+        State.mode = key
+    end
+    paintTabs()
+
+    local gridTab = key ~= "custom"
+    Frame.Visible = gridTab
+    CustomFrame.Visible = (key == "custom")
+    PickerFrame.Visible = false
+    PageFrame.Visible = gridTab
+    CustomActions.Visible = not gridTab
+
+    if key == "animation" and #State.animsData == 0 then
         task.spawn(function()
             local ok, result = pcall(function() return HttpService:JSONDecode(game:HttpGet(ANIM_URL)) end)
             if ok and result then
@@ -1110,781 +1287,301 @@ local function toggleMode()
                     local item = rawList[i]; local id = tonumber(item.id)
                     if id and id > 0 then data[#data + 1] = {id = id, name = item.name or ("Anim_" .. id), bundledItems = item.bundledItems} end
                 end
-                State.animsData = data; State.filteredAnims = data
-                State.normalListCacheVersion = -1; State.totalPages = calcPages()
-                updatePageDisplay(); updateDisplay(true)
+                State.animsData = data
+                State.filteredAnims = data
+                State.normalListCacheVersion = -1
+                State.cacheDirty = true
+                refreshGrid()
             end
         end)
     end
-    if UI and UI.Search then UI.Search.Text = "" end
-    State.lastSearchTerm = ""
-    if State.mode == "animation" then State.filteredAnims = State.animsData
-    else State.filteredEmotes = State.emotesData end
-    State.normalListCacheVersion = -1; State.currentPage = 1
-    State.totalPages = calcPages(); updatePageDisplay(); updateDisplay(true); applyNativeTheme()
-end
 
-local function toggleFavMode()
-    State.favEnabled = not State.favEnabled
-    applyNativeTheme(); updateDisplay(true)
-end
-
-local function toggleAutoReapply()
-    State.autoReapplyEnabled = not State.autoReapplyEnabled
-    State.config.AutoReapplyEnabled = State.autoReapplyEnabled
-    SaveConfig(); applyNativeTheme()
-    notify("Auto-Reapply", State.autoReapplyEnabled and "ON" or "OFF", 3)
-
-    if State.autoReapplyEnabled then
-        task.spawn(function()
-            local hasCustomSlots = State.config.CustomAnimSlots and next(State.config.CustomAnimSlots)
-            local hasLastAnim = getgenv().lastAnim and getgenv().lastAnim.id
-
-            if hasLastAnim and not hasCustomSlots then
-                applyAnim(getgenv().lastAnim)
-            elseif hasCustomSlots then
-                applyAllCustomSlots()
-            end
-        end)
+    if key == "custom" then
+        refreshCustomLabels()
+        EmoteName.Text = "Custom animation slots"
+    else
+        SearchBar.Text = ""
+        if key == "animation" then State.filteredAnims = State.animsData
+        else State.filteredEmotes = State.emotesData end
+        State.normalListCacheVersion = -1
+        State.currentPage = 1
+        State.cacheDirty = true
+        refreshGrid()
     end
 end
 
-function applyNativeTheme()
-    local wheel = getWheel()
-    if not wheel then return end
-    local theme = Themes[currentThemeName] or DefaultTheme
+-- ============ CUSTOM SLOTS ============ --
+local slotRows = {}
 
-    pcall(function()
-        local back = wheel:FindFirstChild("Back")
-        if back then
-            local bg = back:FindFirstChild("Background")
-            if bg and bg:IsA("Frame") then
-                bg.BackgroundColor3 = TableToColor(theme.Background); bg.BackgroundTransparency = 0.05
-                local ov = bg:FindFirstChild("BackgroundCircleOverlay")
-                if ov then ov.BackgroundColor3 = TableToColor(theme.Background); ov.BackgroundTransparency = 0.1 end
-            end
+refreshCustomLabels = function()
+    for slotName, row in pairs(slotRows) do
+        local info = State.config.CustomAnimSlots[slotName]
+        local label = row:FindFirstChild("CurrentLabel")
+        if label then
+            if type(info) == "table" and info.name then label.Text = info.name
+            else label.Text = "None" end
         end
-    end)
-
-    if UI.LeftBtn then UI.LeftBtn.ImageColor3 = GetIconColor("Left") end
-    if UI.RightBtn then UI.RightBtn.ImageColor3 = GetIconColor("Right") end
-    if UI.PagesLabel then UI.PagesLabel.TextColor3 = TableToColor(theme.ImageColor) end
-    if UI.SepLabel then UI.SepLabel.TextColor3 = TableToColor(theme.ImageColor) end
-    if UI.PageNumBox then UI.PageNumBox.TextColor3 = TableToColor(theme.ImageColor) end
-    if UI.Top then UI.Top.BackgroundColor3 = TableToColor(theme.Background); UI.Top.BackgroundTransparency = 0.1 end
-    if UI.FavBtn then UI.FavBtn.BackgroundColor3 = State.favEnabled and GetIconColor("Favorite") or TableToColor(theme.Background); UI.FavBtn.BackgroundTransparency = 0.1 end
-    if UI.FavBtnLabel then UI.FavBtnLabel.TextColor3 = State.favEnabled and Color3.fromRGB(255, 255, 255) or TableToColor(theme.ImageColor) end
-    if UI.ModeBtn then UI.ModeBtn.BackgroundColor3 = State.mode == "animation" and GetIconColor("Mode") or TableToColor(theme.Background) end
-    if UI.ModeBtnLabel then UI.ModeBtnLabel.TextColor3 = TableToColor(theme.ImageColor); UI.ModeBtnLabel.Text = State.mode == "animation" and "ANI" or "EMO" end
-    if UI.AutoReapplyBtn then UI.AutoReapplyBtn.BackgroundColor3 = State.autoReapplyEnabled and GetIconColor("Auto") or TableToColor(theme.Background) end
-    if UI.AutoBtnLabel then UI.AutoBtnLabel.TextColor3 = TableToColor(theme.ImageColor) end
-    if UI.CustomAnimBtn then UI.CustomAnimBtn.BackgroundColor3 = TableToColor(theme.Background); UI.CustomAnimBtn.BackgroundTransparency = 0.1 end
-    if UI.CustomAnimBtnLabel then UI.CustomAnimBtnLabel.TextColor3 = TableToColor(theme.ImageColor) end
-end
-
--- ============ GLOBAL CLICK HANDLER ============ --
-local function setupGlobalWheelClick()
-    if State.globalClickConn then
-        pcall(function() State.globalClickConn:Disconnect() end)
-        State.globalClickConn = nil
     end
-
-    State.globalClickConn = UserInputService.InputBegan:Connect(function(input, gameProcessed)
-        if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
-        if State.hudEditorActive then return end
-
-        local wheel = getWheel()
-        if not wheel or not wheel.Visible then return end
-        if #State.currentPageItems == 0 then return end
-
-        task.defer(function()
-            local index = getHoveredButtonIndex()
-            if index then
-                handleSector(index)
-            end
-        end)
-    end)
 end
 
--- ============ HUD EDITOR ============ --
-local HUD = {
-    Connections = {},
-    Strokes = {},
-    Overlay = nil,
-    DefaultPositions = {
-        Under = UDim2.new(0.13, 0, 1, 0),
-        Top = UDim2.new(0.13, 0, -0.11, 0),
-        FavBtn = UDim2.new(0.019, 0, -0.108, 0),
-        ModeBtn = UDim2.new(0.889, 0, -0.108, 0),
-        AutoBtn = UDim2.new(0.889, 0, -0.215, 0),
-        CustomAnimBtn = UDim2.new(0.019, 0, -0.215, 0),
-    }
-}
-
-local function getMovableElements()
-    local elems = {}
-    if UI.Top then elems["Top"] = UI.Top end
-    if UI.Under then elems["Under"] = UI.Under end
-    if UI.FavBtn then elems["FavBtn"] = UI.FavBtn end
-    if UI.ModeBtn then elems["ModeBtn"] = UI.ModeBtn end
-    if UI.AutoReapplyBtn then elems["AutoBtn"] = UI.AutoReapplyBtn end
-    if UI.CustomAnimBtn then elems["CustomAnimBtn"] = UI.CustomAnimBtn end
-    return elems
+closePicker = function()
+    State.pickerSlot = ""
+    State.pickerApplying = false
+    PickerFrame.Visible = false
+    CustomFrame.Visible = true
 end
 
-local function setupElementDragging(name, element)
-    local stroke = Instance.new("UIStroke")
-    stroke.Name = "HUDEditorStroke"; stroke.Color = Color3.fromRGB(0, 255, 100); stroke.Thickness = 2; stroke.Parent = element
-    table.insert(HUD.Strokes, stroke)
+openPicker = function(slotName)
+    State.pickerSlot = slotName
+    State.pickerApplying = false
+    PickerTitle.Text = "Pick bundle for: " .. slotName
+    PickerSearch.Text = ""
+    PickerFrame.Visible = true
+    CustomFrame.Visible = false
 
-    local dragging = false
-    local dragStart, startPos
-
-    local dragHandle = Instance.new("ImageButton")
-    dragHandle.Name = "DragHandle"; dragHandle.Parent = element; dragHandle.BackgroundTransparency = 1
-    dragHandle.Size = UDim2.fromScale(1, 1); dragHandle.ZIndex = 9999; dragHandle.Active = true; dragHandle.Image = ""
-
-    table.insert(HUD.Connections, dragHandle.InputBegan:Connect(function(input)
-        if not State.hudEditorActive then return end
-        if input.UserInputType == Enum.UserInputType.MouseButton1 then
-            dragging = true; dragStart = input.Position; startPos = element.Position; stroke.Color = Color3.fromRGB(255, 255, 255)
-        end
-    end))
-    table.insert(HUD.Connections, UserInputService.InputChanged:Connect(function(input)
-        if not dragging then return end
-        if input.UserInputType == Enum.UserInputType.MouseMovement then
-            local delta = input.Position - dragStart
-            local ps = element.Parent and element.Parent.AbsoluteSize or Vector2.new(1, 1)
-            element.Position = UDim2.new(startPos.X.Scale + delta.X / ps.X, startPos.X.Offset, startPos.Y.Scale + delta.Y / ps.Y, startPos.Y.Offset)
-        end
-    end))
-    table.insert(HUD.Connections, UserInputService.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 and dragging then
-            dragging = false; stroke.Color = Color3.fromRGB(0, 255, 100)
-            State.config.HUDPositions[name] = {element.Position.X.Scale, element.Position.X.Offset, element.Position.Y.Scale, element.Position.Y.Offset}
-            SaveConfig()
-        end
-    end))
-end
-
-local function enterHUDEditor()
-    if State.hudEditorActive then return end
-    State.hudEditorActive = true
-    GuiService:SetEmotesMenuOpen(false); task.wait(0.15)
-    local wheel = getWheel()
-    if not wheel then State.hudEditorActive = false; return end
-    wheel.Visible = true
-
-    local overlay = Instance.new("Frame")
-    overlay.Name = "HUDEditorOverlay"; overlay.Parent = CoreGui; overlay.BackgroundTransparency = 1
-    overlay.Size = UDim2.fromScale(1, 1); overlay.ZIndex = 6000; HUD.Overlay = overlay
-
-    local controlBar = Instance.new("Frame", overlay)
-    controlBar.BackgroundTransparency = 1; controlBar.AnchorPoint = Vector2.new(1, 0)
-    controlBar.Position = UDim2.new(1, -10, 0, 10); controlBar.Size = UDim2.fromOffset(100, 42)
-    local layout = Instance.new("UIListLayout", controlBar)
-    layout.FillDirection = Enum.FillDirection.Horizontal; layout.Padding = UDim.new(0, 8)
-
-    local resetBtn = Instance.new("ImageButton", controlBar)
-    resetBtn.BackgroundColor3 = Color3.fromRGB(0, 0, 0); resetBtn.BackgroundTransparency = 0.4
-    resetBtn.Size = UDim2.fromOffset(42, 42); resetBtn.Image = "rbxassetid://123088523596870"
-    Instance.new("UICorner", resetBtn).CornerRadius = UDim.new(0, 10)
-
-    local exitBtn = Instance.new("ImageButton", controlBar)
-    exitBtn.BackgroundColor3 = Color3.fromRGB(0, 0, 0); exitBtn.BackgroundTransparency = 0.4
-    exitBtn.Size = UDim2.fromOffset(42, 42); exitBtn.Image = "rbxassetid://79024388644722"
-    Instance.new("UICorner", exitBtn).CornerRadius = UDim.new(0, 10)
-
-    exitBtn.MouseButton1Click:Connect(function()
-        State.hudEditorActive = false
-        for _, conn in pairs(HUD.Connections) do pcall(function() conn:Disconnect() end) end; HUD.Connections = {}
-        for _, stroke in pairs(HUD.Strokes) do pcall(function() if stroke and stroke.Parent then stroke:Destroy() end end) end; HUD.Strokes = {}
-        if HUD.Overlay then HUD.Overlay:Destroy() end; HUD.Overlay = nil
-        pcall(function() GuiService:SetEmotesMenuOpen(false) end)
-    end)
-    resetBtn.MouseButton1Click:Connect(function()
-        State.config.HUDPositions = {}; SaveConfig()
-        for name, el in pairs(getMovableElements()) do
-            if HUD.DefaultPositions[name] then el.Position = HUD.DefaultPositions[name] end
-        end
-    end)
-
-    for name, element in pairs(getMovableElements()) do setupElementDragging(name, element) end
-end
-
--- ============ CUSTOM ANIMATION EDITOR ============ --
-local customAnimEditorGui = nil
-
-local function closeCustomAnimEditor()
-    if customAnimEditorGui then customAnimEditorGui:Destroy(); customAnimEditorGui = nil end
-end
-
-local function openCustomAnimEditor()
-    if customAnimEditorGui then closeCustomAnimEditor(); return end
+    for _, child in pairs(PickerScroll:GetChildren()) do
+        if child:IsA("TextButton") then child:Destroy() end
+    end
 
     if #State.animsData == 0 then
-        notify("Custom Anim", "Loading animations first...", 3)
-        task.spawn(function()
-            local ok, result = pcall(function() return HttpService:JSONDecode(game:HttpGet(ANIM_URL)) end)
-            if ok and result then
-                local rawList = result.data or result
-                local data = {}
-                for i = 1, #rawList do
-                    local item = rawList[i]; local id = tonumber(item.id)
-                    if id and id > 0 then data[#data + 1] = {id = id, name = item.name or ("Anim_" .. id), bundledItems = item.bundledItems} end
-                end
-                State.animsData = data; State.filteredAnims = data
-            end
-            openCustomAnimEditor()
-        end)
+        local row = Instance.new("TextLabel")
+        row.BackgroundTransparency = 1
+        row.Size = UDim2.new(1, 0, 0, 30)
+        row.Font = Enum.Font.Gotham
+        row.Text = "Animation list still loading..."
+        row.TextColor3 = Color3.fromRGB(140, 140, 140)
+        row.TextSize = 12
+        row.Parent = PickerScroll
         return
     end
 
-    local screenGui = Instance.new("ScreenGui")
-    screenGui.Name = "CustomAnimEditor"; screenGui.ResetOnSpawn = false
-    screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling; screenGui.Parent = CoreGui
-    customAnimEditorGui = screenGui
+    for i = 1, math.min(60, #State.animsData) do
+        local item = State.animsData[i]
+        local row = Instance.new("TextButton")
+        row.LayoutOrder = i
+        row.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+        row.BackgroundTransparency = 0.45
+        row.Size = UDim2.new(1, -4, 0, 30)
+        row.Font = Enum.Font.Gotham
+        row.Text = "  " .. tostring(item.name)
+        row.TextColor3 = Color3.fromRGB(225, 225, 225)
+        row.TextSize = 12
+        row.TextXAlignment = Enum.TextXAlignment.Left
+        row.BorderSizePixel = 0
+        row.AutoButtonColor = true
+        newCorner(row, 4)
+        row.Parent = PickerScroll
 
-    local main = Instance.new("Frame", screenGui)
-    main.BackgroundColor3 = Color3.fromRGB(30, 30, 30); main.BorderSizePixel = 0
-    main.Size = UDim2.fromOffset(380, 480); main.Position = UDim2.fromScale(0.5, 0.5)
-    main.AnchorPoint = Vector2.new(0.5, 0.5); main.ZIndex = 50; main.ClipsDescendants = true
-    Instance.new("UICorner", main).CornerRadius = UDim.new(0, 10)
-    local ms = Instance.new("UIStroke", main); ms.Color = Color3.fromRGB(70, 70, 70); ms.Thickness = 1
+        row.MouseButton1Click:Connect(function()
+            if State.pickerApplying then return end
+            State.pickerApplying = true
+            local slot = State.pickerSlot
+            row.Text = "  Applying..."
+            row.TextColor3 = Color3.fromRGB(110, 235, 130)
 
-    local titleBar = Instance.new("Frame", main)
-    titleBar.BackgroundColor3 = Color3.fromRGB(40, 40, 40); titleBar.Size = UDim2.new(1, 0, 0, 35)
-    titleBar.BorderSizePixel = 0; titleBar.ZIndex = 51
-    Instance.new("UICorner", titleBar).CornerRadius = UDim.new(0, 10)
+            task.spawn(function()
+                local bundled = item.bundledItems or getBundled(item.id)
+                if not bundled then
+                    row.Text = "  " .. item.name
+                    row.TextColor3 = Color3.fromRGB(225, 225, 225)
+                    notify("Custom Anim", "No bundle data for: " .. item.name, 3)
+                    State.pickerApplying = false
+                    return
+                end
 
-    local titleLabel = Instance.new("TextLabel", titleBar)
-    titleLabel.BackgroundTransparency = 1; titleLabel.Size = UDim2.new(0.8, 0, 1, 0)
-    titleLabel.Position = UDim2.fromOffset(10, 0); titleLabel.Font = Enum.Font.GothamBold
-    titleLabel.Text = "Custom Animation Slots"; titleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
-    titleLabel.TextSize = 14; titleLabel.TextXAlignment = Enum.TextXAlignment.Left; titleLabel.ZIndex = 52
+                local ok = applySlotFromBundle(slot, {id = item.id, name = item.name, bundledItems = bundled})
+                row.Text = "  " .. item.name
+                row.TextColor3 = Color3.fromRGB(225, 225, 225)
+                State.pickerApplying = false
 
-    local closeBtn = Instance.new("TextButton", titleBar)
-    closeBtn.BackgroundTransparency = 1; closeBtn.Size = UDim2.fromOffset(35, 35)
-    closeBtn.Position = UDim2.new(1, -35, 0, 0); closeBtn.Font = Enum.Font.GothamBold
-    closeBtn.Text = "X"; closeBtn.TextColor3 = Color3.fromRGB(200, 200, 200); closeBtn.TextSize = 16; closeBtn.ZIndex = 52
-    closeBtn.MouseButton1Click:Connect(closeCustomAnimEditor)
-
-    local edDragging, edDragStart, edStartPos = false, nil, nil
-    local dragConns = {}
-    titleBar.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 then
-            edDragging = true; edDragStart = input.Position; edStartPos = main.Position
-        end
-    end)
-    table.insert(dragConns, UserInputService.InputChanged:Connect(function(input)
-        if edDragging and input.UserInputType == Enum.UserInputType.MouseMovement then
-            local delta = input.Position - edDragStart
-            main.Position = UDim2.new(edStartPos.X.Scale, edStartPos.X.Offset + delta.X, edStartPos.Y.Scale, edStartPos.Y.Offset + delta.Y)
-        end
-    end))
-    table.insert(dragConns, UserInputService.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 then edDragging = false end
-    end))
-
-    screenGui.Destroying:Connect(function()
-        for _, conn in ipairs(dragConns) do pcall(function() conn:Disconnect() end) end
-    end)
-
-    local contentArea = Instance.new("Frame", main)
-    contentArea.BackgroundTransparency = 1; contentArea.Position = UDim2.fromOffset(0, 38)
-    contentArea.Size = UDim2.new(1, 0, 1, -38); contentArea.ZIndex = 51; contentArea.ClipsDescendants = true
-
-    local slotPage = Instance.new("Frame", contentArea)
-    slotPage.Name = "SlotPage"; slotPage.BackgroundTransparency = 1
-    slotPage.Size = UDim2.fromScale(1, 1); slotPage.ZIndex = 52; slotPage.Visible = true
-
-    local scrollFrame = Instance.new("ScrollingFrame", slotPage)
-    scrollFrame.BackgroundTransparency = 1; scrollFrame.Position = UDim2.fromOffset(0, 0)
-    scrollFrame.Size = UDim2.new(1, 0, 1, -44); scrollFrame.ScrollBarThickness = 4
-    scrollFrame.ScrollBarImageColor3 = Color3.fromRGB(100, 100, 100)
-    scrollFrame.CanvasSize = UDim2.fromOffset(0, 0); scrollFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
-    scrollFrame.BorderSizePixel = 0; scrollFrame.ZIndex = 53
-
-    local ll = Instance.new("UIListLayout", scrollFrame)
-    ll.Padding = UDim.new(0, 4); ll.SortOrder = Enum.SortOrder.LayoutOrder
-    local padUI = Instance.new("UIPadding", scrollFrame)
-    padUI.PaddingLeft = UDim.new(0, 8); padUI.PaddingRight = UDim.new(0, 8); padUI.PaddingTop = UDim.new(0, 4)
-
-    local pickerPage = Instance.new("Frame", contentArea)
-    pickerPage.Name = "PickerPage"; pickerPage.BackgroundTransparency = 1
-    pickerPage.Size = UDim2.fromScale(1, 1); pickerPage.ZIndex = 52; pickerPage.Visible = false
-
-    local pickerTitle = Instance.new("TextLabel", pickerPage)
-    pickerTitle.BackgroundTransparency = 1; pickerTitle.Size = UDim2.new(1, -60, 0, 28)
-    pickerTitle.Position = UDim2.fromOffset(8, 2); pickerTitle.Font = Enum.Font.GothamBold
-    pickerTitle.Text = "Pick bundle for: idle"; pickerTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
-    pickerTitle.TextSize = 12; pickerTitle.TextXAlignment = Enum.TextXAlignment.Left; pickerTitle.ZIndex = 53
-
-    local pickerBack = Instance.new("TextButton", pickerPage)
-    pickerBack.BackgroundColor3 = Color3.fromRGB(60, 60, 60); pickerBack.Size = UDim2.fromOffset(50, 24)
-    pickerBack.Position = UDim2.new(1, -58, 0, 4); pickerBack.Font = Enum.Font.GothamBold
-    pickerBack.Text = "Back"; pickerBack.TextColor3 = Color3.fromRGB(220, 220, 220); pickerBack.TextSize = 11
-    pickerBack.BorderSizePixel = 0; pickerBack.ZIndex = 53
-    Instance.new("UICorner", pickerBack).CornerRadius = UDim.new(0, 4)
-
-    local pickerSearch = Instance.new("TextBox", pickerPage)
-    pickerSearch.BackgroundColor3 = Color3.fromRGB(50, 50, 50); pickerSearch.Position = UDim2.fromOffset(5, 32)
-    pickerSearch.Size = UDim2.new(1, -10, 0, 26); pickerSearch.Font = Enum.Font.Gotham
-    pickerSearch.PlaceholderText = "Search bundles..."; pickerSearch.PlaceholderColor3 = Color3.fromRGB(100, 100, 100)
-    pickerSearch.Text = ""; pickerSearch.TextColor3 = Color3.fromRGB(255, 255, 255); pickerSearch.TextSize = 12
-    pickerSearch.ClearTextOnFocus = false; pickerSearch.BorderSizePixel = 0; pickerSearch.ZIndex = 53
-    Instance.new("UICorner", pickerSearch).CornerRadius = UDim.new(0, 4)
-
-    local pickerStatus = Instance.new("TextLabel", pickerPage)
-    pickerStatus.Name = "StatusLabel"; pickerStatus.BackgroundTransparency = 1
-    pickerStatus.Size = UDim2.new(1, 0, 0, 20); pickerStatus.Position = UDim2.new(0, 0, 1, -20)
-    pickerStatus.Font = Enum.Font.Gotham; pickerStatus.Text = ""
-    pickerStatus.TextColor3 = Color3.fromRGB(100, 255, 100); pickerStatus.TextSize = 11; pickerStatus.ZIndex = 55
-
-    local pickerScroll = Instance.new("ScrollingFrame", pickerPage)
-    pickerScroll.BackgroundTransparency = 1; pickerScroll.Position = UDim2.fromOffset(0, 62)
-    pickerScroll.Size = UDim2.new(1, 0, 1, -82); pickerScroll.ScrollBarThickness = 4
-    pickerScroll.ScrollBarImageColor3 = Color3.fromRGB(100, 100, 100)
-    pickerScroll.CanvasSize = UDim2.fromOffset(0, 0); pickerScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-    pickerScroll.BorderSizePixel = 0; pickerScroll.ZIndex = 53
-    local pll = Instance.new("UIListLayout", pickerScroll)
-    pll.Padding = UDim.new(0, 2); pll.SortOrder = Enum.SortOrder.LayoutOrder
-
-    local currentPickerSlot = ""
-    local pickerApplying = false
-
-    pickerBack.MouseButton1Click:Connect(function()
-        pickerPage.Visible = false
-        slotPage.Visible = true
-    end)
-
-    local pickerBuildToken = 0
-
-    local function populatePickerList(filterTerm)
-        pickerBuildToken = pickerBuildToken + 1
-        local myToken = pickerBuildToken
-
-        for _, child in pairs(pickerScroll:GetChildren()) do
-            if child:IsA("TextButton") or child:IsA("TextLabel") then child:Destroy() end
-        end
-
-        filterTerm = (filterTerm or ""):lower()
-
-        local matches = {}
-        for i = 1, #State.animsData do
-            if #matches >= 50 then break end
-            local item = State.animsData[i]
-            if filterTerm == "" or item.name:lower():find(filterTerm, 1, true) or tostring(item.id) == filterTerm then
-                matches[#matches + 1] = item
-            end
-        end
-
-        if #matches == 0 then
-            local noR = Instance.new("TextLabel", pickerScroll)
-            noR.BackgroundTransparency = 1; noR.Size = UDim2.new(1, 0, 0, 30)
-            noR.Font = Enum.Font.Gotham; noR.Text = "No bundles found"
-            noR.TextColor3 = Color3.fromRGB(100, 100, 100); noR.TextSize = 11; noR.ZIndex = 54
-            return
-        end
-
-        local BATCH_SIZE = 10
-        local batchIdx = 1
-
-        local function createBatch()
-            if myToken ~= pickerBuildToken then return end
-            local batchEnd = math.min(batchIdx + BATCH_SIZE - 1, #matches)
-
-            for i = batchIdx, batchEnd do
-                if myToken ~= pickerBuildToken then return end
-                local item = matches[i]
-
-                local btn = Instance.new("TextButton")
-                btn.BackgroundColor3 = Color3.fromRGB(40, 40, 40); btn.Size = UDim2.new(1, -4, 0, 30)
-                btn.Font = Enum.Font.Gotham; btn.Text = "  " .. item.name
-                btn.TextColor3 = Color3.fromRGB(220, 220, 220); btn.TextSize = 11
-                btn.TextXAlignment = Enum.TextXAlignment.Left; btn.BorderSizePixel = 0
-                btn.LayoutOrder = i; btn.ZIndex = 54; btn.AutoButtonColor = true
-                Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 4)
-                btn.Parent = pickerScroll
-
-                btn.MouseButton1Click:Connect(function()
-                    if pickerApplying then return end
-                    pickerApplying = true
-
-                    btn.Text = "  Applying..."
-                    btn.TextColor3 = Color3.fromRGB(100, 255, 100)
-                    pickerStatus.Text = "Applying " .. item.name .. "..."
-
-                    task.spawn(function()
-                        local bundled = item.bundledItems or getBundled(item.id)
-                        if not bundled then
-                            notify("Custom Anim", "No bundle data for: " .. item.name, 3)
-                            btn.Text = "  " .. item.name
-                            btn.TextColor3 = Color3.fromRGB(220, 220, 220)
-                            pickerStatus.Text = "Failed - no bundle data"
-                            pickerApplying = false
-                            return
-                        end
-
-                        local success = applySlotFromBundle(currentPickerSlot, {id = item.id, name = item.name, bundledItems = bundled})
-
-                        btn.Text = "  " .. item.name
-                        btn.TextColor3 = Color3.fromRGB(220, 220, 220)
-
-                        if success then
-                            notify("Custom Anim", currentPickerSlot .. " set from: " .. item.name, 3)
-                            pickerStatus.Text = "Applied " .. currentPickerSlot .. " from " .. item.name
-                            pickerPage.Visible = false
-                            slotPage.Visible = true
-                            local row = scrollFrame:FindFirstChild("Row_" .. currentPickerSlot)
-                            if row then
-                                local cl = row:FindFirstChild("CurrentLabel")
-                                if cl then cl.Text = item.name end
-                            end
-                        else
-                            notify("Custom Anim", "Could not extract " .. currentPickerSlot .. " from: " .. item.name, 3)
-                            pickerStatus.Text = "Failed to extract " .. currentPickerSlot
-                        end
-                        pickerApplying = false
-                    end)
-                end)
-            end
-
-            batchIdx = batchEnd + 1
-            if batchIdx <= #matches then
-                task.defer(createBatch)
-            end
-        end
-
-        createBatch()
-    end
-
-    local pickerDebounce = nil
-    pickerSearch:GetPropertyChangedSignal("Text"):Connect(function()
-        if pickerDebounce then pcall(function() task.cancel(pickerDebounce) end) end
-        pickerDebounce = task.delay(0.35, function()
-            populatePickerList(pickerSearch.Text)
-            pickerDebounce = nil
-        end)
-    end)
-
-    local function openPickerForSlot(slotName)
-        currentPickerSlot = slotName
-        pickerTitle.Text = "Pick bundle for: " .. slotName
-        pickerSearch.Text = ""
-        pickerStatus.Text = ""
-        pickerApplying = false
-        populatePickerList("")
-        slotPage.Visible = false
-        pickerPage.Visible = true
-    end
-
-    -- Build slot rows with individual REMOVE buttons
-    for idx, slotName in ipairs(ANIM_SLOT_NAMES) do
-        local row = Instance.new("Frame", scrollFrame)
-        row.Name = "Row_" .. slotName; row.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
-        row.Size = UDim2.new(1, 0, 0, 38); row.LayoutOrder = idx; row.BorderSizePixel = 0; row.ZIndex = 54
-        Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
-
-        local slotLabel = Instance.new("TextLabel", row)
-        slotLabel.BackgroundTransparency = 1; slotLabel.Position = UDim2.fromOffset(8, 0)
-        slotLabel.Size = UDim2.new(0.18, 0, 1, 0); slotLabel.Font = Enum.Font.GothamBold
-        slotLabel.Text = slotName; slotLabel.TextColor3 = Color3.fromRGB(220, 220, 220)
-        slotLabel.TextSize = 12; slotLabel.TextXAlignment = Enum.TextXAlignment.Left; slotLabel.ZIndex = 55
-
-        local currentInfo = State.config.CustomAnimSlots[slotName]
-        local currentName = "None"
-        if type(currentInfo) == "table" and currentInfo.name then currentName = currentInfo.name end
-
-        local currentLabel = Instance.new("TextLabel", row)
-        currentLabel.Name = "CurrentLabel"; currentLabel.BackgroundTransparency = 1
-        currentLabel.Position = UDim2.new(0.20, 0, 0, 0); currentLabel.Size = UDim2.new(0.36, 0, 1, 0)
-        currentLabel.Font = Enum.Font.Gotham; currentLabel.Text = currentName
-        currentLabel.TextColor3 = Color3.fromRGB(150, 150, 150); currentLabel.TextSize = 10
-        currentLabel.TextTruncate = Enum.TextTruncate.AtEnd; currentLabel.TextXAlignment = Enum.TextXAlignment.Left; currentLabel.ZIndex = 55
-
-        -- Per-slot REMOVE button
-        local removeBtn = Instance.new("TextButton", row)
-        removeBtn.Name = "RemoveBtn"
-        removeBtn.BackgroundColor3 = Color3.fromRGB(160, 50, 50)
-        removeBtn.Position = UDim2.new(0.57, 0, 0.1, 0); removeBtn.Size = UDim2.new(0.18, -2, 0.8, 0)
-        removeBtn.Font = Enum.Font.GothamBold; removeBtn.Text = "X"
-        removeBtn.TextColor3 = Color3.fromRGB(255, 255, 255); removeBtn.TextSize = 12
-        removeBtn.BorderSizePixel = 0; removeBtn.ZIndex = 55
-        Instance.new("UICorner", removeBtn).CornerRadius = UDim.new(0, 4)
-
-        removeBtn.MouseButton1Click:Connect(function()
-            if State.applyingAnim then
-                notify("Custom Anim", "Wait for current operation to finish", 3)
-                return
-            end
-
-            State.config.CustomAnimSlots[slotName] = nil
-            SaveConfig()
-
-            captureOriginalAnims()
-            local reverted = revertSlotWithFreeze(slotName)
-
-            if reverted then
-                notify("Custom Anim", "Removed & reverted: " .. slotName, 3)
-            else
-                notify("Custom Anim", "Removed: " .. slotName .. " (revert on respawn)", 3)
-            end
-
-            currentLabel.Text = "None"
-        end)
-
-        -- Pick button
-        local selectBtn = Instance.new("TextButton", row)
-        selectBtn.BackgroundColor3 = Color3.fromRGB(0, 130, 220)
-        selectBtn.Position = UDim2.new(0.76, 0, 0.1, 0); selectBtn.Size = UDim2.new(0.22, -4, 0.8, 0)
-        selectBtn.Font = Enum.Font.GothamBold; selectBtn.Text = "Pick"
-        selectBtn.TextColor3 = Color3.fromRGB(255, 255, 255); selectBtn.TextSize = 11
-        selectBtn.BorderSizePixel = 0; selectBtn.ZIndex = 55
-        Instance.new("UICorner", selectBtn).CornerRadius = UDim.new(0, 4)
-
-        selectBtn.MouseButton1Click:Connect(function()
-            openPickerForSlot(slotName)
+                if ok then
+                    refreshCustomLabels()
+                    notify("Custom Anim", slot .. " set from: " .. item.name, 3)
+                    closePicker()
+                else
+                    notify("Custom Anim", "Could not extract " .. slot .. " from: " .. item.name, 3)
+                end
+            end)
         end)
     end
+end
 
-    -- Bottom buttons
-    local bottomBar = Instance.new("Frame", slotPage)
-    bottomBar.BackgroundTransparency = 1; bottomBar.BorderSizePixel = 0
-    bottomBar.Size = UDim2.new(1, 0, 0, 36); bottomBar.Position = UDim2.new(0, 0, 1, -38)
-    bottomBar.ZIndex = 54
-
-    local bottomLayout = Instance.new("UIListLayout", bottomBar)
-    bottomLayout.FillDirection = Enum.FillDirection.Horizontal
-    bottomLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
-    bottomLayout.VerticalAlignment = Enum.VerticalAlignment.Center
-    bottomLayout.Padding = UDim.new(0, 10)
-
-    local applyAllBtn = Instance.new("TextButton", bottomBar)
-    applyAllBtn.Name = "ApplyAllBtn"; applyAllBtn.LayoutOrder = 1
-    applyAllBtn.BackgroundColor3 = Color3.fromRGB(40, 160, 60)
-    applyAllBtn.Size = UDim2.new(0, 130, 0, 28)
-    applyAllBtn.Font = Enum.Font.GothamBold; applyAllBtn.Text = "Apply All"
-    applyAllBtn.TextColor3 = Color3.fromRGB(255, 255, 255); applyAllBtn.TextSize = 12
-    applyAllBtn.BorderSizePixel = 0; applyAllBtn.ZIndex = 55
-    Instance.new("UICorner", applyAllBtn).CornerRadius = UDim.new(0, 6)
-
-    applyAllBtn.MouseButton1Click:Connect(function()
-        if State.applyingAnim then
-            notify("Custom Anim", "Already applying, please wait...", 3)
-            return
-        end
-
-        local hasSlots = false
-        for _, info in pairs(State.config.CustomAnimSlots) do
-            if type(info) == "table" and info.id then hasSlots = true; break end
-        end
-
-        if not hasSlots then
-            notify("Custom Anim", "No custom slots configured! Pick some first.", 3)
-            return
-        end
-
-        applyAllBtn.Text = "Applying..."
-        applyAllBtn.BackgroundColor3 = Color3.fromRGB(80, 80, 80)
-
-        task.spawn(function()
-            applyAllCustomSlots()
-            while State.applyingAnim do task.wait(0.1) end
-            if applyAllBtn and applyAllBtn.Parent then
-                applyAllBtn.Text = "Apply All"
-                applyAllBtn.BackgroundColor3 = Color3.fromRGB(40, 160, 60)
+local pickerDebounce = nil
+PickerSearch:GetPropertyChangedSignal("Text"):Connect(function()
+    if pickerDebounce then pcall(function() task.cancel(pickerDebounce) end) end
+    pickerDebounce = task.delay(0.35, function()
+        local term = PickerSearch.Text:lower()
+        for _, child in pairs(PickerScroll:GetChildren()) do
+            if child:IsA("TextButton") then
+                child.Visible = (term == "" or child.Text:lower():find(term, 1, true) ~= nil)
             end
-        end)
-    end)
-
-    local clearAllBtn = Instance.new("TextButton", bottomBar)
-    clearAllBtn.Name = "ClearAllBtn"; clearAllBtn.LayoutOrder = 2
-    clearAllBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
-    clearAllBtn.Size = UDim2.new(0, 130, 0, 28)
-    clearAllBtn.Font = Enum.Font.GothamBold; clearAllBtn.Text = "Clear All"
-    clearAllBtn.TextColor3 = Color3.fromRGB(255, 255, 255); clearAllBtn.TextSize = 12
-    clearAllBtn.BorderSizePixel = 0; clearAllBtn.ZIndex = 55
-    Instance.new("UICorner", clearAllBtn).CornerRadius = UDim.new(0, 6)
-
-    clearAllBtn.MouseButton1Click:Connect(function()
-        if State.applyingAnim then
-            notify("Custom Anim", "Wait for current operation to finish", 3)
-            return
         end
+        pickerDebounce = nil
+    end)
+end)
 
-        State.config.CustomAnimSlots = {}; SaveConfig()
+PickerBack.MouseButton1Click:Connect(closePicker)
 
+for idx, slotName in ipairs(ANIM_SLOT_NAMES) do
+    local row = Instance.new("Frame")
+    row.Name = "Row_" .. slotName
+    row.LayoutOrder = idx
+    row.BackgroundColor3 = Color3.new(0, 0, 0)
+    row.BackgroundTransparency = 0.5
+    row.Size = UDim2.new(1, 0, 0, 38)
+    row.BorderSizePixel = 0
+    newCorner(row, 6)
+    row.Parent = CustomFrame
+    slotRows[slotName] = row
+
+    local slotLabel = Instance.new("TextLabel")
+    slotLabel.BackgroundTransparency = 1
+    slotLabel.Position = UDim2.new(0, 10, 0, 0)
+    slotLabel.Size = UDim2.new(0.16, 0, 1, 0)
+    slotLabel.Font = Enum.Font.GothamBold
+    slotLabel.Text = slotName
+    slotLabel.TextColor3 = Color3.fromRGB(225, 225, 225)
+    slotLabel.TextSize = 13
+    slotLabel.TextXAlignment = Enum.TextXAlignment.Left
+    slotLabel.Parent = row
+
+    local currentLabel = Instance.new("TextLabel")
+    currentLabel.Name = "CurrentLabel"
+    currentLabel.BackgroundTransparency = 1
+    currentLabel.Position = UDim2.new(0.17, 0, 0, 0)
+    currentLabel.Size = UDim2.new(0.42, 0, 1, 0)
+    currentLabel.Font = Enum.Font.Gotham
+    currentLabel.Text = "None"
+    currentLabel.TextColor3 = Color3.fromRGB(150, 150, 150)
+    currentLabel.TextSize = 11
+    currentLabel.TextTruncate = Enum.TextTruncate.AtEnd
+    currentLabel.TextXAlignment = Enum.TextXAlignment.Left
+    currentLabel.Parent = row
+
+    local removeBtn = Instance.new("TextButton")
+    removeBtn.Position = UDim2.new(0.60, 0, 0.12, 0)
+    removeBtn.Size = UDim2.new(0.17, 0, 0.76, 0)
+    removeBtn.Parent = row
+    styleButton(removeBtn, "X")
+    removeBtn.BackgroundColor3 = Color3.fromRGB(160, 45, 45)
+    removeBtn.TextSize = 12
+
+    local pickBtn = Instance.new("TextButton")
+    pickBtn.Position = UDim2.new(0.79, 0, 0.12, 0)
+    pickBtn.Size = UDim2.new(0.20, 0, 0.76, 0)
+    pickBtn.Parent = row
+    styleButton(pickBtn, "Pick")
+    pickBtn.BackgroundColor3 = Color3.fromRGB(0, 110, 200)
+    pickBtn.TextSize = 12
+
+    pickBtn.MouseButton1Click:Connect(function() openPicker(slotName) end)
+
+    removeBtn.MouseButton1Click:Connect(function()
+        if State.applyingAnim then notify("Custom Anim", "Wait for current operation", 3); return end
+        State.config.CustomAnimSlots[slotName] = nil
+        SaveConfig()
         captureOriginalAnims()
-        revertAllSlotsWithFreeze()
-
-        for _, child in pairs(scrollFrame:GetChildren()) do
-            if child:IsA("Frame") then
-                local cl = child:FindFirstChild("CurrentLabel")
-                if cl then cl.Text = "None" end
-            end
-        end
-        notify("Custom Anim", "All custom slots cleared & reverted", 3)
+        revertSlotWithFreeze(slotName)
+        refreshCustomLabels()
+        notify("Custom Anim", "Removed: " .. slotName, 2)
     end)
 end
 
--- ============ HOTKEYS ============ --
-local function bindWheelHotkeys()
-    local keyToIndex = {
-        [Enum.KeyCode.One] = 1, [Enum.KeyCode.Two] = 2, [Enum.KeyCode.Three] = 3, [Enum.KeyCode.Four] = 4,
-        [Enum.KeyCode.Five] = 5, [Enum.KeyCode.Six] = 6, [Enum.KeyCode.Seven] = 7, [Enum.KeyCode.Eight] = 8,
-        [Enum.KeyCode.KeypadOne] = 1, [Enum.KeyCode.KeypadTwo] = 2, [Enum.KeyCode.KeypadThree] = 3,
-        [Enum.KeyCode.KeypadFour] = 4, [Enum.KeyCode.KeypadFive] = 5, [Enum.KeyCode.KeypadSix] = 6,
-        [Enum.KeyCode.KeypadSeven] = 7, [Enum.KeyCode.KeypadEight] = 8
-    }
-    local function onHotkey(_, inputState, inputObject)
-        if inputState ~= Enum.UserInputState.Begin then return Enum.ContextActionResult.Pass end
-        if State.hudEditorActive then return Enum.ContextActionResult.Pass end
-        local index = keyToIndex[inputObject.KeyCode]
-        if not index then return Enum.ContextActionResult.Pass end
-        local wheel = getWheel()
-        if not wheel or not wheel.Visible then return Enum.ContextActionResult.Pass end
-        handleSector(index)
-        return Enum.ContextActionResult.Sink
+ApplyAllBtn.MouseButton1Click:Connect(function()
+    if State.applyingAnim then notify("Custom Anim", "Already applying, please wait...", 3); return end
+    local has = false
+    for _, info in pairs(State.config.CustomAnimSlots) do
+        if type(info) == "table" and info.id then has = true; break end
     end
-    ContextActionService:UnbindAction("PinkWards_EmoteWheelHotkeys")
-    ContextActionService:BindActionAtPriority(
-        "PinkWards_EmoteWheelHotkeys", onHotkey, false, (Enum.ContextActionPriority.High.Value + 50),
-        Enum.KeyCode.One, Enum.KeyCode.Two, Enum.KeyCode.Three, Enum.KeyCode.Four,
-        Enum.KeyCode.Five, Enum.KeyCode.Six, Enum.KeyCode.Seven, Enum.KeyCode.Eight,
-        Enum.KeyCode.KeypadOne, Enum.KeyCode.KeypadTwo, Enum.KeyCode.KeypadThree, Enum.KeyCode.KeypadFour,
-        Enum.KeyCode.KeypadFive, Enum.KeyCode.KeypadSix, Enum.KeyCode.KeypadSeven, Enum.KeyCode.KeypadEight
-    )
-end
+    if not has then notify("Custom Anim", "No custom slots configured! Pick some first.", 3); return end
+    task.spawn(applyAllCustomSlots)
+end)
 
--- ============ GUI CREATION ============ --
-UI = {}
+ClearAllBtn.MouseButton1Click:Connect(function()
+    if State.applyingAnim then notify("Custom Anim", "Wait for current operation", 3); return end
+    State.config.CustomAnimSlots = {}
+    SaveConfig()
+    captureOriginalAnims()
+    revertAllSlotsWithFreeze()
+    refreshCustomLabels()
+    notify("Custom Anim", "All custom slots cleared & reverted", 3)
+end)
 
-local function makeTextButton(name, parent, pos, size, text)
-    local btn = Instance.new("ImageButton")
-    btn.Name = name; btn.Parent = parent; btn.BackgroundColor3 = Color3.fromRGB(45, 45, 45)
-    btn.BackgroundTransparency = 0.1; btn.BorderSizePixel = 0; btn.Position = pos; btn.Size = size; btn.Image = ""
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
-    local stroke = Instance.new("UIStroke", btn); stroke.Color = Color3.fromRGB(70, 70, 70); stroke.Thickness = 1; stroke.Transparency = 0.5
-    local label = Instance.new("TextLabel", btn)
-    label.Name = "Label"; label.BackgroundTransparency = 1; label.Size = UDim2.new(1, 0, 1, 0)
-    label.Font = Enum.Font.GothamBold; label.Text = text; label.TextColor3 = Color3.fromRGB(255, 255, 255)
-    label.TextScaled = true; label.ZIndex = btn.ZIndex + 1
-    return btn, label
-end
+-- ============ TOP BAR EVENTS ============ --
+CloseButton.MouseButton1Click:Connect(function() ScreenGui.Enabled = false end)
 
-function createGUI()
-    local wheel = getWheel()
-    if not wheel then return false end
+local searchDebounce = nil
+SearchBar:GetPropertyChangedSignal("Text"):Connect(function()
+    if State.tab == "custom" then return end
+    local text = SearchBar.Text
+    if #text > 50 then SearchBar.Text = text:sub(1, 50); return end
+    if searchDebounce then pcall(function() task.cancel(searchDebounce) end) end
+    searchDebounce = task.delay(0.25, function()
+        searchItems(SearchBar.Text)
+        searchDebounce = nil
+    end)
+end)
 
-    for _, name in ipairs({"Under", "Top", "Favorite", "ModeToggle", "AutoReapplyToggle", "CustomAnimToggle"}) do
-        local existing = wheel:FindFirstChild(name)
-        if existing then existing:Destroy() end
+SortButton.MouseButton1Click:Connect(function()
+    SortFrame.Visible = not SortFrame.Visible
+end)
+
+local function paintAutoReapply()
+    if State.config.AutoReapplyEnabled then
+        ReButton.BackgroundColor3 = Color3.fromRGB(35, 140, 55)
+        ReButton.TextColor3 = Color3.new(1, 1, 1)
+    else
+        ReButton.BackgroundColor3 = Color3.new(0, 0, 0)
+        ReButton.TextColor3 = Color3.fromRGB(150, 150, 150)
     end
-
-    UI.Under = Instance.new("Frame")
-    UI.Under.Name = "Under"; UI.Under.Parent = wheel; UI.Under.BackgroundTransparency = 1; UI.Under.BorderSizePixel = 0
-    UI.Under.Position = State.config.HUDPositions.Under and UDim2.new(unpack(State.config.HUDPositions.Under)) or HUD.DefaultPositions.Under
-    UI.Under.Size = UDim2.new(0.74, 0, 0.13, 0)
-
-    local ul = Instance.new("UIListLayout", UI.Under)
-    ul.FillDirection = Enum.FillDirection.Horizontal; ul.VerticalAlignment = Enum.VerticalAlignment.Center; ul.SortOrder = Enum.SortOrder.LayoutOrder
-
-    UI.LeftBtn = Instance.new("ImageButton", UI.Under)
-    UI.LeftBtn.Name = "LeftBtn"; UI.LeftBtn.LayoutOrder = 1; UI.LeftBtn.BackgroundTransparency = 1
-    UI.LeftBtn.Size = UDim2.new(0.17, 0, 0.94, 0); UI.LeftBtn.Image = "rbxassetid://93111945058621"
-
-    UI.PageNumBox = Instance.new("TextBox", UI.Under)
-    UI.PageNumBox.Name = "PageNum"; UI.PageNumBox.LayoutOrder = 2; UI.PageNumBox.BackgroundTransparency = 1
-    UI.PageNumBox.Size = UDim2.new(0.16, 0, 0.81, 0); UI.PageNumBox.Font = Enum.Font.GothamBold
-    UI.PageNumBox.Text = "1"; UI.PageNumBox.TextColor3 = Color3.fromRGB(255, 255, 255); UI.PageNumBox.TextScaled = true
-
-    UI.SepLabel = Instance.new("TextLabel", UI.Under)
-    UI.SepLabel.Name = "Sep"; UI.SepLabel.LayoutOrder = 3; UI.SepLabel.BackgroundTransparency = 1
-    UI.SepLabel.Size = UDim2.new(0.34, 0, 0.94, 0); UI.SepLabel.Font = Enum.Font.GothamBold
-    UI.SepLabel.Text = "/"; UI.SepLabel.TextColor3 = Color3.fromRGB(120, 120, 120); UI.SepLabel.TextScaled = true
-
-    UI.PagesLabel = Instance.new("TextLabel", UI.Under)
-    UI.PagesLabel.Name = "Total"; UI.PagesLabel.LayoutOrder = 4; UI.PagesLabel.BackgroundTransparency = 1
-    UI.PagesLabel.Size = UDim2.new(0.16, 0, 0.81, 0); UI.PagesLabel.Font = Enum.Font.GothamBold
-    UI.PagesLabel.Text = "1"; UI.PagesLabel.TextColor3 = Color3.fromRGB(180, 180, 180); UI.PagesLabel.TextScaled = true
-
-    UI.RightBtn = Instance.new("ImageButton", UI.Under)
-    UI.RightBtn.Name = "RightBtn"; UI.RightBtn.LayoutOrder = 5; UI.RightBtn.BackgroundTransparency = 1
-    UI.RightBtn.Size = UDim2.new(0.17, 0, 0.94, 0); UI.RightBtn.Image = "rbxassetid://107938916240738"
-
-    UI.Top = Instance.new("Frame", wheel)
-    UI.Top.Name = "Top"; UI.Top.BackgroundColor3 = Color3.fromRGB(45, 45, 45); UI.Top.BackgroundTransparency = 0.1; UI.Top.BorderSizePixel = 0
-    UI.Top.Position = State.config.HUDPositions.Top and UDim2.new(unpack(State.config.HUDPositions.Top)) or HUD.DefaultPositions.Top
-    UI.Top.Size = UDim2.new(0.74, 0, 0.095, 0)
-    Instance.new("UICorner", UI.Top).CornerRadius = UDim.new(0, 8)
-    local ts = Instance.new("UIStroke", UI.Top); ts.Color = Color3.fromRGB(70, 70, 70); ts.Thickness = 1
-    local tl = Instance.new("UIListLayout", UI.Top)
-    tl.FillDirection = Enum.FillDirection.Horizontal; tl.HorizontalAlignment = Enum.HorizontalAlignment.Center; tl.VerticalAlignment = Enum.VerticalAlignment.Center
-
-    UI.Search = Instance.new("TextBox", UI.Top)
-    UI.Search.Name = "Search"; UI.Search.BackgroundTransparency = 1; UI.Search.Size = UDim2.new(0.87, 0, 0.82, 0)
-    UI.Search.Font = Enum.Font.Gotham; UI.Search.PlaceholderText = "Search by name or ID..."
-    UI.Search.PlaceholderColor3 = Color3.fromRGB(120, 120, 120); UI.Search.Text = ""
-    UI.Search.TextColor3 = Color3.fromRGB(255, 255, 255); UI.Search.TextScaled = true
-
-    UI.FavBtn, UI.FavBtnLabel = makeTextButton("Favorite", wheel,
-        State.config.HUDPositions.FavBtn and UDim2.new(unpack(State.config.HUDPositions.FavBtn)) or HUD.DefaultPositions.FavBtn,
-        UDim2.new(0.0875, 0, 0.0875, 0), "FAV")
-
-    UI.ModeBtn, UI.ModeBtnLabel = makeTextButton("ModeToggle", wheel,
-        State.config.HUDPositions.ModeBtn and UDim2.new(unpack(State.config.HUDPositions.ModeBtn)) or HUD.DefaultPositions.ModeBtn,
-        UDim2.new(0.0875, 0, 0.0875, 0), "EMO")
-
-    UI.AutoReapplyBtn, UI.AutoBtnLabel = makeTextButton("AutoReapplyToggle", wheel,
-        State.config.HUDPositions.AutoBtn and UDim2.new(unpack(State.config.HUDPositions.AutoBtn)) or HUD.DefaultPositions.AutoBtn,
-        UDim2.new(0.0875, 0, 0.0875, 0), "RE")
-
-    UI.CustomAnimBtn, UI.CustomAnimBtnLabel = makeTextButton("CustomAnimToggle", wheel,
-        State.config.HUDPositions.CustomAnimBtn and UDim2.new(unpack(State.config.HUDPositions.CustomAnimBtn)) or HUD.DefaultPositions.CustomAnimBtn,
-        UDim2.new(0.0875, 0, 0.0875, 0), "CUS")
-
-    UI.LeftBtn.MouseButton1Click:Connect(prevPage)
-    UI.RightBtn.MouseButton1Click:Connect(nextPage)
-
-    UI.PageNumBox.FocusLost:Connect(function()
-        local num = tonumber(UI.PageNumBox.Text)
-        if num then goToPage(num) else UI.PageNumBox.Text = tostring(State.currentPage) end
-    end)
-
-    local searchDebounce = nil
-    UI.Search:GetPropertyChangedSignal("Text"):Connect(function()
-        if searchDebounce then pcall(function() task.cancel(searchDebounce) end) end
-        searchDebounce = task.delay(0.3, function() searchItems(UI.Search.Text); searchDebounce = nil end)
-    end)
-
-    UI.FavBtn.MouseButton1Click:Connect(toggleFavMode)
-    UI.ModeBtn.MouseButton1Click:Connect(toggleMode)
-    UI.AutoReapplyBtn.MouseButton1Click:Connect(toggleAutoReapply)
-    UI.CustomAnimBtn.MouseButton1Click:Connect(openCustomAnimEditor)
-
-    applyNativeTheme()
-    State.guiCreated = true
-    bindWheelHotkeys()
-    setupGlobalWheelClick()
-
-    return true
 end
 
--- ============ DATA FETCHING ============ --
+ReButton.MouseButton1Click:Connect(function()
+    State.config.AutoReapplyEnabled = not State.config.AutoReapplyEnabled
+    SaveConfig()
+    paintAutoReapply()
+    local on = State.config.AutoReapplyEnabled
+    notify("Auto-Reapply", on and "ON" or "OFF", 2)
+    if on then
+        task.spawn(function()
+            local hasSlots = State.config.CustomAnimSlots and next(State.config.CustomAnimSlots)
+            local last = getgenv().lastAnim
+            if hasSlots then applyAllCustomSlots()
+            elseif last then applyAnim(last) end
+        end)
+    end
+end)
+
+RandomButton.MouseButton1Click:Connect(function()
+    local list = State.combinedCache
+    if #list == 0 then notify("Random", "Nothing loaded yet", 2); return end
+    local pick = list[math.random(1, #list)]
+    if State.mode == "animation" then
+        applyAnim(pick.data)
+    else
+        task.spawn(function() playEmote(pick.data.id) end)
+    end
+    EmoteName.Text = tostring(pick.data.name)
+end)
+
+-- ============ DATA FETCH ============ --
 local function fetchEmotes()
     if State.isLoadingEmotes then return end
     State.isLoadingEmotes = true
     local ok, result = pcall(function() return HttpService:JSONDecode(game:HttpGet(EMOTE_URL)) end)
     if ok and result then
-        local rawList = result.data or result; local data = {}
+        local rawList = result.data or result
+        local data = {}
         for i = 1, #rawList do
             local item = rawList[i]; local id = tonumber(item.id)
             if id and id > 0 then data[#data + 1] = {id = id, name = item.name or ("Emote_" .. id)} end
         end
-        State.emotesData = data; State.filteredEmotes = data
+        State.emotesData = data
+        State.filteredEmotes = data
     end
     State.isLoadingEmotes = false
+    State.normalListCacheVersion = -1
+    State.cacheDirty = true
 end
 
 local function fetchAnims()
@@ -1892,128 +1589,155 @@ local function fetchAnims()
     State.isLoadingAnims = true
     local ok, result = pcall(function() return HttpService:JSONDecode(game:HttpGet(ANIM_URL)) end)
     if ok and result then
-        local rawList = result.data or result; local data = {}
+        local rawList = result.data or result
+        local data = {}
         for i = 1, #rawList do
             local item = rawList[i]; local id = tonumber(item.id)
             if id and id > 0 then data[#data + 1] = {id = id, name = item.name or ("Anim_" .. id), bundledItems = item.bundledItems} end
         end
-        State.animsData = data; State.filteredAnims = data
+        State.animsData = data
+        State.filteredAnims = data
     end
     State.isLoadingAnims = false
+    State.normalListCacheVersion = -1
+    State.cacheDirty = true
 end
 
-local function forceFullRefresh()
-    State.lastDisplayPage = -1; State.lastDisplayMode = ""; State.lastDisplayFavVer = -1
-    State.normalListCacheVersion = -1; State.wheelCache = nil; State.lastWheelCheck = 0
-    State.totalPages = calcPages(); updatePageDisplay(); updateDisplay(true); applyNativeTheme()
+-- ============ SHOW / HIDE ============ --
+local inputconnect = nil
+local menuToggleDebounce = false
+
+local function showMenu()
+    ScreenGui.Enabled = true
+    GuiService:SetEmotesMenuOpen(false)
+    SortFrame.Visible = false
+    paintAutoReapply()
+    if State.tab == "custom" then refreshCustomLabels() end
+    refreshGrid()
+
+    if inputconnect then pcall(function() inputconnect:Disconnect() end) end
+    inputconnect = UserInputService.InputBegan:Connect(function(input, processed)
+        if processed then return end
+        if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+        local mousePos = UserInputService:GetMouseLocation()
+        local inset = GuiService:GetGuiInset()
+        local px = mousePos.X
+        local py = mousePos.Y - inset.Y
+        local framePos = BackFrame.AbsolutePosition
+        local frameSize = BackFrame.AbsoluteSize
+        if px < framePos.X or px > framePos.X + frameSize.X or py < framePos.Y or py > framePos.Y + frameSize.Y then
+            ScreenGui.Enabled = false
+        end
+    end)
 end
 
+ScreenGui:GetPropertyChangedSignal("Enabled"):Connect(function()
+    if ScreenGui.Enabled then
+        showMenu()
+    else
+        SortFrame.Visible = false
+        if PickerFrame.Visible then closePicker() end
+        if inputconnect then pcall(function() inputconnect:Disconnect() end); inputconnect = nil end
+    end
+end)
+
+ContextActionService:BindCoreActionAtPriority("PinkEmotes Menu", function(_, state)
+    if state ~= Enum.UserInputState.Begin then return Enum.ContextActionResult.Pass end
+    if menuToggleDebounce then return Enum.ContextActionResult.Sink end
+    menuToggleDebounce = true
+    ScreenGui.Enabled = not ScreenGui.Enabled
+    task.delay(0.2, function() menuToggleDebounce = false end)
+    return Enum.ContextActionResult.Sink
+end, true, 2001, Enum.KeyCode.Comma)
+
+-- ============ CHARACTER LIFECYCLE ============ --
 local function onCharacterAdded(char)
     local hum = char:WaitForChild("Humanoid", 15)
     if not hum then return end
-    local desc = hum:FindFirstChildOfClass("HumanoidDescription")
-    if not desc then
-        for i = 1, 30 do task.wait(0.1); desc = hum:FindFirstChildOfClass("HumanoidDescription"); if desc then break end end
-    end
 
-    currentLoadId = currentLoadId + 1; cleanupAllTracks(); loadedTracks = {}; State.currentEmoteTrack = nil
+    currentLoadId = currentLoadId + 1
+    cleanupAllTracks()
+    loadedTracks = {}
     State.applyingAnim = false
     originalAnimData = nil
 
-    if State.autoReapplyEnabled then
+    if State.config.AutoReapplyEnabled then
         task.wait(1)
-
         captureOriginalAnims()
-
         local hasCustomSlots = State.config.CustomAnimSlots and next(State.config.CustomAnimSlots)
         local hasLastAnim = getgenv().lastAnim and getgenv().lastAnim.id
-
-        if hasCustomSlots then
-            reapplyCustomSlots()
-        elseif hasLastAnim then
-            applyAnim(getgenv().lastAnim)
-        end
+        if hasCustomSlots then reapplyCustomSlots()
+        elseif hasLastAnim then applyAnim(getgenv().lastAnim) end
     end
 
-    task.wait(0.8); forceFullRefresh()
-
-    local wheel = getWheel()
-    if wheel and not wheel:FindFirstChild("Under") then
-        State.guiCreated = false; State.wheelCache = nil; task.wait(0.3)
-        if getWheel() then createGUI(); forceFullRefresh() end
-    end
-
-    task.spawn(function()
-        for i = 1, 10 do task.wait(0.5); if player.Character ~= char then return end; forceFullRefresh() end
-    end)
+    task.wait(0.6)
+    refreshCustomLabels()
 
     hum.Died:Connect(function()
-        State.favEnabled = false; currentLoadId = currentLoadId + 1; cleanupAllTracks(); loadedTracks = {}
-        State.applyingAnim = false; applyNativeTheme()
+        currentLoadId = currentLoadId + 1
+        cleanupAllTracks()
+        loadedTracks = {}
+        State.applyingAnim = false
     end)
 end
 
--- ============ RENDER LOOP ============ --
-local frameCount = 0
-RunService.RenderStepped:Connect(function()
-    frameCount = frameCount + 1
-    if frameCount >= 60 then
-        frameCount = 0
-        local wheel = getWheel()
-        if not wheel then State.guiCreated = false; return end
-        if not State.guiCreated or not wheel:FindFirstChild("Under") then
-            State.guiCreated = false
-            if createGUI() then forceFullRefresh() end
-        else
-            applyNativeTheme()
-        end
-    end
-end)
+if player.Character then
+    task.spawn(function() onCharacterAdded(player.Character) end)
+end
+player.CharacterAdded:Connect(onCharacterAdded)
 
 -- ============ INIT ============ --
 task.spawn(function()
-    LoadConfig(); LoadThemes()
-    while not getWheel() do task.wait(0.1) end
+    LoadConfig()
+    paintTabs()
 
-    if createGUI() then
-        local rawEmoteFavs = loadFile(State.favFileName)
-        local rawAnimFavs = loadFile(State.favAnimFileName)
-
-        State.favEmotes = {}
-        if type(rawEmoteFavs) == "table" then
-            for _, v in ipairs(rawEmoteFavs) do
-                if type(v) == "table" and v.id then State.favEmotes[#State.favEmotes + 1] = {id = v.id, name = v.name or ("Emote_" .. tostring(v.id))} end
+    local rawEmoteFavs = loadFile(State.favFileName)
+    State.favEmotes = {}
+    if type(rawEmoteFavs) == "table" then
+        for _, v in ipairs(rawEmoteFavs) do
+            if type(v) == "table" and v.id then
+                State.favEmotes[#State.favEmotes + 1] = {id = v.id, name = v.name or ("Emote_" .. tostring(v.id))}
             end
         end
-        State.favAnims = {}
-        if type(rawAnimFavs) == "table" then
-            for _, v in ipairs(rawAnimFavs) do
-                if type(v) == "table" and v.id then State.favAnims[#State.favAnims + 1] = {id = v.id, name = v.name or ("Anim_" .. tostring(v.id)), bundledItems = v.bundledItems} end
+    end
+
+    local rawAnimFavs = loadFile(State.favAnimFileName)
+    State.favAnims = {}
+    if type(rawAnimFavs) == "table" then
+        for _, v in ipairs(rawAnimFavs) do
+            if type(v) == "table" and v.id then
+                State.favAnims[#State.favAnims + 1] = {id = v.id, name = v.name or ("Anim_" .. tostring(v.id)), bundledItems = v.bundledItems}
             end
         end
-
-        rebuildFavLookup(); loadLastAnim(); fetchEmotes(); fetchAnims()
-        task.wait(0.5)
-        State.totalPages = calcPages(); updatePageDisplay(); updateDisplay(true); applyNativeTheme()
-        notify("PinkWards", "Emote Sniper loaded successfully", 4)
     end
+
+    if State.config.AutoReapplyEnabled then
+        -- keep the switch state only; reapply happens on respawn
+    end
+
+    rebuildFavLookup()
+    loadLastAnim()
+    fetchEmotes()
+    fetchAnims()
+    refreshCustomLabels()
+    State.cacheDirty = true
+    refreshGrid()
+
+    notify("PinkWards", "Emote grid loaded - press , to open", 4)
 end)
 
-player.CharacterAdded:Connect(onCharacterAdded)
-if player.Character then task.spawn(function() onCharacterAdded(player.Character) end) end
-StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, true)
+_G.PinkEmotesCleanup = function()
+    pcall(function() ScreenGui:Destroy() end)
+    getgenv().PinkEmotes = nil
+    _G.PinkEmotesCleanup = nil
+    _G.PinkEmotesRunning = nil
+    _G.EmotesGUIRunning = nil
+end
 
-task.spawn(function()
-    while true do
-        pcall(function()
-            local robloxGui = CoreGui:FindFirstChild("RobloxGui")
-            local emotesMenu = robloxGui and robloxGui:FindFirstChild("EmotesMenu")
-            if not emotesMenu then StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.EmotesMenu, true)
-            else
-                local wheel = getWheel()
-                if wheel and not wheel:FindFirstChild("Under") then State.guiCreated = false; State.wheelCache = nil end
-            end
-        end)
-        task.wait(2)
-    end
-end)
+-- Public handles: play an emote or apply a bundle from outside the menu.
+getgenv().PinkEmotes = {
+    play = function(name, id) return playEmote(name, id) end,
+    applyAnim = function(data) return applyAnim(data) end,
+    open = function() ScreenGui.Enabled = true end,
+    close = function() ScreenGui.Enabled = false end,
+}
