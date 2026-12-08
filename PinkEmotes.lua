@@ -692,7 +692,8 @@ TopBar.Parent = BackFrame
 local SearchBar = Instance.new("TextBox")
 SearchBar.Position = UDim2.new(0, 0, 0.5, 0)
 SearchBar.AnchorPoint = Vector2.new(0, 0.5)
-SearchBar.Size = UDim2.new(0.90, -4, 0.92, 0)
+-- the row ends where the tab strip ends: search + 8px gap + RE = 0.90 of the bar - 4
+SearchBar.Size = UDim2.new(0.81, -12, 0.92, 0)
 SearchBar.BackgroundColor3 = Color3.new(0, 0, 0)
 SearchBar.BackgroundTransparency = 0.15
 SearchBar.BorderSizePixel = 0
@@ -708,7 +709,7 @@ SearchBar.Parent = TopBar
 newCorner(SearchBar)
 
 local ReButton = Instance.new("TextButton")
-ReButton.Position = UDim2.new(1, 0, 0.5, 0)
+ReButton.Position = UDim2.new(0.90, -4, 0.5, 0)
 ReButton.AnchorPoint = Vector2.new(1, 0.5)
 ReButton.Size = UDim2.new(0.09, 0, 0.92, 0)
 ReButton.Parent = TopBar
@@ -1985,34 +1986,15 @@ local function superviseHumanoid(hum)
     if not hum then return end
 
     hum.StateChanged:Connect(function(_, newState)
+        -- A trip belongs to the humanoid. Nothing here touches state, velocity or tracks
+        -- while one is playing out: forcing GettingUp mid-fall is what made it feel like
+        -- something was fighting IY. Only after the body is back up do we look at it.
         if FALL_STATES[newState] then
-            -- kill the emote the frame the fall starts; it sits at Action priority and
-            -- outranks the get-up for as long as it runs
-            pcall(function() killTracks(hum, true) end)
-            -- the fall is a fresh chance for Animate to come back, so drop our stand-ins
             stopFallback()
             fallback.attempts = 0
-
-            -- anything still down after this is stuck, not falling: push it up
-            for _, delay in ipairs({0.9, 1.7, 2.6}) do
-                task.delay(delay, function()
-                    if not hum.Parent then return end
-                    local state = hum:GetState()
-                    if FALL_STATES[state] then
-                        guardedReset(true)
-                    end
-                end)
-            end
-        elseif newState == Enum.HumanoidStateType.GettingUp
-            or newState == Enum.HumanoidStateType.Running
+        elseif newState == Enum.HumanoidStateType.Running
             or newState == Enum.HumanoidStateType.Landed then
-            -- on your feet with zero tracks is the stiff pose
-            task.delay(0.45, function()
-                if not hum.Parent or recoveryBusy then return end
-                if trackCount(hum) == 0 then
-                    guardedReset(false)
-                end
-            end)
+            if fallback.active then syncFallback(hum) end
         end
     end)
 
@@ -2025,7 +2007,7 @@ end
 
 -- Poll covers the trip that lands before this script loads, plus the PlatformStand that
 -- IY's volatile trip and this build's freeze pass both leave behind.
-local standSince, fallSince, applySince = nil, nil, nil
+local standSince, fallSince, applySince, stiffSince = nil, nil, nil, nil
 local APPLY_STUCK_AFTER = 10
 
 task.spawn(function()
@@ -2048,10 +2030,21 @@ task.spawn(function()
                 applySince = nil
             end
 
-            if hum.PlatformStand and not State.applyingAnim then
+            if hum.PlatformStand and not State.applyingAnim
+            and not FALL_STATES[hum:GetState()] then
                 standSince = standSince or os.clock()
-                if (os.clock() - standSince) > 1.4 then
-                    guardedReset(false)
+                if (os.clock() - standSince) > 2.0 then
+                    -- clearing PlatformStand is not a state fight, it is putting back what
+                    -- the apply freeze took. No ChangeState here.
+                    pcall(function()
+                        hum.PlatformStand = false
+                        local snap = frozenSnapshot
+                        frozenSnapshot = nil
+                        if snap then
+                            hum.WalkSpeed = snap.walk
+                            hum.JumpPower = snap.jump
+                        end
+                    end)
                     standSince = nil
                 end
             else
@@ -2061,37 +2054,38 @@ task.spawn(function()
             local state = hum:GetState()
             if FALL_STATES[state] then
                 fallSince = fallSince or os.clock()
-                if (os.clock() - fallSince) > 1.0 then
+                -- five seconds of FallingDown is not a trip any more, the body is wedged
+                if (os.clock() - fallSince) > 5.0 then
                     guardedReset(true)
                     fallSince = nil
                 end
             else
                 fallSince = nil
-                -- upright, idle state, nothing animating: the pose that never unsticks
-                if (state == Enum.HumanoidStateType.Running or state == Enum.HumanoidStateType.Landed)
-                and not State.applyingAnim then
+                local grounded = (state == Enum.HumanoidStateType.Running)
+                    or (state == Enum.HumanoidStateType.Landed)
+                if grounded and not State.applyingAnim then
                     local ours = fallbackOwns()
                     local others = trackCount(hum) - ours
-                    if fallback.active then
-                        syncFallback(hum)
-                    end
+                    if fallback.active then syncFallback(hum) end
                     if others <= 0 then
-                        if fallback.active then
-                            -- Animate is still dead; ours is playing, stop poking it
-                        elseif fallback.attempts < 2 then
-                            fallback.attempts = fallback.attempts + 1
-                            guardedReset(false)
-                        else
-                            ensureFallback()
+                        stiffSince = stiffSince or os.clock()
+                        if (os.clock() - stiffSince) > 1.5 then
+                            if fallback.active then
+                                -- our stand-ins are already carrying the body
+                            elseif fallback.attempts < 1 then
+                                fallback.attempts = fallback.attempts + 1
+                                guardedReset(false)
+                            else
+                                ensureFallback()
+                            end
+                            stiffSince = nil
                         end
-                    elseif fallback.active then
-                        -- Animate came back on its own: hand locomotion back to it
-                        stopFallback()
-                        fallback.attempts = 0
                     else
+                        stiffSince = nil
                         fallback.attempts = 0
+                        if fallback.active then stopFallback() end
                     end
-                elseif fallback.active then
+                elseif fallback.active and state ~= Enum.HumanoidStateType.GettingUp then
                     syncFallback(hum)
                 end
             end
