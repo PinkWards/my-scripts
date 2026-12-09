@@ -1,9 +1,11 @@
 -- PinkEmotes (grid edition) - PinkWards backend, OGemotes look, tabbed + paged
--- Always build. A stale guard from the old wheel build used to swallow this script
--- silently, which left the native emote wheel on screen and no grid.
-if _G.PinkEmotesCleanup then pcall(_G.PinkEmotesCleanup) end
-_G.EmotesGUIRunning = true
-_G.PinkEmotesRunning = true
+-- Re-executing this file used to leave the previous copy alive: its Humanoid.StateChanged
+-- handler, its CharacterAdded handler, its comma bind and its watchdog loop all kept
+-- running. Two copies fight over the humanoid and no fix in the new copy can win.
+-- Every instance now registers a shutdown, and the next run calls it before building.
+if type(_G.__PinkEmotesShutdown) == "function" then
+    pcall(_G.__PinkEmotesShutdown)
+end
 
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
@@ -12,6 +14,77 @@ local CoreGui = game:GetService("CoreGui")
 local StarterGui = game:GetService("StarterGui")
 local GuiService = game:GetService("GuiService")
 local ContextActionService = game:GetService("ContextActionService")
+
+-- ============ RUNTIME REGISTRY ============ --
+-- Everything this instance installs lives here so shutdown can take all of it back.
+local Runtime = {
+    alive = true,
+    connections = {},
+    threads = {},
+    gui = nil,
+    frozen = nil,
+    unbind = {},
+}
+
+local function trackConn(conn)
+    if conn then table.insert(Runtime.connections, conn) end
+    return conn
+end
+
+local function spawnTask(fn)
+    local thread = task.spawn(function()
+        local ok, err = pcall(fn)
+        if not ok and Runtime.alive then
+            warn("[PinkEmotes] task error: " .. tostring(err))
+        end
+    end)
+    table.insert(Runtime.threads, thread)
+    return thread
+end
+
+local function shutdown()
+    if not Runtime.alive then return end
+    Runtime.alive = false
+
+    for _, conn in ipairs(Runtime.connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    Runtime.connections = {}
+
+    for _, thread in ipairs(Runtime.threads) do
+        pcall(function() task.cancel(thread) end)
+    end
+    Runtime.threads = {}
+
+    for _, name in ipairs(Runtime.unbind) do
+        pcall(function()
+            ContextActionService:UnbindAction(name)
+            ContextActionService:UnbindCoreAction(name)
+        end)
+    end
+    Runtime.unbind = {}
+
+    -- hand the body back before the GUI goes, otherwise a frozen character outlives the menu
+    pcall(function()
+        local char = Players.LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            local snap = Runtime.frozen
+            hum.PlatformStand = false
+            hum.WalkSpeed = snap and snap.walk or 16
+            hum.JumpPower = snap and snap.jump or 50
+        end
+    end)
+    Runtime.frozen = nil
+
+    if Runtime.gui then pcall(function() Runtime.gui:Destroy() end) end
+    Runtime.gui = nil
+end
+
+_G.__PinkEmotesShutdown = shutdown
+
+_G.EmotesGUIRunning = true
+_G.PinkEmotesRunning = true
 
 local player = Players.LocalPlayer
 local EMOTE_URL = "https://raw.githubusercontent.com/PinkWards/emote-sniper/refs/heads/main/EmoteSniper.json"
@@ -268,6 +341,7 @@ local function freezeCharacter()
     if isTripping(hum) then return false end
     if not frozenSnapshot then
         frozenSnapshot = {walk = hum.WalkSpeed, jump = hum.JumpPower}
+        Runtime.frozen = frozenSnapshot
     end
     pcall(function() hum.WalkSpeed = 0 end)
     pcall(function() hum.JumpPower = 0 end)
@@ -294,6 +368,7 @@ local function unfreezeCharacter()
     pcall(function() hum.PlatformStand = false end)
     local snap = frozenSnapshot
     frozenSnapshot = nil
+    Runtime.frozen = nil
     if snap then
         pcall(function() hum.WalkSpeed = snap.walk end)
         pcall(function() hum.JumpPower = snap.jump end)
@@ -532,7 +607,7 @@ local function applyAnim(data)
     if State.applyingAnim then notify("Animation", "Already applying, wait...", 3); return end
     State.applyingAnim = true
 
-    task.spawn(function()
+    spawnTask(function()
         local char = player.Character
         if not char then State.applyingAnim = false; return end
         local hum = char:FindFirstChild("Humanoid")
@@ -591,7 +666,7 @@ local function applyAllCustomSlots()
     if State.applyingAnim then notify("Custom Anim", "Already applying, please wait...", 3); return end
     State.applyingAnim = true
 
-    task.spawn(function()
+    spawnTask(function()
         local char = player.Character
         if not char then State.applyingAnim = false; return end
         local animate = char:FindFirstChild("Animate")
@@ -718,6 +793,7 @@ ScreenGui.DisplayOrder = 2
 ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 ScreenGui.ResetOnSpawn = false
 ScreenGui.Enabled = false
+Runtime.gui = ScreenGui
 
 local hiddenUI = gethui or get_hidden_gui
 if hiddenUI then
@@ -1107,7 +1183,7 @@ local function ensurePoolSize(count)
                 ScreenGui.Enabled = false
             else
                 ScreenGui.Enabled = false
-                task.spawn(function() playEmote(item.data.name, item.data.id) end)
+                spawnTask(function() playEmote(item.data.name, item.data.id) end)
             end
             EmoteName.Text = item.data.name
         end)
@@ -1331,7 +1407,7 @@ setTab = function(key)
     EmoteName.Visible = gridTab
 
     if key == "animation" and #State.animsData == 0 then
-        task.spawn(function()
+        spawnTask(function()
             local ok, result = pcall(function() return HttpService:JSONDecode(game:HttpGet(ANIM_URL)) end)
             if ok and result then
                 local rawList = result.data or result
@@ -1398,7 +1474,7 @@ local function applyPicked(item, row)
     row.Text = "  Applying..."
     row.TextColor3 = Color3.fromRGB(110, 235, 130)
 
-    task.spawn(function()
+    spawnTask(function()
         local bundled = item.bundledItems or getBundled(item.id)
         if not bundled then
             row.Text = label
@@ -1600,7 +1676,7 @@ ApplyAllBtn.MouseButton1Click:Connect(function()
         if type(info) == "table" and info.id then has = true; break end
     end
     if not has then notify("Custom Anim", "No custom slots configured! Pick some first.", 3); return end
-    task.spawn(applyAllCustomSlots)
+    spawnTask(applyAllCustomSlots)
 end)
 
 ClearAllBtn.MouseButton1Click:Connect(function()
@@ -1644,7 +1720,7 @@ ReButton.MouseButton1Click:Connect(function()
     local on = State.config.AutoReapplyEnabled
     notify("Auto-Reapply", on and "ON" or "OFF", 2)
     if on then
-        task.spawn(function()
+        spawnTask(function()
             local hasSlots = State.config.CustomAnimSlots and next(State.config.CustomAnimSlots)
             local last = getgenv().lastAnim
             if hasSlots then applyAllCustomSlots()
@@ -1705,7 +1781,7 @@ local function showMenu()
     refreshGrid()
 
     if inputconnect then pcall(function() inputconnect:Disconnect() end) end
-    inputconnect = UserInputService.InputBegan:Connect(function(input, processed)
+    inputconnect = trackConn(UserInputService.InputBegan:Connect(function(input, processed)
         if processed then return end
         if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
         local mousePos = UserInputService:GetMouseLocation()
@@ -1717,7 +1793,7 @@ local function showMenu()
         if px < framePos.X or px > framePos.X + frameSize.X or py < framePos.Y or py > framePos.Y + frameSize.Y then
             ScreenGui.Enabled = false
         end
-    end)
+    end))
 end
 
 ScreenGui:GetPropertyChangedSignal("Enabled"):Connect(function()
@@ -1730,7 +1806,10 @@ ScreenGui:GetPropertyChangedSignal("Enabled"):Connect(function()
     end
 end)
 
-ContextActionService:BindCoreActionAtPriority("PinkEmotes Menu", function(_, state)
+local MENU_ACTION = "PinkEmotes Menu"
+Runtime.unbind[#Runtime.unbind + 1] = MENU_ACTION
+
+ContextActionService:BindCoreActionAtPriority(MENU_ACTION, function(_, state)
     if state ~= Enum.UserInputState.Begin then return Enum.ContextActionResult.Pass end
     if menuToggleDebounce then return Enum.ContextActionResult.Sink end
     menuToggleDebounce = true
@@ -1764,21 +1843,21 @@ local function onCharacterAdded(char)
     task.wait(0.6)
     refreshCustomLabels()
 
-    hum.Died:Connect(function()
+    trackConn(hum.Died:Connect(function()
         currentLoadId = currentLoadId + 1
         cleanupAllTracks()
         loadedTracks = {}
         State.applyingAnim = false
-    end)
+    end))
 end
 
 if player.Character then
-    task.spawn(function() onCharacterAdded(player.Character) end)
+    spawnTask(function() onCharacterAdded(player.Character) end)
 end
-player.CharacterAdded:Connect(onCharacterAdded)
+trackConn(player.CharacterAdded:Connect(onCharacterAdded))
 
 -- ============ INIT ============ --
-task.spawn(function()
+spawnTask(function()
     LoadConfig()
     paintTabs()
 
@@ -1818,13 +1897,14 @@ task.spawn(function()
 end)
 
 _G.PinkEmotesCleanup = function()
-    -- never leave the body frozen on unload; the snapshot is the only copy of WalkSpeed
-    if frozenSnapshot then pcall(unfreezeCharacter) end
-    pcall(function() ScreenGui:Destroy() end)
+    shutdown()
     getgenv().PinkEmotes = nil
     _G.PinkEmotesCleanup = nil
     _G.PinkEmotesRunning = nil
     _G.EmotesGUIRunning = nil
+    if _G.__PinkEmotesShutdown == shutdown then
+        _G.__PinkEmotesShutdown = nil
+    end
 end
 
 -- Public handles: play an emote or apply a bundle from outside the menu.
@@ -2042,27 +2122,49 @@ local FALL_STATES = {
     [Enum.HumanoidStateType.Ragdoll] = true,
 }
 
+-- Emotes are the only Action-priority tracks this build creates. Dropping them on the
+-- falling edge lets the humanoid's own fall/get-up animation come through untouched.
+local function stopEmoteTracks(hum)
+    local animator = hum and hum:FindFirstChildOfClass("Animator")
+    if not animator then return end
+    local ok, tracks = pcall(function() return animator:GetPlayingAnimationTracks() end)
+    if not ok then return end
+    for _, track in ipairs(tracks) do
+        local p = track.Priority
+        if p == Enum.AnimationPriority.Action
+            or p == Enum.AnimationPriority.Action2
+            or p == Enum.AnimationPriority.Action3
+            or p == Enum.AnimationPriority.Action4 then
+            pcall(function() track:Stop(0.1) end)
+        end
+    end
+    pcall(cleanupAllTracks)
+end
+
 local function superviseHumanoid(hum)
     if not hum then return end
 
-    hum.StateChanged:Connect(function(_, newState)
+    trackConn(hum.StateChanged:Connect(function(_, newState)
         -- A trip belongs to the humanoid. Nothing here touches state, velocity or tracks
         -- while one is playing out: forcing GettingUp mid-fall is what made it feel like
         -- something was fighting IY. Only after the body is back up do we look at it.
         if FALL_STATES[newState] then
+            -- an emote runs at Action priority and outranks the fall animation, so the body
+            -- lands holding the pose. Drop only the emote tracks; leave core/idle alone.
+            stopEmoteTracks(hum)
             stopFallback()
             fallback.attempts = 0
         elseif newState == Enum.HumanoidStateType.Running
             or newState == Enum.HumanoidStateType.Landed then
             if fallback.active then syncFallback(hum) end
         end
-    end)
+    end))
 
-    hum.Died:Connect(function()
+    trackConn(hum.Died:Connect(function()
         recoveryBusy = false
         stopFallback()
         fallback.attempts = 0
-    end)
+    end))
 end
 
 -- Poll covers the trip that lands before this script loads, plus the PlatformStand that
@@ -2070,8 +2172,8 @@ end
 local standSince, fallSince, applySince, stiffSince = nil, nil, nil, nil
 local APPLY_STUCK_AFTER = 10
 
-task.spawn(function()
-    while task.wait(0.2) do
+spawnTask(function()
+    while Runtime.alive and task.wait(0.2) do
         pcall(function()
             local char, hum = getChar()
             if not char or not hum or hum.Health <= 0 then
@@ -2100,6 +2202,7 @@ task.spawn(function()
                         hum.PlatformStand = false
                         local snap = frozenSnapshot
                         frozenSnapshot = nil
+                        Runtime.frozen = nil
                         if snap then
                             hum.WalkSpeed = snap.walk
                             hum.JumpPower = snap.jump
@@ -2156,10 +2259,10 @@ end)
 do
     local _, hum = getChar()
     if hum then superviseHumanoid(hum) end
-    player.CharacterAdded:Connect(function(char)
+    trackConn(player.CharacterAdded:Connect(function(char)
         local h = char:WaitForChild("Humanoid", 15)
         if h then superviseHumanoid(h) end
-    end)
+    end))
 end
 
 if getgenv().PinkEmotes then
@@ -2193,15 +2296,63 @@ if getgenv().PinkEmotes then
             if part:IsA("BasePart") and part.Anchored then anchored = anchored + 1 end
         end
         local animate = char:FindFirstChild("Animate")
+        -- a stale copy is invisible in every other reading; count listeners instead
+        local function countConns(sig)
+            if type(getconnections) ~= "function" or not sig then return -1 end
+            local ok, list = pcall(getconnections, sig)
+            if ok and type(list) == "table" then return #list end
+            return -1
+        end
+        local stateConns = countConns(hum.StateChanged)
+        local charConns = countConns(player.CharacterAdded)
         print(string.format(
             "[PinkEmotes] state=%s platformStand=%s walk=%.1f jump=%.1f health=%.0f\n" ..
-            "  animate=%s anchoredParts=%d tracks=%d applyingAnim=%s frozen=%s\n  %s",
+            "  animate=%s anchoredParts=%d tracks=%d applyingAnim=%s frozen=%s\n" ..
+            "  conns stateChanged=%s characterAdded=%s mine=%d\n  %s",
             tostring(hum:GetState()), tostring(hum.PlatformStand), hum.WalkSpeed,
             hum.JumpPower, hum.Health,
             animate and ("disabled=" .. tostring(animate.Disabled)) or "missing",
             anchored, #tracks, tostring(State.applyingAnim),
             tostring(frozenSnapshot ~= nil),
+            tostring(stateConns), tostring(charConns), #Runtime.connections,
             table.concat(tracks, "\n  ")))
+        if stateConns > 2 or charConns > 2 then
+            print("[PinkEmotes] stale instances present - re-execute twice or rejoin to clear them")
+        end
+    end
+
+    -- logs every humanoid state transition with a clock stamp, then optionally trips the
+    -- body the same way IY does so recovery can be measured instead of eyeballed
+    getgenv().PinkEmotes.tripTrace = function(runTrip)
+        local _, hum = getChar()
+        if not hum then print("[PinkEmotes] no humanoid"); return end
+        local root = hum.RootPart
+        print("[PinkEmotes] tripTrace armed")
+        local start = os.clock()
+        local conn = hum.StateChanged:Connect(function(_, newState)
+            print(string.format("[PinkEmotes] t=%.2f %s", os.clock() - start, tostring(newState)))
+        end)
+        if runTrip and root then
+            task.delay(0.4, function()
+                print("[PinkEmotes] test trip")
+                hum:ChangeState(Enum.HumanoidStateType.FallingDown)
+                root.AssemblyLinearVelocity = root.CFrame.LookVector * 60
+            end)
+        end
+        task.delay(10, function()
+            pcall(function() conn:Disconnect() end)
+            print(string.format("[PinkEmotes] tripTrace done, final state %s at t=%.2f",
+                tostring(hum:GetState()), os.clock() - start))
+        end)
+    end
+
+    -- explicit unload: the same path the next execution takes, callable by hand
+    getgenv().PinkEmotes.unload = function()
+        if type(_G.PinkEmotesCleanup) == "function" then
+            pcall(_G.PinkEmotesCleanup)
+        elseif type(_G.__PinkEmotesShutdown) == "function" then
+            pcall(_G.__PinkEmotesShutdown)
+        end
     end
 
     -- factory reset for the animation stack: throw away the character's Animate (including
