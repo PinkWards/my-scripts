@@ -1,6 +1,8 @@
 -- AntiFling - client-side fling protection that leaves normal physics alone.
--- No Anchored, no PlatformStand, no CanCollide changes, no velocity fighting at
--- walking/falling/disaster speeds. It only acts on spike frames:
+-- No Anchored, no PlatformStand, no velocity fighting at walking/falling/
+-- disaster speeds. Other *players* ghost through you (their character parts
+-- get CanCollide/CanTouch = false on your client only; world and disaster
+-- parts are never touched). The velocity guard only acts on spike frames:
 --   1. hard caps far above anything Natural Disaster Survival hands out
 --      legitimately (explosions, tornado lift, long falls), and
 --   2. tighter caps that arm only while a fast-moving foreign character is
@@ -37,6 +39,12 @@ local CONFIG = {
     AngularRadiusFactor = 4,     -- approx limb offset (studs) for surface-speed estimate
     ArmedDuration = 0.8,         -- seconds protection stays armed after last sighting
 
+    -- players-only ghost: you and other players pass through each other.
+    -- World/disaster/debris parts are never modified, so your own physics
+    -- against the map stays completely normal.
+    GhostPlayers = true,
+    GhostSweepInterval = 0.25,   -- seconds between re-applying to new spawns/accessories
+
     Verbose = true,
 }
 
@@ -72,6 +80,56 @@ local cached = {char = nil, hum = nil, root = nil}
 local lastSafe = nil -- {cframe, vel, ang} from the last non-spike frame
 local prevVel = nil
 local armedUntil = 0
+
+-- ============ PLAYERS-ONLY GHOST ============ --
+-- Collision groups cannot be created from the client (server-only API), so
+-- ghosting is done by setting CanCollide/CanTouch false on other players'
+-- character parts. Those parts are not network-owned by us, so the change
+-- only exists on our client: we pass through them, map physics untouched.
+-- Original values are remembered per part and restored on toggle-off/shutdown.
+local ghosted = setmetatable({}, {__mode = "k"}) -- part -> {collide=, touch=}
+local lastGhostSweep = 0
+
+local function ghostPart(part)
+    if not part:IsA("BasePart") then return end
+    if ghosted[part] and not part.CanCollide and not part.CanTouch then return end
+    if not ghosted[part] then
+        ghosted[part] = {collide = part.CanCollide, touch = part.CanTouch}
+    end
+    pcall(function()
+        part.CanCollide = false
+        part.CanTouch = false
+    end)
+end
+
+local function restoreGhosted()
+    for part, rec in pairs(ghosted) do
+        pcall(function()
+            if part.Parent then
+                part.CanCollide = rec.collide
+                part.CanTouch = rec.touch
+            end
+        end)
+        ghosted[part] = nil
+    end
+end
+
+local function sweepGhostPlayers()
+    if not CONFIG.Enabled or not CONFIG.GhostPlayers then return end
+    for _, other in ipairs(Players:GetPlayers()) do
+        if other ~= player and other.Character then
+            for _, desc in ipairs(other.Character:GetDescendants()) do
+                ghostPart(desc)
+            end
+        end
+    end
+end
+
+local function ghostedCount()
+    local n = 0
+    for _ in pairs(ghosted) do n = n + 1 end
+    return n
+end
 
 local function getLocal()
     local char = player.Character
@@ -145,6 +203,11 @@ end
 
 local function onHeartbeat()
     if not Runtime.alive or not CONFIG.Enabled then return end
+
+    if CONFIG.GhostPlayers and (os.clock() - lastGhostSweep) >= CONFIG.GhostSweepInterval then
+        lastGhostSweep = os.clock()
+        sweepGhostPlayers()
+    end
 
     local _, hum, root = getLocal()
     if not root or not root.Parent or not hum or hum.Health <= 0 then
@@ -222,6 +285,7 @@ end
 local function shutdown()
     if not Runtime.alive then return end
     Runtime.alive = false
+    restoreGhosted()
     for _, conn in ipairs(Runtime.connections) do
         pcall(function() conn:Disconnect() end)
     end
@@ -246,14 +310,26 @@ local API = {
         end
         lastSafe = nil
         prevVel = nil
+        if not CONFIG.Enabled then restoreGhosted() end
         print("[AntiFling] " .. (CONFIG.Enabled and "ON" or "OFF"))
         return CONFIG.Enabled
     end,
+    setGhost = function(on)
+        CONFIG.GhostPlayers = on and true or false
+        if CONFIG.GhostPlayers and CONFIG.Enabled then
+            sweepGhostPlayers()
+        else
+            restoreGhosted()
+        end
+        print("[AntiFling] player ghost " .. (CONFIG.GhostPlayers and "ON" or "OFF"))
+        return CONFIG.GhostPlayers
+    end,
     stats = function()
         return string.format(
-            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s",
+            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d",
             tostring(CONFIG.Enabled), stats.blocks, stats.lastBlockKind,
-            tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil))
+            tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil),
+            tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount())
     end,
     -- injects a fake fling spike into your own root; the next heartbeat
     -- should roll it back and bump the block counter
@@ -292,4 +368,5 @@ if type(liveState) == "table" then
     liveState.onCleanup(shutdown)
 end
 
-print("[AntiFling] loaded - spikes blocked, normal physics untouched | F9 toggle | getgenv().AntiFling.stats()")
+sweepGhostPlayers()
+print("[AntiFling] loaded - spikes blocked, players ghosted, world physics untouched | F9 toggle | getgenv().AntiFling.stats()")
