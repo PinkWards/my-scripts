@@ -333,6 +333,10 @@ local function playEmote(name, id)
 end
 
 
+-- Forward declarations: defined in the recovery section below, called by withFreeze
+local reloadAnimate
+local stopFallback
+
 -- ============ FREEZE / UNFREEZE ============ --
 -- Never anchor the character. Anchored set from a LocalScript does not replicate, so the
 -- server keeps simulating you while your client holds the part still: the character reads
@@ -533,6 +537,12 @@ local function setSlotAnimations(animate, slotName, anims)
         end
         applied = applied + 1
     end
+    -- destroy surplus animations from the previous bundle. Left in the folder,
+    -- Animate picks its idle/walk/etc. randomly among them, so the previous
+    -- bundle's idle kept randomly showing after switching to a new one.
+    for i = #anims + 1, #existingAnims do
+        pcall(function() existingAnims[i]:Destroy() end)
+    end
     return applied
 end
 
@@ -553,10 +563,18 @@ local function withFreeze(hum, work)
     end
     task.wait(0.1)
     pcall(stopAllTracks)
+    -- fallback locomotion holds tracks loaded from the old folder contents;
+    -- drop them or the previous bundle's idle keeps playing under the new one
+    if stopFallback then pcall(stopFallback) end
     local ok, result = pcall(work)
     if not ok then
         warn("[PinkEmotes] slot apply failed: " .. tostring(result))
     end
+    -- Animate caches the folder's Animation objects and its loaded tracks at
+    -- startup, so mutated IDs alone don't take effect and destroyed surplus
+    -- objects can linger in its cache. Restart it while still frozen so the
+    -- next idle/walk/run comes from exactly the folders we just wrote.
+    if reloadAnimate then pcall(reloadAnimate, player.Character, true) end
     unfreezeCharacter()
     task.wait(0.05)
     resumeGrounded(hum)
@@ -2086,7 +2104,7 @@ local function fallbackOwns()
     return n
 end
 
-local function stopFallback()
+stopFallback = function()
     for _, list in pairs(fallback.tracks) do
         for _, track in ipairs(list) do
             pcall(function() track:Stop(0.15) end)
@@ -2132,7 +2150,7 @@ end
 -- Restart the character's Animate controller. A Disabled flip tears down the old script
 -- context and starts a new one, which is the only thing that reloads idle/walk/run after
 -- the tracks were stopped underneath it.
-local function reloadAnimate(char, force)
+reloadAnimate = function(char, force)
     if not char then return false end
     local hum = char:FindFirstChildOfClass("Humanoid")
     -- Animate owns the GettingUp track. Flipping it mid-fall deletes the get-up animation
