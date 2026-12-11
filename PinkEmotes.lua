@@ -213,6 +213,14 @@ local function loadFile(name)
     return {}
 end
 
+-- Wall-clock stamp (not os.clock, which resets every session) so the order of
+-- "last Animation-tab pick" vs "last Custom-tab pick" survives a rejoin.
+local function nowMillis()
+    local ok, t = pcall(function() return DateTime.now().UnixTimestampMillis end)
+    if ok and t then return t end
+    return math.floor(os.clock() * 1000)
+end
+
 local function saveLastAnim()
     if getgenv().lastAnim then saveFile("LastAnimation.json", getgenv().lastAnim) end
 end
@@ -618,7 +626,7 @@ local function applyAnim(data)
         local bundled = data.bundledItems or getBundled(data.id)
         if not bundled then State.applyingAnim = false; notify("Animation", "No bundle data", 3); return end
 
-        getgenv().lastAnim = {id = data.id, name = data.name, bundledItems = bundled}
+        getgenv().lastAnim = {id = data.id, name = data.name, bundledItems = bundled, appliedAt = nowMillis()}
         saveLastAnim()
         notify("Animation", "Loading: " .. tostring(data.name or "Animation") .. "...", 2)
 
@@ -652,7 +660,7 @@ local function applySlotFromBundle(slotName, bundleData)
 
     local applied = applySlotWithFreeze(animate, slotName, targetAnims)
     if applied > 0 then
-        State.config.CustomAnimSlots[slotName] = {id = bundleData.id, name = bundleData.name}
+        State.config.CustomAnimSlots[slotName] = {id = bundleData.id, name = bundleData.name, appliedAt = nowMillis()}
         SaveConfig()
         return true
     end
@@ -676,6 +684,14 @@ local function applyAllCustomSlots()
         captureOriginalAnims()
         notify("Custom Anim", "Applying all custom slots...", 2)
 
+        -- pressing Apply All is the newest word on these slots; stamp them so a
+        -- later respawn keeps custom winning over an older Animation-tab pick
+        local stamp = nowMillis()
+        for _, info in pairs(State.config.CustomAnimSlots) do
+            if type(info) == "table" and info.id then info.appliedAt = stamp end
+        end
+        SaveConfig()
+
         local allAnimData = {}
         for slotName, info in pairs(State.config.CustomAnimSlots) do
             if type(info) == "table" and info.id then
@@ -696,29 +712,89 @@ local function applyAllCustomSlots()
     end)
 end
 
-local function reapplyCustomSlots()
-    if not State.config.CustomAnimSlots or not next(State.config.CustomAnimSlots) then return end
+-- Restores BOTH saved sources onto a fresh character: the Animation-tab pick
+-- (getgenv().lastAnim, persisted in LastAnimation.json) and the Custom-tab slot
+-- picks (State.config.CustomAnimSlots). Slots only one source provides come
+-- from that source; where both provide a slot, whichever was applied most
+-- recently (appliedAt) wins. This replaces the old if/elseif on respawn, where
+-- having any custom slot configured silently skipped the Animation-tab pick.
+local function reapplySavedAnimations()
     local char = player.Character
-    if not char then return end
-    local animate = char:FindFirstChild("Animate")
-    local hum = char:FindFirstChild("Humanoid")
-    if not animate or not hum then return end
+    if not char or State.applyingAnim then return false end
+    local animate = char:WaitForChild("Animate", 10)
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not animate or not hum then return false end
+
+    local last = getgenv().lastAnim
+    local hasLast = last and last.id
+    local customSlots = State.config.CustomAnimSlots
+    local hasCustom = customSlots and next(customSlots)
+    if not hasLast and not hasCustom then return false end
 
     originalAnimData = nil
     captureOriginalAnims()
 
-    local allAnimData = {}
-    for slotName, info in pairs(State.config.CustomAnimSlots) do
-        if type(info) == "table" and info.id then
-            local bundled = getBundled(info.id)
-            if bundled then
-                for sn, anims in pairs(collectBundleAnimData(bundled, slotName)) do
-                    if not allAnimData[sn] or #allAnimData[sn] == 0 then allAnimData[sn] = anims end
+    -- base layer: every slot the Animation-tab pick provides
+    local merged = {}
+    local mergedByLower = {}
+    local function putSlot(slotName, anims)
+        local lower = slotName:lower()
+        local existing = mergedByLower[lower]
+        if existing and existing ~= slotName then merged[existing] = nil end
+        merged[slotName] = anims
+        mergedByLower[lower] = slotName
+    end
+
+    local lastAt = 0
+    if hasLast then
+        lastAt = tonumber(last.appliedAt) or 0
+        local bundled = last.bundledItems or getBundled(last.id)
+        if bundled then
+            for sn, anims in pairs(collectBundleAnimData(bundled, nil)) do
+                putSlot(sn, anims)
+            end
+        end
+    end
+
+    -- custom layer: fills slots the Animation-tab pick does not provide, and
+    -- wins a shared slot only if it was picked after the Animation-tab pick
+    if hasCustom then
+        for slotName, info in pairs(customSlots) do
+            if type(info) == "table" and info.id then
+                local customAt = tonumber(info.appliedAt) or 0
+                local bundled = getBundled(info.id)
+                if bundled then
+                    for sn, anims in pairs(collectBundleAnimData(bundled, slotName)) do
+                        if sn:lower() == slotName:lower() then
+                            local inBase = mergedByLower[sn:lower()] ~= nil
+                            if not inBase or customAt >= lastAt then putSlot(sn, anims) end
+                        end
+                    end
                 end
             end
         end
     end
-    if next(allAnimData) then applyAllSlotsWithFreeze(animate, allAnimData) end
+
+    if not next(merged) then return false end
+    if player.Character ~= char then return false end
+
+    State.applyingAnim = true
+    local totalApplied = applyAllSlotsWithFreeze(animate, merged)
+    State.applyingAnim = false
+    return (totalApplied or 0) > 0
+end
+
+-- Runs the restore on its own thread and waits out any manual apply already in
+-- flight, instead of stacking a second freeze pass on top of it.
+local function queueReapplySavedAnimations(force)
+    spawnTask(function()
+        local allowed = force or State.config.AutoReapplyEnabled
+        local deadline = os.clock() + 10
+        while allowed and State.applyingAnim and os.clock() < deadline do
+            task.wait(0.1)
+        end
+        if allowed then reapplySavedAnimations() end
+    end)
 end
 
 local function revertSlotWithFreeze(slotName)
@@ -1720,12 +1796,9 @@ ReButton.MouseButton1Click:Connect(function()
     local on = State.config.AutoReapplyEnabled
     notify("Auto-Reapply", on and "ON" or "OFF", 2)
     if on then
-        spawnTask(function()
-            local hasSlots = State.config.CustomAnimSlots and next(State.config.CustomAnimSlots)
-            local last = getgenv().lastAnim
-            if hasSlots then applyAllCustomSlots()
-            elseif last then applyAnim(last) end
-        end)
+        -- turning RE on applies the full saved state right away: the
+        -- Animation-tab pick and the custom slots together, not just one
+        queueReapplySavedAnimations()
     end
 end)
 
@@ -1831,13 +1904,14 @@ local function onCharacterAdded(char)
     -- a snapshot from the previous body is meaningless; walking around frozen is worse
     frozenSnapshot = nil
 
+    -- Wait first, then read the switch: on the initial execute this handler is
+    -- spawned before INIT loads the saved config / last animation, so reading
+    -- the defaults here used to skip the restore for that first character.
+    task.wait(1)
     if State.config.AutoReapplyEnabled then
-        task.wait(1)
-        captureOriginalAnims()
-        local hasCustomSlots = State.config.CustomAnimSlots and next(State.config.CustomAnimSlots)
-        local hasLastAnim = getgenv().lastAnim and getgenv().lastAnim.id
-        if hasCustomSlots then reapplyCustomSlots()
-        elseif hasLastAnim then applyAnim(getgenv().lastAnim) end
+        -- both saved sources come back after death/reset: the Animation-tab
+        -- pick and the custom slots (see reapplySavedAnimations)
+        queueReapplySavedAnimations()
     end
 
     task.wait(0.6)
@@ -1911,6 +1985,7 @@ end
 getgenv().PinkEmotes = {
     play = function(name, id) return playEmote(name, id) end,
     applyAnim = function(data) return applyAnim(data) end,
+    reapply = function() return queueReapplySavedAnimations(true) end,
     open = function() ScreenGui.Enabled = true end,
     close = function() ScreenGui.Enabled = false end,
 }
