@@ -122,6 +122,7 @@ local State = {
     config = {
         NotifyEnabled = true,
         AutoReapplyEnabled = false,
+        ActiveAnimMode = "both",
         CustomAnimSlots = {},
         SortOrder = "favfirst",
     }
@@ -143,6 +144,8 @@ local function LoadConfig()
     end
     if not State.config.CustomAnimSlots then State.config.CustomAnimSlots = {} end
     if not State.config.SortOrder then State.config.SortOrder = "favfirst" end
+    local mode = State.config.ActiveAnimMode
+    if mode ~= "pack" and mode ~= "custom" and mode ~= "both" then State.config.ActiveAnimMode = "both" end
 end
 
 local function notify(title, content, duration)
@@ -211,14 +214,6 @@ local function loadFile(name)
         end
     end
     return {}
-end
-
--- Wall-clock stamp (not os.clock, which resets every session) so the order of
--- "last Animation-tab pick" vs "last Custom-tab pick" survives a rejoin.
-local function nowMillis()
-    local ok, t = pcall(function() return DateTime.now().UnixTimestampMillis end)
-    if ok and t then return t end
-    return math.floor(os.clock() * 1000)
 end
 
 local function saveLastAnim()
@@ -336,6 +331,7 @@ end
 -- Forward declarations: defined in the recovery section below, called by withFreeze
 local reloadAnimate
 local stopFallback
+local revertAllSlotsWithFreeze
 
 -- ============ FREEZE / UNFREEZE ============ --
 -- Never anchor the character. Anchored set from a LocalScript does not replicate, so the
@@ -628,6 +624,33 @@ local function collectBundleAnimData(bundled, slotFilter)
     return allAnimData
 end
 
+-- The layering rule: a whole pack (Animation tab) is the base layer, and the
+-- Custom-tab picks are an override layer that always wins for their slots.
+-- Every pack apply and every respawn reapply goes through this, so choosing a
+-- pack never clobbers a customized idle, and customizations survive death.
+local function overlayCustomSlots(allAnimData)
+    local slots = State.config.CustomAnimSlots
+    if not slots or not next(slots) then return allAnimData end
+    for slotName, info in pairs(slots) do
+        if type(info) == "table" and info.id then
+            local bundled = getBundled(info.id)
+            if bundled then
+                for sn, anims in pairs(collectBundleAnimData(bundled, slotName)) do
+                    if sn:lower() == slotName:lower() then
+                        local existingKey = nil
+                        for existing in pairs(allAnimData) do
+                            if existing:lower() == sn:lower() then existingKey = existing; break end
+                        end
+                        if existingKey and existingKey ~= sn then allAnimData[existingKey] = nil end
+                        allAnimData[sn] = anims
+                    end
+                end
+            end
+        end
+    end
+    return allAnimData
+end
+
 local function applyAnim(data)
     if not data then return end
     if State.applyingAnim then notify("Animation", "Already applying, wait...", 3); return end
@@ -644,11 +667,20 @@ local function applyAnim(data)
         local bundled = data.bundledItems or getBundled(data.id)
         if not bundled then State.applyingAnim = false; notify("Animation", "No bundle data", 3); return end
 
-        getgenv().lastAnim = {id = data.id, name = data.name, bundledItems = bundled, appliedAt = nowMillis()}
+        getgenv().lastAnim = {id = data.id, name = data.name, bundledItems = bundled}
         saveLastAnim()
         notify("Animation", "Loading: " .. tostring(data.name or "Animation") .. "...", 2)
 
+        -- CUSTOM mode pauses the pack layer: saved above, applied on mode switch
+        if State.config.ActiveAnimMode == "custom" then
+            notify("Animation", "Pack saved - switch mode to PACK or BOTH to preview", 3)
+            State.applyingAnim = false
+            return
+        end
+
+        -- pack as base, then the custom override layer on top in BOTH mode
         local allAnimData = collectBundleAnimData(bundled, nil)
+        if State.config.ActiveAnimMode == "both" then overlayCustomSlots(allAnimData) end
         if player.Character ~= char then State.applyingAnim = false; return end
         local totalApplied = applyAllSlotsWithFreeze(animate, allAnimData)
 
@@ -676,9 +708,16 @@ local function applySlotFromBundle(slotName, bundleData)
     end
     if not targetAnims or #targetAnims == 0 then return false end
 
+    -- PACK mode pauses the custom layer: saved, applied on mode switch
+    if State.config.ActiveAnimMode == "pack" then
+        State.config.CustomAnimSlots[slotName] = {id = bundleData.id, name = bundleData.name}
+        SaveConfig()
+        return true
+    end
+
     local applied = applySlotWithFreeze(animate, slotName, targetAnims)
     if applied > 0 then
-        State.config.CustomAnimSlots[slotName] = {id = bundleData.id, name = bundleData.name, appliedAt = nowMillis()}
+        State.config.CustomAnimSlots[slotName] = {id = bundleData.id, name = bundleData.name}
         SaveConfig()
         return true
     end
@@ -686,6 +725,9 @@ local function applySlotFromBundle(slotName, bundleData)
 end
 
 local function applyAllCustomSlots()
+    if State.config.ActiveAnimMode == "pack" then
+        notify("Custom Anim", "Custom layer paused in PACK mode - switch mode to apply", 3); return
+    end
     if not State.config.CustomAnimSlots or not next(State.config.CustomAnimSlots) then
         notify("Custom Anim", "No custom slots configured", 3); return
     end
@@ -701,14 +743,6 @@ local function applyAllCustomSlots()
 
         captureOriginalAnims()
         notify("Custom Anim", "Applying all custom slots...", 2)
-
-        -- pressing Apply All is the newest word on these slots; stamp them so a
-        -- later respawn keeps custom winning over an older Animation-tab pick
-        local stamp = nowMillis()
-        for _, info in pairs(State.config.CustomAnimSlots) do
-            if type(info) == "table" and info.id then info.appliedAt = stamp end
-        end
-        SaveConfig()
 
         local allAnimData = {}
         for slotName, info in pairs(State.config.CustomAnimSlots) do
@@ -730,12 +764,11 @@ local function applyAllCustomSlots()
     end)
 end
 
--- Restores BOTH saved sources onto a fresh character: the Animation-tab pick
--- (getgenv().lastAnim, persisted in LastAnimation.json) and the Custom-tab slot
--- picks (State.config.CustomAnimSlots). Slots only one source provides come
--- from that source; where both provide a slot, whichever was applied most
--- recently (appliedAt) wins. This replaces the old if/elseif on respawn, where
--- having any custom slot configured silently skipped the Animation-tab pick.
+-- Restores BOTH saved layers onto a fresh character: the Animation-tab pack
+-- (getgenv().lastAnim, persisted in LastAnimation.json) as the base layer, and
+-- the Custom-tab slot picks (State.config.CustomAnimSlots) as overrides that
+-- always win for their slots. No pack = stock base; no custom slots = pure
+-- pack. Clearing custom slots drops back to the pack alone on the next respawn.
 local function reapplySavedAnimations()
     local char = player.Character
     if not char or State.applyingAnim then return false end
@@ -763,9 +796,10 @@ local function reapplySavedAnimations()
         mergedByLower[lower] = slotName
     end
 
-    local lastAt = 0
-    if hasLast then
-        lastAt = tonumber(last.appliedAt) or 0
+    -- ActiveAnimMode picks which saved layers are live; the other layer stays
+    -- saved in config/files and comes back when the mode switches to it
+    local mode = State.config.ActiveAnimMode or "both"
+    if mode ~= "custom" and hasLast then
         local bundled = last.bundledItems or getBundled(last.id)
         if bundled then
             for sn, anims in pairs(collectBundleAnimData(bundled, nil)) do
@@ -774,24 +808,8 @@ local function reapplySavedAnimations()
         end
     end
 
-    -- custom layer: fills slots the Animation-tab pick does not provide, and
-    -- wins a shared slot only if it was picked after the Animation-tab pick
-    if hasCustom then
-        for slotName, info in pairs(customSlots) do
-            if type(info) == "table" and info.id then
-                local customAt = tonumber(info.appliedAt) or 0
-                local bundled = getBundled(info.id)
-                if bundled then
-                    for sn, anims in pairs(collectBundleAnimData(bundled, slotName)) do
-                        if sn:lower() == slotName:lower() then
-                            local inBase = mergedByLower[sn:lower()] ~= nil
-                            if not inBase or customAt >= lastAt then putSlot(sn, anims) end
-                        end
-                    end
-                end
-            end
-        end
-    end
+    -- custom layer always overrides the pack base for its slots (BOTH/CUSTOM)
+    if mode ~= "pack" and hasCustom then overlayCustomSlots(merged) end
 
     if not next(merged) then return false end
     if player.Character ~= char then return false end
@@ -804,14 +822,22 @@ end
 
 -- Runs the restore on its own thread and waits out any manual apply already in
 -- flight, instead of stacking a second freeze pass on top of it.
-local function queueReapplySavedAnimations(force)
+local function queueReapplySavedAnimations(force, rebuild)
     spawnTask(function()
         local allowed = force or State.config.AutoReapplyEnabled
         local deadline = os.clock() + 10
         while allowed and State.applyingAnim and os.clock() < deadline do
             task.wait(0.1)
         end
-        if allowed then reapplySavedAnimations() end
+        if allowed then
+            -- mode switches rebuild from stock first, so slots belonging to a
+            -- now-paused layer fall back instead of lingering from before
+            if rebuild then
+                captureOriginalAnims()
+                pcall(revertAllSlotsWithFreeze)
+            end
+            reapplySavedAnimations()
+        end
     end)
 end
 
@@ -826,7 +852,7 @@ local function revertSlotWithFreeze(slotName)
     end) or false
 end
 
-local function revertAllSlotsWithFreeze()
+revertAllSlotsWithFreeze = function()
     local char = player.Character
     if not char then return false end
     local hum = char:FindFirstChildOfClass("Humanoid")
@@ -839,6 +865,18 @@ local function revertAllSlotsWithFreeze()
         end
         return anyReverted
     end) or false
+end
+
+-- Clears BOTH saved layers (pack + customs) and reverts the current character
+-- to the owned/default animations captured at spawn. Respawns then reapply
+-- nothing, so default sticks until the user picks something new.
+local function resetToDefaultAnimations()
+    State.config.CustomAnimSlots = {}
+    getgenv().lastAnim = nil
+    saveFile("LastAnimation.json", {})
+    SaveConfig()
+    captureOriginalAnims()
+    revertAllSlotsWithFreeze()
 end
 
 -- ============ FORWARD DECLS ============ --
@@ -917,8 +955,8 @@ TopBar.Parent = BackFrame
 local SearchBar = Instance.new("TextBox")
 SearchBar.Position = UDim2.new(0, 0, 0.5, 0)
 SearchBar.AnchorPoint = Vector2.new(0, 0.5)
--- the row ends where the tab strip ends: search + 8px gap + RE = 0.90 of the bar - 4
-SearchBar.Size = UDim2.new(0.81, -12, 0.92, 0)
+-- the row ends where the tab strip ends: search + gap + mode + gap + RE = 0.90 of the bar - 4
+SearchBar.Size = UDim2.new(0.66, -12, 0.92, 0)
 SearchBar.BackgroundColor3 = Color3.new(0, 0, 0)
 SearchBar.BackgroundTransparency = 0.15
 SearchBar.BorderSizePixel = 0
@@ -939,6 +977,14 @@ ReButton.AnchorPoint = Vector2.new(1, 0.5)
 ReButton.Size = UDim2.new(0.09, 0, 0.92, 0)
 ReButton.Parent = TopBar
 styleButton(ReButton, "RE", 12)
+
+-- Mode selector beside RE: PACK / CUSTOM / BOTH (click cycles, saved in config)
+local ModeButton = Instance.new("TextButton")
+ModeButton.Position = UDim2.new(0.81, -12, 0.5, 0)
+ModeButton.AnchorPoint = Vector2.new(1, 0.5)
+ModeButton.Size = UDim2.new(0.14, 0, 0.92, 0)
+ModeButton.Parent = TopBar
+styleButton(ModeButton, "BOTH", 11)
 
 -- --- Tab strip ---
 local TabBar = Instance.new("Frame")
@@ -1160,17 +1206,24 @@ CustomActionsLayout.Parent = CustomActions
 
 local ApplyAllBtn = Instance.new("TextButton")
 ApplyAllBtn.LayoutOrder = 1
-ApplyAllBtn.Size = UDim2.new(0, 150, 0.94, 0)
+ApplyAllBtn.Size = UDim2.new(0, 130, 0.94, 0)
 ApplyAllBtn.Parent = CustomActions
 styleButton(ApplyAllBtn, "Apply All")
 ApplyAllBtn.BackgroundColor3 = Color3.fromRGB(35, 140, 55)
 
 local ClearAllBtn = Instance.new("TextButton")
 ClearAllBtn.LayoutOrder = 2
-ClearAllBtn.Size = UDim2.new(0, 150, 0.94, 0)
+ClearAllBtn.Size = UDim2.new(0, 130, 0.94, 0)
 ClearAllBtn.Parent = CustomActions
 styleButton(ClearAllBtn, "Clear All")
 ClearAllBtn.BackgroundColor3 = Color3.fromRGB(160, 45, 45)
+
+local ResetDefaultBtn = Instance.new("TextButton")
+ResetDefaultBtn.LayoutOrder = 3
+ResetDefaultBtn.Size = UDim2.new(0, 160, 0.94, 0)
+ResetDefaultBtn.Parent = CustomActions
+styleButton(ResetDefaultBtn, "Reset Default")
+ResetDefaultBtn.BackgroundColor3 = Color3.fromRGB(95, 95, 105)
 
 -- --- Name label (under the panel) ---
 local EmoteName = Instance.new("TextLabel")
@@ -1585,7 +1638,11 @@ local function applyPicked(item, row)
 
         if ok then
             refreshCustomLabels()
-            notify("Custom Anim", slot .. " set from: " .. tostring(item.name), 3)
+            if State.config.ActiveAnimMode == "pack" then
+                notify("Custom Anim", slot .. " saved (PACK mode paused) - switch mode to preview", 3)
+            else
+                notify("Custom Anim", slot .. " set from: " .. tostring(item.name), 3)
+            end
             closePicker()
         else
             notify("Custom Anim", "Could not extract " .. slot .. " from: " .. tostring(item.name), 3)
@@ -1783,6 +1840,16 @@ ClearAllBtn.MouseButton1Click:Connect(function()
     notify("Custom Anim", "All custom slots cleared & reverted", 3)
 end)
 
+ResetDefaultBtn.MouseButton1Click:Connect(function()
+    if State.applyingAnim then notify("Custom Anim", "Wait for current operation", 3); return end
+    spawnTask(function()
+        resetToDefaultAnimations()
+        refreshCustomLabels()
+        notify("Animation", "Reset to default (owned) animations", 3)
+        print("[PinkEmotes] reset to default: pack and custom slots cleared")
+    end)
+end)
+
 -- ============ TOP BAR EVENTS ============ --
 
 local searchDebounce = nil
@@ -1806,6 +1873,34 @@ local function paintAutoReapply()
         ReButton.TextColor3 = Color3.fromRGB(150, 150, 150)
     end
 end
+
+local MODE_LABELS = {pack = "PACK", custom = "CUSTOM", both = "BOTH"}
+local MODE_COLORS = {
+    pack = Color3.fromRGB(70, 130, 220),
+    custom = Color3.fromRGB(200, 110, 180),
+    both = Color3.fromRGB(35, 140, 55),
+}
+
+local function paintModeButton()
+    local mode = State.config.ActiveAnimMode or "both"
+    ModeButton.Text = MODE_LABELS[mode] or "BOTH"
+    ModeButton.BackgroundColor3 = MODE_COLORS[mode] or MODE_COLORS.both
+    ModeButton.TextColor3 = Color3.new(1, 1, 1)
+end
+
+ModeButton.MouseButton1Click:Connect(function()
+    local order = {"pack", "custom", "both"}
+    local cur = State.config.ActiveAnimMode or "both"
+    local idx = 3
+    for i, m in ipairs(order) do if m == cur then idx = i; break end end
+    local nxt = order[(idx % #order) + 1]
+    State.config.ActiveAnimMode = nxt
+    SaveConfig()
+    paintModeButton()
+    notify("Anim Mode", "Active: " .. MODE_LABELS[nxt] .. " (other layer saved, paused)", 2)
+    -- rebuild now: stock first, then only the newly active layer(s)
+    queueReapplySavedAnimations(true, true)
+end)
 
 ReButton.MouseButton1Click:Connect(function()
     State.config.AutoReapplyEnabled = not State.config.AutoReapplyEnabled
@@ -1868,6 +1963,7 @@ local function showMenu()
     GuiService:SetEmotesMenuOpen(false)
     SortFrame.Visible = false
     paintAutoReapply()
+    paintModeButton()
     if State.tab == "custom" then refreshCustomLabels() end
     refreshGrid()
 
@@ -1951,6 +2047,7 @@ trackConn(player.CharacterAdded:Connect(onCharacterAdded))
 -- ============ INIT ============ --
 spawnTask(function()
     LoadConfig()
+    paintModeButton()
     paintTabs()
 
     local rawEmoteFavs = loadFile(State.favFileName)
@@ -2004,6 +2101,16 @@ getgenv().PinkEmotes = {
     play = function(name, id) return playEmote(name, id) end,
     applyAnim = function(data) return applyAnim(data) end,
     reapply = function() return queueReapplySavedAnimations(true) end,
+    setMode = function(m)
+        if m ~= "pack" and m ~= "custom" and m ~= "both" then return false end
+        State.config.ActiveAnimMode = m
+        SaveConfig()
+        paintModeButton()
+        queueReapplySavedAnimations(true, true)
+        return true
+    end,
+    mode = function() return State.config.ActiveAnimMode end,
+    resetDefault = function() return resetToDefaultAnimations() end,
     open = function() ScreenGui.Enabled = true end,
     close = function() ScreenGui.Enabled = false end,
 }
