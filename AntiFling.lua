@@ -3,11 +3,10 @@
 -- disaster speeds. Other *players* ghost through you (their character parts
 -- get CanCollide/CanTouch = false on your client only; world and disaster
 -- parts are never touched). The velocity guard only acts on spike frames:
---   1. hard caps far above anything Natural Disaster Survival hands out
---      legitimately (explosions, tornado lift, long falls), and
---   2. tighter caps that arm only while a fast-moving foreign character is
---      near you (the touch/spin fling setup), taking the one-frame position
---      back to your last safe frame.
+--   1. extreme caps far above legit disaster physics: roll back one frame, and
+--   2. armed caps while a fast foreign character is near: clamp in place.
+-- Tier 2 never touches your position, and only speed gains count as spikes,
+-- so landings, jumps, turns, and trips keep moving normally.
 -- Your root is network-owned by you, so the rollback is what the server sees.
 --
 -- Toggle: F9. Manual test: getgenv().AntiFling.selfTest()
@@ -17,24 +16,27 @@ local CONFIG = {
     Enabled = true,
     ToggleKey = Enum.KeyCode.F9,
 
-    -- unarmed hard caps: above legit disaster physics, below a real fling
+    -- extreme caps (tier 1): above legit disaster physics, below a real fling.
+    -- Crossing these rolls your position back one frame.
     MaxHorizontalSpeed = 220,
     MaxUpSpeed = 220,
     MaxDownSpeed = 420,
-    MaxAngularSpeed = 30,
-    HardSpikeDelta = 320,        -- one-heartbeat velocity jump that always blocks
+    MaxAngularSpeed = 40,
+    HardSpikeDelta = 320,        -- one-heartbeat speed *gain* that always blocks
 
-    -- armed caps: only while a fast foreign character is near/in contact
-    ArmedHorizontalSpeed = 75,
-    ArmedUpSpeed = 85,
-    ArmedDownSpeed = 260,
-    ArmedAngularSpeed = 12,
-    ArmedSpikeDelta = 90,        -- one-heartbeat velocity jump that blocks while armed
+    -- armed caps (tier 2): only while a fast foreign character is near.
+    -- Crossing these only clamps your velocity in place; you keep moving.
+    ArmedHorizontalSpeed = 110,
+    ArmedUpSpeed = 110,
+    ArmedDownSpeed = 320,
+    ArmedAngularSpeed = 25,
+    ArmedSpikeDelta = 150,       -- one-heartbeat speed *gain* that clamps while armed
 
     -- foreign-player detection
     DetectRadius = 18,           -- studs from your root
-    ContactRadius = 9,           -- touching another character arms protection
+    ContactRadius = 9,           -- closer than this, a lower speed still arms
     ForeignSpeedThreshold = 90,  -- foreign root surface speed that arms
+    ContactSpeedThreshold = 50,  -- within ContactRadius, speed that arms
     ForeignLimbSpeedThreshold = 120,
     AngularRadiusFactor = 4,     -- approx limb offset (studs) for surface-speed estimate
     ArmedDuration = 0.8,         -- seconds protection stays armed after last sighting
@@ -161,10 +163,11 @@ local function updateArmed(myRoot)
             local oRoot = other.Character:FindFirstChild("HumanoidRootPart")
             if oRoot and oRoot.Parent then
                 local dist = (oRoot.Position - myPos).Magnitude
-                if dist < CONFIG.ContactRadius then
-                    armedUntil = math.max(armedUntil, os.clock() + CONFIG.ArmedDuration)
-                elseif dist < CONFIG.DetectRadius then
-                    if surfaceSpeed(oRoot) > CONFIG.ForeignSpeedThreshold then
+                if dist < CONFIG.DetectRadius then
+                    local surf = surfaceSpeed(oRoot)
+                    local arms = surf > CONFIG.ForeignSpeedThreshold
+                        or (dist < CONFIG.ContactRadius and surf > CONFIG.ContactSpeedThreshold)
+                    if arms then
                         armedUntil = math.max(armedUntil, os.clock() + CONFIG.ArmedDuration)
                     else
                         for _, part in ipairs(other.Character:GetChildren()) do
@@ -230,50 +233,77 @@ local function onHeartbeat()
     local ang = root.AssemblyAngularVelocity
     local horizSpeed = Vector3.new(vel.X, 0, vel.Z).Magnitude
     local angSpeed = ang.Magnitude
-    local delta = prevVel and (vel - prevVel).Magnitude or 0
+    -- only speed *gains* count: landing/gravity braking is a huge velocity
+    -- drop in one frame and must never read as a fling spike
+    local speedGain = prevVel and (vel.Magnitude - prevVel.Magnitude) or 0
 
-    local capH = armed and CONFIG.ArmedHorizontalSpeed or CONFIG.MaxHorizontalSpeed
-    local capU = armed and CONFIG.ArmedUpSpeed or CONFIG.MaxUpSpeed
-    local capD = armed and CONFIG.ArmedDownSpeed or CONFIG.MaxDownSpeed
-    local capA = armed and CONFIG.ArmedAngularSpeed or CONFIG.MaxAngularSpeed
-
-    local kind = nil
-    if horizSpeed > capH then
-        kind = "horizontal"
-    elseif vel.Y > capU then
-        kind = "up"
-    elseif vel.Y < -capD then
-        kind = "down"
-    elseif angSpeed > capA then
-        kind = "spin"
-    elseif armed and delta > CONFIG.ArmedSpikeDelta then
-        kind = "armed-delta"
-    elseif delta > CONFIG.HardSpikeDelta then
-        kind = "delta"
-    end
-
-    if kind and lastSafe then
+    local function noteBlock(kind)
         stats.blocks = stats.blocks + 1
         stats.lastBlockAt = os.clock()
         stats.lastBlockKind = kind
         stats.lastBlockVel = vel
-
-        local safeVel = clampVelocity(lastSafe.vel, capH, capU, capD)
-        root.AssemblyLinearVelocity = safeVel
-        root.AssemblyAngularVelocity = clampAngular(lastSafe.ang, capA)
-        -- take back the displacement this frame already made; 1 frame at
-        -- fling speed is a teleport otherwise
-        root.CFrame = lastSafe.cframe
-        prevVel = safeVel
-        -- lastSafe deliberately not updated: stay anchored to the safe frame
-        -- while the contact/fling input persists
-
         if CONFIG.Verbose and (os.clock() - stats.lastWarnAt) > 1 then
             stats.lastWarnAt = os.clock()
             warn(string.format("[AntiFling] blocked %s spike vel=%s armed=%s blocks=%d",
                 kind, tostring(vel), tostring(armed), stats.blocks))
         end
+    end
+
+    -- tier 1 (extreme): a real fling is already teleporting you this frame,
+    -- so take the position back. One impulse = one rollback, then the anchor
+    -- resyncs on the next normal frame.
+    local extremeKind = nil
+    if horizSpeed > CONFIG.MaxHorizontalSpeed then
+        extremeKind = "horizontal"
+    elseif vel.Y > CONFIG.MaxUpSpeed then
+        extremeKind = "up"
+    elseif vel.Y < -CONFIG.MaxDownSpeed then
+        extremeKind = "down"
+    elseif angSpeed > CONFIG.MaxAngularSpeed then
+        extremeKind = "spin"
+    elseif speedGain > CONFIG.HardSpikeDelta then
+        extremeKind = "delta"
+    end
+
+    if extremeKind and lastSafe then
+        noteBlock(extremeKind)
+        local safeVel = clampVelocity(lastSafe.vel,
+            CONFIG.MaxHorizontalSpeed, CONFIG.MaxUpSpeed, CONFIG.MaxDownSpeed)
+        root.AssemblyLinearVelocity = safeVel
+        root.AssemblyAngularVelocity = clampAngular(lastSafe.ang, CONFIG.MaxAngularSpeed)
+        root.CFrame = lastSafe.cframe
+        prevVel = safeVel
         return
+    end
+
+    -- tier 2 (armed): suspicious while a fast player is near. Clamp in place
+    -- and resync the anchor to the current position, so you keep moving at
+    -- capped speed instead of being pinned to the pre-spike frame.
+    if armed then
+        local armedKind = nil
+        if horizSpeed > CONFIG.ArmedHorizontalSpeed then
+            armedKind = "armed-horizontal"
+        elseif vel.Y > CONFIG.ArmedUpSpeed then
+            armedKind = "armed-up"
+        elseif vel.Y < -CONFIG.ArmedDownSpeed then
+            armedKind = "armed-down"
+        elseif angSpeed > CONFIG.ArmedAngularSpeed then
+            armedKind = "armed-spin"
+        elseif speedGain > CONFIG.ArmedSpikeDelta then
+            armedKind = "armed-delta"
+        end
+
+        if armedKind then
+            noteBlock(armedKind)
+            local clampedVel = clampVelocity(vel,
+                CONFIG.ArmedHorizontalSpeed, CONFIG.ArmedUpSpeed, CONFIG.ArmedDownSpeed)
+            local clampedAng = clampAngular(ang, CONFIG.ArmedAngularSpeed)
+            root.AssemblyLinearVelocity = clampedVel
+            root.AssemblyAngularVelocity = clampedAng
+            lastSafe = {cframe = root.CFrame, vel = clampedVel, ang = clampedAng}
+            prevVel = clampedVel
+            return
+        end
     end
 
     -- normal frame: becomes the safe anchor (also resyncs after a legit
