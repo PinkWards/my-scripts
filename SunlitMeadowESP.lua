@@ -11,20 +11,20 @@ local CONFIG = {
     Rarities = {Mythic = true, Divine = true, Secret = true, Luminous = true, Event = true, Exclusive = true}, -- only these tiers show (GUI multi-select)
     MaxDistance = 6000,        -- studs (streaming still limits what exists)
     AutoTpMode = "off",        -- "off" | "nearest" | "best": auto-TP to qualifying horses
-    AutoTpCooldown = 2,        -- seconds between auto-teleports
-    AutoTpArrivalDist = 12,    -- studs: already there, don't TP again
+    AutoTpCooldown = 1,        -- seconds between auto-teleports
+    AutoTpArrivalDist = 10,    -- studs: already there, don't TP again
     AutoTpNeedsPrivacy = true, -- auto-TP waits while players are near you or the target
-    TpHopDistance = 35,        -- studs per hop (stepped movement, not a cross-map pop)
-    TpHopInterval = 0.07,      -- seconds between hops
+    TpHopDistance = 60,        -- studs per hop (fast stepped movement, not a pop)
+    TpHopInterval = 0.05,      -- seconds between hops
     ShowWild = true,
     ShowTracers = true,        -- lines from bottom-center of screen to each horse
     WholeMapStream = true,     -- preload minimap zones so wilds show from anywhere
-    StreamZoneInterval = 3,    -- seconds between zone preload requests
+    StreamZoneInterval = 2,    -- seconds between zone preload requests (2 zones per step)
     StreamingRadius = 1024,    -- client StreamingTargetRadius while ESP runs (restored on unload)
     KnownExpire = 300,         -- seconds a streamed-out wild's last-known marker stays
     ShowOwned = false,         -- wild unowned horses only: owned/other mounts excluded
     ShowOtherMounts = false,
-    ScanInterval = 1,          -- seconds between world rescans (wilds rotate)
+    ScanInterval = 0.5,        -- seconds between world rescans (wilds rotate/spawn)
     OwnedRefreshInterval = 5,  -- seconds between GetState refreshes
 }
 
@@ -91,33 +91,55 @@ local function classifyFromAttributes(at)
         pattern = at.Pattern or at.Appaloosa,
     }
     if Genetics then
-        local cand = {
-            species = "Horse",
-            breed = at.Breed,
-            eyes = at.Eyes,
-            genes = {
-                Base = {at.Coat},
-                Pattern = {at.Pattern or at.Appaloosa or "None"},
-                Marking = {at.Markings or "None"},
-                Shade = {"None"},
-                White = {"None"},
-            },
-        }
-        local ok, r = pcall(function() return Genetics.rarity(cand) end)
-        if ok and type(r) == "table" and r.id then
-            info.id = r.id
-            info.hex = r.color
+        -- Wild attributes flatten the gene categories (incl. White/Shade, which
+        -- carry real rarity weight), and allele names are sometimes registered
+        -- stripped (White attr "Lacing_3" = genetics allele "Lacing") while
+        -- others are registered raw ("Primitive_1"). Try both forms and keep
+        -- the higher verdict so no category is silently dropped.
+        local function buildCand(strip)
+            local function allele(v, fallback)
+                if v == nil then return fallback end
+                if strip and type(v) == "string" then
+                    return (v:gsub("_%d+$", ""))
+                end
+                return v
+            end
+            return {
+                species = "Horse",
+                breed = at.Breed,
+                eyes = at.Eyes,
+                genes = {
+                    Base = {at.Coat},
+                    Pattern = {allele(at.Pattern or at.Appaloosa, "None")},
+                    Marking = {allele(at.Markings, "None")},
+                    Shade = {allele(at.Shade, "None")},
+                    White = {allele(at.White, "None")},
+                },
+            }
         end
-        local function flag(fn)
-            local okF, v = pcall(function() return Genetics[fn](cand) end)
-            return okF and v == true
+        local bestIndex, flags = 1, {}
+        for _, strip in ipairs({false, true}) do
+            local cand = buildCand(strip)
+            local ok, r = pcall(function() return Genetics.rarity(cand) end)
+            if ok and type(r) == "table" and r.id then
+                local idx = rarityIndexOf(r.id)
+                if idx > bestIndex then
+                    bestIndex = idx
+                    info.id = r.id
+                    info.hex = r.color
+                end
+            end
+            for _, fn in ipairs({"isLuminous", "isSecretCoat", "isChimera", "isAlbino"}) do
+                local okF, v = pcall(function() return Genetics[fn](cand) end)
+                if okF and v == true then flags[fn] = true end
+            end
         end
-        if flag("isLuminous") and rarityIndexOf(info.id) < 9 then
+        if flags.isLuminous and rarityIndexOf(info.id) < 9 then
             info.id = "Luminous"
-        elseif (flag("isSecretCoat") or flag("isChimera")) and rarityIndexOf(info.id) < 8 then
+        elseif (flags.isSecretCoat or flags.isChimera) and rarityIndexOf(info.id) < 8 then
             info.id = "Secret"
         end
-        if flag("isAlbino") then info.albino = true end
+        if flags.isAlbino then info.albino = true end
     end
     info.index = rarityIndexOf(info.id)
     info.color = rarityColorOf(info.id, info.hex)
@@ -440,14 +462,14 @@ trackConn(RunService.RenderStepped:Connect(function()
                 s.dist.Visible = false
                 s.rarity.Visible = true
                 s.rarity.Text = string.format("%s %s [%d studs]", arrow, entry.info.id, math.floor(dist))
-                s.rarity.Size = 15
+                s.rarity.Size = 17
                 s.rarity.Center = true
                 s.rarity.Color = entry.info.color
                 s.rarity.Position = edgePos
                 s.tracer.Visible = CONFIG.ShowTracers
                 s.tracer.Color = entry.info.color
-                s.tracer.Thickness = 1
-                s.tracer.Transparency = 0.55
+                s.tracer.Thickness = 2
+                s.tracer.Transparency = 0.85
                 s.tracer.From = tracerFrom
                 s.tracer.To = edgePos
             else
@@ -460,7 +482,7 @@ trackConn(RunService.RenderStepped:Connect(function()
                     if h >= 8 then
                         s.box.Visible = true
                         s.box.Color = entry.info.color
-                        s.box.Thickness = 2
+                        s.box.Thickness = 3
                         s.box.Position = Vector2.new(x, y)
                         s.box.Size = Vector2.new(w, h)
                         s.box.Filled = false
@@ -472,7 +494,7 @@ trackConn(RunService.RenderStepped:Connect(function()
                     s.rarity.Visible = true
                     s.rarity.Text = entry.info.id .. (entry.info.albino and " ALBINO" or "")
                         .. string.format(" [%d studs]", math.floor(dist))
-                    s.rarity.Size = 16
+                    s.rarity.Size = 18
                     s.rarity.Center = true
                     s.rarity.Color = entry.info.color
                     s.rarity.Position = Vector2.new(labelX, y - 34)
@@ -495,8 +517,8 @@ trackConn(RunService.RenderStepped:Connect(function()
 
                     s.tracer.Visible = CONFIG.ShowTracers
                     s.tracer.Color = entry.info.color
-                    s.tracer.Thickness = 1
-                    s.tracer.Transparency = 0.55
+                    s.tracer.Thickness = 2
+                    s.tracer.Transparency = 0.85
                     s.tracer.From = tracerFrom
                     s.tracer.To = center
                 end
@@ -690,6 +712,9 @@ local function buildGui()
         end,
     })
 
+    -- WindUI fires the multi callback with an empty selection during creation;
+    -- suppress it until the initial Select sync below has run
+    local suppressRarityInit = true
     local rarityDropdown = tab:Dropdown({
         Title = "Rarities Shown",
         Desc = "Only the ticked rarities get ESP, tracers and AutoTP",
@@ -697,6 +722,7 @@ local function buildGui()
         Multi = true,
         AllowNone = true,
         Callback = function(selected)
+            if suppressRarityInit then return end
             local set = {}
             if type(selected) == "table" then
                 for k, v in pairs(selected) do
@@ -719,6 +745,7 @@ local function buildGui()
         if CONFIG.Rarities[id] then table.insert(defaultRarities, id) end
     end
     pcall(function() rarityDropdown:Select(defaultRarities) end)
+    suppressRarityInit = false
 
     local autoTpLabels = {off = "Off", nearest = "Nearest", best = "Best"}
     tab:Dropdown({
@@ -800,9 +827,11 @@ local function streamStep()
         end
     end
     if #streamZones == 0 then return end
-    local pos = streamZones[streamZoneIdx]
-    streamZoneIdx = (streamZoneIdx % #streamZones) + 1
-    pcall(function() return player:RequestStreamAroundAsync(pos) end)
+    for _ = 1, 2 do
+        local pos = streamZones[streamZoneIdx]
+        streamZoneIdx = (streamZoneIdx % #streamZones) + 1
+        pcall(function() return player:RequestStreamAroundAsync(pos) end)
+    end
 end
 
 pcall(function()
