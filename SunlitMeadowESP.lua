@@ -18,7 +18,8 @@ local CONFIG = {
     TpHopInterval = 0.05,      -- seconds between hops
     AutoLassoFollow = true,    -- chase your lassoed horse automatically (ChaseTarget highlight)
     LassoFollowDist = 14,      -- studs to hold from the horse while it runs (snap range is 28)
-    LassoFollowPatDist = 6,    -- studs to close to when it stops/winded (pat prompt range)
+    LassoFollowPatDist = 8.5,  -- studs to hold when it stops/winded (beside it, clear of a bump)
+    LassoFollowDeadband = 3,   -- studs around the hold point where we stand still for the pat
     LassoFollowSpeed = 85,     -- WalkSpeed while following (realistic sprint, restored after)
     ShowWild = true,
     ShowTracers = true,        -- lines from bottom-center of screen to each horse
@@ -619,9 +620,13 @@ trackConn(RunService.RenderStepped:Connect(function(dt)
     -- no CFrame hops. Your own WASD input still fights through if you steer.
     -- WalkSpeed is re-set every frame: the game's gait controller rewrites
     -- it (standing gait reads ~0), so a one-time set would be overwritten.
+    -- Speed scales down with distance to the hold point so the approach
+    -- settles beside the horse instead of ramming/spooking it, and inside
+    -- the deadband we stand still so the pat prompt isn't shuffled away.
     dest = Vector3.new(dest.X, root.Position.Y, dest.Z)
-    hum.WalkSpeed = CONFIG.LassoFollowSpeed
-    if (dest - root.Position).Magnitude > 1.5 then
+    local distToDest = (dest - root.Position).Magnitude
+    hum.WalkSpeed = math.clamp(distToDest * 2.5, 8, CONFIG.LassoFollowSpeed)
+    if distToDest > CONFIG.LassoFollowDeadband then
         hum:MoveTo(dest)
     end
 end))
