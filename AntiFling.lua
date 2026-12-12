@@ -153,6 +153,11 @@ local looseGhosted = setmetatable({}, {__mode = "k"}) -- part -> {collide=, touc
 local lastLooseScan = 0
 local looseParams, looseParamsChar = nil, nil
 local looseMaxSpeed, looseScanParts = 0, 0
+-- last scanned position per part: displacement between scans gives a speed
+-- even for parts whose velocity properties read low (CFrame-driven movers,
+-- ownership-replicated assemblies sampled at replication rate)
+local lastPartPos = setmetatable({}, {__mode = "k"}) -- part -> {pos=, at=}
+local prevLooseScanAt = nil
 
 local function restoreLooseGhosted()
     local parts = {}
@@ -216,6 +221,17 @@ local function scanLooseParts(myChar, myRoot)
 
     looseScanParts = #parts
     looseMaxSpeed = 0
+    local dt = prevLooseScanAt and (now - prevLooseScanAt) or 0
+    prevLooseScanAt = now
+
+    -- forget parts not seen for a while, so a reappearing part's first
+    -- displacement reads as new instead of a stale teleport spike
+    local stale = {}
+    for part, rec in pairs(lastPartPos) do
+        if (now - rec.at) > 2 then table.insert(stale, part) end
+    end
+    for _, part in ipairs(stale) do lastPartPos[part] = nil end
+
     local myPos = myRoot.Position
     for _, part in ipairs(parts) do
         if part.Parent and not ghosted[part] then
@@ -227,14 +243,21 @@ local function scanLooseParts(myChar, myRoot)
             local offset = myPos - part.Position
             local contactSpeed = (part.AssemblyLinearVelocity
                 + part.AssemblyAngularVelocity:Cross(offset)).Magnitude
-            if contactSpeed > looseMaxSpeed then looseMaxSpeed = contactSpeed end
+            local dispSpeed = 0
+            local prev = lastPartPos[part]
+            if prev and dt > 0 then
+                dispSpeed = (part.Position - prev.pos).Magnitude / dt
+            end
+            lastPartPos[part] = {pos = part.Position, at = now}
+            local speed = math.max(contactSpeed, dispSpeed)
+            if speed > looseMaxSpeed then looseMaxSpeed = speed end
             local surfaceDist = offset.Magnitude - part.Size.Magnitude * 0.5
 
-            if contactSpeed > CONFIG.LooseArmSpeed then
+            if speed > CONFIG.LooseArmSpeed then
                 armedUntil = math.max(armedUntil, now + CONFIG.ArmedDuration)
             end
-            local shouldGhost = contactSpeed > CONFIG.LooseGhostSpeed
-                or (contactSpeed > CONFIG.LooseCloseGhostSpeed
+            local shouldGhost = speed > CONFIG.LooseGhostSpeed
+                or (speed > CONFIG.LooseCloseGhostSpeed
                     and surfaceDist < CONFIG.LooseCloseGhostDistance)
             if shouldGhost then
                 local rec = looseGhosted[part]
