@@ -23,6 +23,9 @@ local CONFIG = {
     AfkAutoPat = true,
     AfkAutoBond = true,
     AfkAutoClaim = true,       -- dismiss the Tamed reveal card (mount is already owned on catch)
+    AfkExplore = true,         -- when no target is streamed in, TP-walk zone to zone to render/find horses
+    AfkExploreDwell = 8,       -- seconds minimum stay per zone before moving on
+    AfkExploreMinRarities = {Epic = true, Legendary = true, Mythic = true, Divine = true, Secret = true, Luminous = true, Event = true, Exclusive = true, Developer = true}, -- Highest mode: keep exploring until one of these tiers is around (empty = any)
     LassoFollowDist = 14,      -- studs to hold from the horse while it runs (snap range is 28)
     LassoFollowPatDist = 4,    -- studs from the pat prompt point when it stops/winded (prompt actually appears)
     LassoFollowDeadband = 3,   -- studs around the hold point where we stand still for the pat
@@ -94,6 +97,9 @@ local function saveEspConfig()
             AfkAutoPat = CONFIG.AfkAutoPat,
             AfkAutoBond = CONFIG.AfkAutoBond,
             AfkAutoClaim = CONFIG.AfkAutoClaim,
+            AfkExplore = CONFIG.AfkExplore,
+            AfkExploreDwell = CONFIG.AfkExploreDwell,
+            AfkExploreMinRarities = CONFIG.AfkExploreMinRarities,
         }))
     end)
 end
@@ -138,6 +144,25 @@ local function loadEspConfig()
     if type(data.AfkAutoPat) == "boolean" then CONFIG.AfkAutoPat = data.AfkAutoPat end
     if type(data.AfkAutoBond) == "boolean" then CONFIG.AfkAutoBond = data.AfkAutoBond end
     if type(data.AfkAutoClaim) == "boolean" then CONFIG.AfkAutoClaim = data.AfkAutoClaim end
+    if type(data.AfkExplore) == "boolean" then CONFIG.AfkExplore = data.AfkExplore end
+    if type(data.AfkExploreDwell) == "number" then
+        CONFIG.AfkExploreDwell = math.clamp(data.AfkExploreDwell, 2, 30)
+    end
+    if type(data.AfkExploreMinRarities) == "table" then
+        local set = {}
+        for id in pairs(data.AfkExploreMinRarities) do
+            if FALLBACK_INDEX[id] then set[id] = true end
+        end
+        CONFIG.AfkExploreMinRarities = set
+    elseif FALLBACK_INDEX[data.AfkExploreMinRarity] then
+        -- migrate the old single min-rarity setting to "that tier and above"
+        local minIdx = FALLBACK_INDEX[data.AfkExploreMinRarity]
+        local set = {}
+        for id, idx in pairs(FALLBACK_INDEX) do
+            if idx >= minIdx then set[id] = true end
+        end
+        CONFIG.AfkExploreMinRarities = set
+    end
 end
 
 loadEspConfig()
@@ -407,6 +432,14 @@ local function huntSetString()
     return #parts > 0 and table.concat(parts, "+") or "Any"
 end
 
+local function exploreMinString()
+    local parts = {}
+    for _, id in ipairs(RARITY_ORDER) do
+        if CONFIG.AfkExploreMinRarities and CONFIG.AfkExploreMinRarities[id] then table.insert(parts, id) end
+    end
+    return #parts > 0 and table.concat(parts, "+") or "Any"
+end
+
 local function collectEntries(includeBelowMin)
     local out = {}
 
@@ -475,6 +508,37 @@ local function rescan(includeBelowMin)
 end
 
 -- ============ TELEPORT ============ --
+-- Stepped movement instead of one cross-map pop: hops of TpHopDistance
+-- along a slight arc, so it reads as fast travel rather than a teleport.
+local function steppedMoveTo(char, root, hum, dest, lookPos)
+    -- CFrame.lookAt with eye == target produces a NaN CFrame (this once
+    -- flung a character to -FLT_MAX when explore's dest XZ equalled its look
+    -- XZ), so guarantee a non-degenerate facing direction first
+    local lookXZ = Vector3.new(lookPos.X, 0, lookPos.Z)
+    local destXZ = Vector3.new(dest.X, 0, dest.Z)
+    if (lookXZ - destXZ).Magnitude < 0.1 then
+        local fwd = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+        if fwd.Magnitude < 0.1 then fwd = Vector3.new(0, 0, -1) end
+        lookXZ = destXZ + fwd
+    end
+    local startPos = root.Position
+    local total = (dest - startPos).Magnitude
+    if total > 70 then
+        local hops = math.ceil(total / CONFIG.TpHopDistance)
+        for i = 1, hops do
+            if not Runtime.alive or player.Character ~= char or hum.Health <= 0 then
+                return false
+            end
+            local alpha = i / hops
+            local pos = startPos:Lerp(dest, alpha) + Vector3.new(0, math.sin(alpha * math.pi) * 4, 0)
+            root.CFrame = CFrame.lookAt(pos, Vector3.new(lookXZ.X, pos.Y, lookXZ.Z))
+            task.wait(CONFIG.TpHopInterval)
+        end
+    end
+    root.CFrame = CFrame.lookAt(dest, Vector3.new(lookXZ.X, dest.Y, lookXZ.Z))
+    return true
+end
+
 local function tpToEntry(entry)
     local char = player.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -492,23 +556,9 @@ local function tpToEntry(entry)
     away = Vector3.new(away.X, 0, away.Z)
     local dir = away.Magnitude > 0.1 and away.Unit or root.CFrame.LookVector
     local dest = target - dir * 7 + Vector3.new(0, 3.5, 0)
-    -- stepped movement instead of one cross-map pop: hops of TpHopDistance
-    -- along a slight arc, so it reads as fast travel rather than a teleport
-    local startPos = root.Position
-    local total = (dest - startPos).Magnitude
-    if total > 70 then
-        local hops = math.ceil(total / CONFIG.TpHopDistance)
-        for i = 1, hops do
-            if not Runtime.alive or player.Character ~= char or hum.Health <= 0 then
-                return false
-            end
-            local alpha = i / hops
-            local pos = startPos:Lerp(dest, alpha) + Vector3.new(0, math.sin(alpha * math.pi) * 4, 0)
-            root.CFrame = CFrame.lookAt(pos, Vector3.new(target.X, pos.Y, target.Z))
-            task.wait(CONFIG.TpHopInterval)
-        end
+    if not steppedMoveTo(char, root, hum, dest, target) then
+        return false
     end
-    root.CFrame = CFrame.lookAt(dest, Vector3.new(target.X, dest.Y, target.Z))
     print(string.format("[SunlitESP] TP -> %s (%s) %s", entry.kind,
         tostring(entry.info.id), tostring(entry.info.name or (entry.model and entry.model.Name) or "wild horse")))
     return true
@@ -965,7 +1015,7 @@ local afk = {
     chasePhase = nil, bondRound = nil, bondAt = 0, chosenKey = nil,
     targetEntry = nil, targetSince = 0, lastTpAt = 0, lastLassoAt = 0,
     lassoAttempts = 0, lassoEquipped = false, lastPatAt = 0, catchStartedAt = 0,
-    lastResult = nil,
+    lastResult = nil, exploreIdx = 0, exploreArrivedAt = 0,
 }
 local afkBlacklist = {}
 
@@ -1102,7 +1152,7 @@ local function sendBondChoice(choice)
     return ok
 end
 
-local function pickAfkTarget(root)
+local function pickAfkTargetRaw(root)
     local all = collectEntries(true)
     local now = os.clock()
     local best, bestDist = nil, math.huge
@@ -1133,6 +1183,20 @@ local function pickAfkTarget(root)
         if best then return best end
     end
     for _, e in ipairs(all) do consider(e) end
+    return best
+end
+
+-- Explore validation: in Highest mode a below-minimum best horse is not
+-- worth settling for, so report no target and let exploration move on.
+local function pickAfkTarget(root)
+    local best = pickAfkTargetRaw(root)
+    if best and CONFIG.AfkExplore and CONFIG.AfkTargetMode == "highest"
+        and not (CONFIG.AfkHuntRarities and next(CONFIG.AfkHuntRarities)) then
+        local minSet = CONFIG.AfkExploreMinRarities
+        if minSet and next(minSet) and not minSet[best.info.id] then
+            return nil
+        end
+    end
     return best
 end
 
@@ -1187,6 +1251,62 @@ local function tryAutoClaim()
     claimFrame, claimSeenAt = nil, 0
 end
 
+-- ============ AFK EXPLORE ============ --
+-- Streaming only replicates horses near you, so when no qualifying horse is
+-- loaded the AFK loop physically visits minimap zones: stepped-move to the
+-- next zone, dwell at least AfkExploreDwell seconds while the area streams
+-- in (pickAfkTarget re-validates every tick, so a qualifying spawn mid-dwell
+-- is caught immediately), then move on.
+local afkZones = nil
+
+local function getAfkZones()
+    if afkZones then return afkZones end
+    afkZones = {}
+    local folder = ReplicatedStorage:FindFirstChild("MinimapZones")
+    if folder then
+        for _, c in ipairs(folder:GetChildren()) do
+            local ok, v = pcall(function() return c.Value end)
+            if ok and typeof(v) == "CFrame" then
+                table.insert(afkZones, {name = c.Name, pos = v.Position})
+            end
+        end
+    end
+    return afkZones
+end
+
+local function exploreStep(char, root, hum, now)
+    if not CONFIG.AfkExplore then return end
+    local zones = getAfkZones()
+    if #zones == 0 then return end
+    if afk.exploreIdx == 0 then
+        local bestIdx, bestDist = nil, math.huge
+        for i, z in ipairs(zones) do
+            local d = (z.pos - root.Position).Magnitude
+            if d > 150 and d < bestDist then
+                bestIdx, bestDist = i, d
+            end
+        end
+        if not bestIdx then bestIdx = 1 end
+        afk.exploreIdx = bestIdx
+        local z = zones[bestIdx]
+        print(string.format("[SunlitESP] AFK exploring -> %s (%.0f studs)", z.name, bestDist))
+        -- zone markers sit near y=2 regardless of terrain; raycast down so
+        -- the destination root height stands on the actual ground there
+        local destY = z.pos.Y + 4
+        local okRay, hit = pcall(function()
+            return workspace:Raycast(Vector3.new(z.pos.X, z.pos.Y + 120, z.pos.Z), Vector3.new(0, -240, 0))
+        end)
+        if okRay and hit then destY = hit.Position.Y + 3.5 end
+        local dest = Vector3.new(z.pos.X, destY, z.pos.Z)
+        steppedMoveTo(char, root, hum, dest, z.pos)
+        afk.exploreArrivedAt = os.clock()
+        return
+    end
+    if (now - afk.exploreArrivedAt) >= CONFIG.AfkExploreDwell then
+        afk.exploreIdx = 0
+    end
+end
+
 local function afkStep()
     tryAutoClaim()
     if not CONFIG.AfkEnabled then return end
@@ -1234,10 +1354,14 @@ local function afkStep()
 
     if not afk.targetEntry or not afk.targetEntry.model or not afk.targetEntry.model.Parent then
         afk.targetEntry = pickAfkTarget(root)
+        if not afk.targetEntry then
+            exploreStep(char, root, hum, now)
+            return
+        end
         afk.targetSince = now
         afk.lassoEquipped = false
         afk.lassoAttempts = 0
-        if not afk.targetEntry then return end
+        afk.exploreIdx = 0
         print(string.format("[SunlitESP] AFK target: %s %s/%s dist=%.0f",
             tostring(afk.targetEntry.info.id), tostring(afk.targetEntry.info.breed),
             tostring(afk.targetEntry.info.coat), afk.targetEntry._dist or -1))
@@ -1426,6 +1550,17 @@ local API = {
         print("[SunlitESP] AFK hunt rarities: " .. huntSetString())
         return true
     end,
+    setExploreMinRarities = function(list)
+        if type(list) ~= "table" then return false end
+        local set = {}
+        for _, id in ipairs(list) do
+            if FALLBACK_INDEX[id] then set[id] = true end
+        end
+        CONFIG.AfkExploreMinRarities = set
+        saveEspConfig()
+        print("[SunlitESP] AFK explore min rarities: " .. exploreMinString())
+        return true
+    end,
     setHuntRarity = function(id)
         if id == "Any" then return getgenv().SunlitESP.setHuntRarities({}) end
         if not FALLBACK_INDEX[id] then return false end
@@ -1438,8 +1573,8 @@ local API = {
             elseif e.kind == "owned" then owned = owned + 1
             else other = other + 1 end
         end
-        return string.format("enabled=%s tracked wild=%d owned=%d other=%d rarities=%s hunt=%s autoTp=%s",
-            tostring(CONFIG.Enabled), wild, owned, other, raritySetString(), huntSetString(), tostring(CONFIG.AutoTpMode))
+        return string.format("enabled=%s tracked wild=%d owned=%d other=%d rarities=%s hunt=%s exploreMin=%s autoTp=%s",
+            tostring(CONFIG.Enabled), wild, owned, other, raritySetString(), huntSetString(), exploreMinString(), tostring(CONFIG.AutoTpMode))
     end,
 }
 
@@ -1682,6 +1817,63 @@ local function buildGui()
         Value = CONFIG.AfkAutoClaim,
         Callback = function(state)
             CONFIG.AfkAutoClaim = state
+            saveEspConfig()
+        end,
+    })
+
+    afkTab:Toggle({
+        Title = "Explore Map (AFK)",
+        Desc = "When no qualifying horse is loaded, visits zones so they render and get scanned",
+        Value = CONFIG.AfkExplore,
+        Callback = function(state)
+            CONFIG.AfkExplore = state
+            if not state then afk.exploreIdx = 0 end
+            saveEspConfig()
+        end,
+    })
+
+    local suppressExploreInit = true
+    local exploreDropdown = afkTab:Dropdown({
+        Title = "Explore Min Rarities",
+        Desc = "In Highest mode, keep exploring until any ticked tier is around (none ticked = any)",
+        Values = {"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Divine", "Secret", "Luminous", "Event", "Exclusive", "Developer"},
+        Multi = true,
+        AllowNone = true,
+        Callback = function(selected)
+            if suppressExploreInit then return end
+            local set = {}
+            if type(selected) == "table" then
+                for k, v in pairs(selected) do
+                    if type(v) == "string" then
+                        set[v] = true
+                    elseif type(k) == "string" and v then
+                        set[k] = true
+                    end
+                end
+            elseif type(selected) == "string" then
+                set[selected] = true
+            end
+            CONFIG.AfkExploreMinRarities = set
+            saveEspConfig()
+            print("[SunlitESP] AFK explore min rarities: " .. exploreMinString())
+        end,
+    })
+    local exploreDefaults = {}
+    for _, id in ipairs(RARITY_ORDER) do
+        if CONFIG.AfkExploreMinRarities and CONFIG.AfkExploreMinRarities[id] then
+            table.insert(exploreDefaults, id)
+        end
+    end
+    pcall(function() exploreDropdown:Select(exploreDefaults) end)
+    suppressExploreInit = false
+
+    afkTab:Slider({
+        Title = "Explore Dwell (sec)",
+        Desc = "Minimum stay per zone before moving on",
+        Value = {Min = 2, Max = 30, Default = CONFIG.AfkExploreDwell},
+        Step = 1,
+        Callback = function(value)
+            CONFIG.AfkExploreDwell = value
             saveEspConfig()
         end,
     })
