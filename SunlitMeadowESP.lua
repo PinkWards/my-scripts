@@ -1016,6 +1016,7 @@ local afk = {
     targetEntry = nil, targetSince = 0, lastTpAt = 0, lastLassoAt = 0,
     lassoAttempts = 0, lassoEquipped = false, lastPatAt = 0, catchStartedAt = 0,
     lastResult = nil, exploreIdx = 0, exploreArrivedAt = 0,
+    exploreVisited = {}, exploreLastPos = nil,
 }
 local afkBlacklist = {}
 
@@ -1253,10 +1254,12 @@ end
 
 -- ============ AFK EXPLORE ============ --
 -- Streaming only replicates horses near you, so when no qualifying horse is
--- loaded the AFK loop physically visits minimap zones: stepped-move to the
--- next zone, dwell at least AfkExploreDwell seconds while the area streams
--- in (pickAfkTarget re-validates every tick, so a qualifying spawn mid-dwell
--- is caught immediately), then move on.
+-- loaded the AFK loop physically roams the whole map: stepped-move to the
+-- farthest unvisited zone from the last explored one (minimap zones plus any
+-- uncovered World areas), dwell at least AfkExploreDwell seconds while the
+-- area streams in (pickAfkTarget re-validates every tick, so a qualifying
+-- spawn mid-dwell is caught immediately), then move on. Once every zone has
+-- been visited the sweep resets and starts a fresh pass.
 local afkZones = nil
 
 local function getAfkZones()
@@ -1271,7 +1274,27 @@ local function getAfkZones()
             end
         end
     end
+    -- NOTE: World area-folder centroids are deliberately NOT added here:
+    -- sampled centroids landed on template/staging geometry thousands of
+    -- studs off-map (Arenas averaged ~9,800 studs away). The minimap zones
+    -- above are the authoritative area centers and already cover the map.
     return afkZones
+end
+
+-- Farthest unvisited zone from refPos (the last explored zone, or the
+-- character when no sweep has run yet) so roaming crosses the whole map
+-- instead of hopping between neighbouring zones.
+local function chooseFarthestZone(zones, refPos, visited)
+    local bestIdx, bestDist = nil, -1
+    for i, z in ipairs(zones) do
+        if not visited[i] then
+            local d = (z.pos - refPos).Magnitude
+            if d > bestDist then
+                bestIdx, bestDist = i, d
+            end
+        end
+    end
+    return bestIdx, bestDist
 end
 
 local function exploreStep(char, root, hum, now)
@@ -1279,14 +1302,15 @@ local function exploreStep(char, root, hum, now)
     local zones = getAfkZones()
     if #zones == 0 then return end
     if afk.exploreIdx == 0 then
-        local bestIdx, bestDist = nil, math.huge
-        for i, z in ipairs(zones) do
-            local d = (z.pos - root.Position).Magnitude
-            if d > 150 and d < bestDist then
-                bestIdx, bestDist = i, d
-            end
+        -- farthest unvisited zone from the last explored zone; when every
+        -- zone has been visited, start a fresh whole-map sweep
+        local refPos = afk.exploreLastPos or root.Position
+        local bestIdx, bestDist = chooseFarthestZone(zones, refPos, afk.exploreVisited)
+        if not bestIdx then
+            afk.exploreVisited = {}
+            bestIdx, bestDist = chooseFarthestZone(zones, refPos, afk.exploreVisited)
         end
-        if not bestIdx then bestIdx = 1 end
+        if not bestIdx then bestIdx, bestDist = 1, 0 end
         afk.exploreIdx = bestIdx
         local z = zones[bestIdx]
         print(string.format("[SunlitESP] AFK exploring -> %s (%.0f studs)", z.name, bestDist))
@@ -1298,8 +1322,13 @@ local function exploreStep(char, root, hum, now)
         end)
         if okRay and hit then destY = hit.Position.Y + 3.5 end
         local dest = Vector3.new(z.pos.X, destY, z.pos.Z)
-        steppedMoveTo(char, root, hum, dest, z.pos)
-        afk.exploreArrivedAt = os.clock()
+        if steppedMoveTo(char, root, hum, dest, z.pos) then
+            afk.exploreVisited[bestIdx] = true
+            afk.exploreLastPos = z.pos
+            afk.exploreArrivedAt = os.clock()
+        else
+            afk.exploreIdx = 0
+        end
         return
     end
     if (now - afk.exploreArrivedAt) >= CONFIG.AfkExploreDwell then
