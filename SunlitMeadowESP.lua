@@ -25,6 +25,7 @@ local CONFIG = {
     AfkAutoClaim = true,       -- dismiss the Tamed reveal card (mount is already owned on catch)
     AfkExplore = true,         -- when no target is streamed in, TP-walk zone to zone to render/find horses
     AfkExploreDwell = 8,       -- seconds minimum stay per zone before moving on
+    AfkExploreCooldown = 60,   -- seconds a visited zone stays out of the pick pool
     AfkExploreMinRarities = {Epic = true, Legendary = true, Mythic = true, Divine = true, Secret = true, Luminous = true, Event = true, Exclusive = true, Developer = true}, -- Highest mode: keep exploring until one of these tiers is around (empty = any)
     LassoFollowDist = 14,      -- studs to hold from the horse while it runs (snap range is 28)
     LassoFollowPatDist = 4,    -- studs from the pat prompt point when it stops/winded (prompt actually appears)
@@ -99,6 +100,7 @@ local function saveEspConfig()
             AfkAutoClaim = CONFIG.AfkAutoClaim,
             AfkExplore = CONFIG.AfkExplore,
             AfkExploreDwell = CONFIG.AfkExploreDwell,
+            AfkExploreCooldown = CONFIG.AfkExploreCooldown,
             AfkExploreMinRarities = CONFIG.AfkExploreMinRarities,
         }))
     end)
@@ -147,6 +149,9 @@ local function loadEspConfig()
     if type(data.AfkExplore) == "boolean" then CONFIG.AfkExplore = data.AfkExplore end
     if type(data.AfkExploreDwell) == "number" then
         CONFIG.AfkExploreDwell = math.clamp(data.AfkExploreDwell, 2, 30)
+    end
+    if type(data.AfkExploreCooldown) == "number" then
+        CONFIG.AfkExploreCooldown = math.clamp(data.AfkExploreCooldown, 5, 300)
     end
     if type(data.AfkExploreMinRarities) == "table" then
         local set = {}
@@ -525,12 +530,26 @@ local function steppedMoveTo(char, root, hum, dest, lookPos)
     local total = (dest - startPos).Magnitude
     if total > 70 then
         local hops = math.ceil(total / CONFIG.TpHopDistance)
+        local rayParams = RaycastParams.new()
+        rayParams.FilterType = Enum.RaycastFilterType.Exclude
+        rayParams.FilterDescendantsInstances = {char}
+        local arcHeight = math.min(30, 6 + total * 0.01)
         for i = 1, hops do
             if not Runtime.alive or player.Character ~= char or hum.Health <= 0 then
                 return false
             end
             local alpha = i / hops
-            local pos = startPos:Lerp(dest, alpha) + Vector3.new(0, math.sin(alpha * math.pi) * 4, 0)
+            local pos = startPos:Lerp(dest, alpha) + Vector3.new(0, math.sin(alpha * math.pi) * arcHeight, 0)
+            -- ride the terrain where it rises above the path line; over gaps
+            -- (no hit) keep the arc height so we fly across instead of dipping in
+            local okHit, hit = pcall(function()
+                return workspace:Raycast(
+                    Vector3.new(pos.X, math.max(pos.Y, dest.Y) + 60, pos.Z),
+                    Vector3.new(0, -180, 0), rayParams)
+            end)
+            if okHit and hit and hit.Position.Y + 3.5 > pos.Y then
+                pos = Vector3.new(pos.X, hit.Position.Y + 3.5, pos.Z)
+            end
             root.CFrame = CFrame.lookAt(pos, Vector3.new(lookXZ.X, pos.Y, lookXZ.Z))
             task.wait(CONFIG.TpHopInterval)
         end
@@ -841,6 +860,35 @@ trackConn(RunService.RenderStepped:Connect(function(dt)
     end
 end))
 
+-- Void rescue: remember recent grounded positions; if the character ever
+-- ends up far below the terrain (bad hop over a gap), put it back on the
+-- last safe ground instead of falling forever.
+local lastSafePos = nil
+
+trackConn(RunService.Heartbeat:Connect(function()
+    if not Runtime.alive then return end
+    local char = player.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health <= 0 then return end
+    local p = root.Position
+    if p.X ~= p.X or p.Y ~= p.Y or p.Z ~= p.Z or p.Y < -50 then
+        local rescue = lastSafePos or Vector3.new(-18, 30, 4)
+        pcall(function()
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+            root.CFrame = CFrame.lookAt(rescue, rescue + Vector3.new(0, 0, -1))
+        end)
+        warn("[SunlitESP] void rescue -> last safe ground")
+        return
+    end
+    if hum.FloorMaterial ~= Enum.Material.Air then
+        if not lastSafePos or (p - lastSafePos).Magnitude > 15 then
+            lastSafePos = p
+        end
+    end
+end))
+
 trackConn(RunService.RenderStepped:Connect(function()
     if not Runtime.alive then return end
     local camera = workspace.CurrentCamera
@@ -1016,7 +1064,7 @@ local afk = {
     targetEntry = nil, targetSince = 0, lastTpAt = 0, lastLassoAt = 0,
     lassoAttempts = 0, lassoEquipped = false, lastPatAt = 0, catchStartedAt = 0,
     lastResult = nil, exploreIdx = 0, exploreArrivedAt = 0,
-    exploreVisited = {}, exploreLastPos = nil,
+    exploreVisited = {}, exploreLastPos = nil, exploreCooldownUntil = {},
 }
 local afkBlacklist = {}
 
@@ -1284,10 +1332,11 @@ end
 -- Farthest unvisited zone from refPos (the last explored zone, or the
 -- character when no sweep has run yet) so roaming crosses the whole map
 -- instead of hopping between neighbouring zones.
-local function chooseFarthestZone(zones, refPos, visited)
+local function chooseFarthestZone(zones, refPos, visited, cooldowns, now)
     local bestIdx, bestDist = nil, -1
     for i, z in ipairs(zones) do
-        if not visited[i] then
+        local cooling = cooldowns and cooldowns[i] and cooldowns[i] > now
+        if not visited[i] and not cooling then
             local d = (z.pos - refPos).Magnitude
             if d > bestDist then
                 bestIdx, bestDist = i, d
@@ -1305,10 +1354,15 @@ local function exploreStep(char, root, hum, now)
         -- farthest unvisited zone from the last explored zone; when every
         -- zone has been visited, start a fresh whole-map sweep
         local refPos = afk.exploreLastPos or root.Position
-        local bestIdx, bestDist = chooseFarthestZone(zones, refPos, afk.exploreVisited)
+        local bestIdx, bestDist = chooseFarthestZone(zones, refPos, afk.exploreVisited, afk.exploreCooldownUntil, now)
         if not bestIdx then
+            -- whole sweep visited (or everything is cooling down): reset the
+            -- sweep, then ignore cooldowns only if still nothing is eligible
             afk.exploreVisited = {}
-            bestIdx, bestDist = chooseFarthestZone(zones, refPos, afk.exploreVisited)
+            bestIdx, bestDist = chooseFarthestZone(zones, refPos, afk.exploreVisited, afk.exploreCooldownUntil, now)
+        end
+        if not bestIdx then
+            bestIdx, bestDist = chooseFarthestZone(zones, refPos, {}, {})
         end
         if not bestIdx then bestIdx, bestDist = 1, 0 end
         afk.exploreIdx = bestIdx
@@ -1321,9 +1375,19 @@ local function exploreStep(char, root, hum, now)
             return workspace:Raycast(Vector3.new(z.pos.X, z.pos.Y + 120, z.pos.Z), Vector3.new(0, -240, 0))
         end)
         if okRay and hit then destY = hit.Position.Y + 3.5 end
+        if not (okRay and hit) then
+            -- no ground under this zone marker: skip it this sweep instead
+            -- of hopping out over the void
+            print(string.format("[SunlitESP] AFK explore skipping %s (no ground)", z.name))
+            afk.exploreVisited[bestIdx] = true
+            afk.exploreCooldownUntil[bestIdx] = now + 120
+            afk.exploreIdx = 0
+            return
+        end
         local dest = Vector3.new(z.pos.X, destY, z.pos.Z)
         if steppedMoveTo(char, root, hum, dest, z.pos) then
             afk.exploreVisited[bestIdx] = true
+            afk.exploreCooldownUntil[bestIdx] = os.clock() + CONFIG.AfkExploreCooldown
             afk.exploreLastPos = z.pos
             afk.exploreArrivedAt = os.clock()
         else
@@ -1895,6 +1959,17 @@ local function buildGui()
     end
     pcall(function() exploreDropdown:Select(exploreDefaults) end)
     suppressExploreInit = false
+
+    afkTab:Slider({
+        Title = "Explore Cooldown (sec)",
+        Desc = "Seconds a visited zone stays out of the pick pool",
+        Value = {Min = 5, Max = 300, Default = CONFIG.AfkExploreCooldown},
+        Step = 5,
+        Callback = function(value)
+            CONFIG.AfkExploreCooldown = value
+            saveEspConfig()
+        end,
+    })
 
     afkTab:Slider({
         Title = "Explore Dwell (sec)",
