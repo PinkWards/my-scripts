@@ -822,6 +822,11 @@ end
 
 -- Runs the restore on its own thread and waits out any manual apply already in
 -- flight, instead of stacking a second freeze pass on top of it.
+-- restoredOnce/lastReapply* stop the execute-time restore (INIT) and the
+-- character handler from applying the same saved state twice to the same body.
+local restoredOnce = false
+local lastReapplyChar, lastReapplyAt = nil, -10
+
 local function queueReapplySavedAnimations(force, rebuild)
     spawnTask(function()
         local allowed = force or State.config.AutoReapplyEnabled
@@ -830,13 +835,20 @@ local function queueReapplySavedAnimations(force, rebuild)
             task.wait(0.1)
         end
         if allowed then
+            if not rebuild and player.Character == lastReapplyChar and (os.clock() - lastReapplyAt) < 5 then
+                return
+            end
             -- mode switches rebuild from stock first, so slots belonging to a
             -- now-paused layer fall back instead of lingering from before
             if rebuild then
                 captureOriginalAnims()
                 pcall(revertAllSlotsWithFreeze)
             end
-            reapplySavedAnimations()
+            if reapplySavedAnimations() then
+                restoredOnce = true
+                lastReapplyChar = player.Character
+                lastReapplyAt = os.clock()
+            end
         end
     end)
 end
@@ -2022,10 +2034,10 @@ local function onCharacterAdded(char)
     -- spawned before INIT loads the saved config / last animation, so reading
     -- the defaults here used to skip the restore for that first character.
     task.wait(1)
-    if State.config.AutoReapplyEnabled then
-        -- both saved sources come back after death/reset: the Animation-tab
-        -- pick and the custom slots (see reapplySavedAnimations)
-        queueReapplySavedAnimations()
+    if State.config.AutoReapplyEnabled or not restoredOnce then
+        -- respawn restore (RE on), plus the execute-before-spawn case: if the
+        -- INIT restore found no character yet, this spawn is its first chance
+        queueReapplySavedAnimations(not State.config.AutoReapplyEnabled)
     end
 
     task.wait(0.6)
@@ -2070,12 +2082,14 @@ spawnTask(function()
         end
     end
 
-    if State.config.AutoReapplyEnabled then
-        -- keep the switch state only; reapply happens on respawn
-    end
-
     rebuildFavLookup()
     loadLastAnim()
+
+    -- Execute-time restore: put back the last-used pack/custom/mode now that
+    -- config and the saved pack are loaded, instead of relying on the initial
+    -- character handler racing this INIT. RE still governs later respawns.
+    print("[PinkEmotes] restoring last-used animations (mode=" .. tostring(State.config.ActiveAnimMode) .. ")")
+    queueReapplySavedAnimations(true)
     fetchEmotes()
     fetchAnims()
     refreshCustomLabels()
