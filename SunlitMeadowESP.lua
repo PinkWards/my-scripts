@@ -88,8 +88,68 @@ local function rarityColorOf(id, hex)
     return Color3.new(1, 1, 1)
 end
 
+-- Allele name canonicalization: the genetics tables register display names
+-- ("Red Dun", "Liver Chestnut", "Primitive Marks", "Bald Face") while wild
+-- model attributes use CamelCase/variant forms ("RedDun", "Primitive_1",
+-- "BaldFace_2"). Map attribute values to the registered def.id by normalized
+-- comparison (exact normalized, then shortest affix match), built once from
+-- Config.Species.Horse.genes (+ Eyes.colours).
+local canonicalByCategory = nil
+
+local function normAlleleName(s)
+    return s:lower():gsub("[%s%-_]+", ""):gsub("%d+$", "")
+end
+
+local function buildCanonical()
+    canonicalByCategory = {}
+    local spec = GameConfig and GameConfig.Species and GameConfig.Species.Horse
+    if not spec or type(spec.genes) ~= "table" then return end
+    for cat, entry in pairs(spec.genes) do
+        if type(entry) == "table" and type(entry.alleles) == "table" then
+            local map = {}
+            for _, def in pairs(entry.alleles) do
+                if type(def) == "table" and type(def.id) == "string" then
+                    map[normAlleleName(def.id)] = def.id
+                end
+            end
+            canonicalByCategory[cat] = map
+        end
+    end
+    if type(GameConfig.Eyes) == "table" and type(GameConfig.Eyes.colours) == "table" then
+        local map = {}
+        for _, def in pairs(GameConfig.Eyes.colours) do
+            if type(def) == "table" and type(def.id) == "string" then
+                map[normAlleleName(def.id)] = def.id
+            end
+        end
+        canonicalByCategory.Eyes = map
+    end
+end
+
+local function canonicalAllele(cat, v)
+    if type(v) ~= "string" then return v end
+    if not canonicalByCategory then buildCanonical() end
+    local map = canonicalByCategory and canonicalByCategory[cat]
+    if not map then return v end
+    local key = normAlleleName(v)
+    if map[key] then return map[key] end
+    local matches = {}
+    for k, defId in pairs(map) do
+        if k:sub(1, #key) == key or key:sub(1, #k) == k then
+            table.insert(matches, {k = k, id = defId})
+        end
+    end
+    if #matches > 0 then
+        table.sort(matches, function(a, b) return #a.k < #b.k end)
+        return matches[1].id
+    end
+    return v
+end
+
 -- Build the mount-data shape Shared.Genetics expects from a world model's
 -- flattened attributes (Genetics.rarity reads species + dominant gene alleles).
+-- Appaloosa attributes are White-category alleles in genetics (Blanket,
+-- Snowflake, Pinto...), so they feed the White slot in the canonical build.
 local function classifyFromAttributes(at)
     local info = {
         id = "Common",
@@ -98,35 +158,33 @@ local function classifyFromAttributes(at)
         pattern = at.Pattern or at.Appaloosa,
     }
     if Genetics then
-        -- Wild attributes flatten the gene categories (incl. White/Shade, which
-        -- carry real rarity weight), and allele names are sometimes registered
-        -- stripped (White attr "Lacing_3" = genetics allele "Lacing") while
-        -- others are registered raw ("Primitive_1"). Try both forms and keep
-        -- the higher verdict so no category is silently dropped.
-        local function buildCand(strip)
-            local function allele(v, fallback)
+        local function buildCand(mode)
+            local function allele(cat, v, fallback)
                 if v == nil then return fallback end
-                if strip and type(v) == "string" then
+                if mode == "canon" then return canonicalAllele(cat, v) end
+                if mode == "strip" and type(v) == "string" then
                     return (v:gsub("_%d+$", ""))
                 end
                 return v
             end
+            local patternSrc = (mode == "canon") and at.Pattern or (at.Pattern or at.Appaloosa)
+            local whiteSrc = (mode == "canon") and (at.White or at.Appaloosa) or at.White
             return {
                 species = "Horse",
                 breed = at.Breed,
-                eyes = at.Eyes,
+                eyes = allele("Eyes", at.Eyes, at.Eyes),
                 genes = {
-                    Base = {at.Coat},
-                    Pattern = {allele(at.Pattern or at.Appaloosa, "None")},
-                    Marking = {allele(at.Markings, "None")},
-                    Shade = {allele(at.Shade, "None")},
-                    White = {allele(at.White, "None")},
+                    Base = {allele("Base", at.Coat, "None")},
+                    Pattern = {allele("Pattern", patternSrc, "None")},
+                    Marking = {allele("Marking", at.Markings, "None")},
+                    Shade = {allele("Shade", at.Shade, "None")},
+                    White = {allele("White", whiteSrc, "None")},
                 },
             }
         end
         local bestIndex, flags = 1, {}
-        for _, strip in ipairs({false, true}) do
-            local cand = buildCand(strip)
+        for _, mode in ipairs({"canon", "raw", "strip"}) do
+            local cand = buildCand(mode)
             local ok, r = pcall(function() return Genetics.rarity(cand) end)
             if ok and type(r) == "table" and r.id then
                 local idx = rarityIndexOf(r.id)
@@ -139,6 +197,15 @@ local function classifyFromAttributes(at)
             for _, fn in ipairs({"isLuminous", "isSecretCoat", "isChimera", "isAlbino"}) do
                 local okF, v = pcall(function() return Genetics[fn](cand) end)
                 if okF and v == true then flags[fn] = true end
+            end
+        end
+        -- MountVisuals writes a literal Albino attribute on the model; the
+        -- game guarantees albinos are at least Mythic regardless of score
+        if at.Albino == true then
+            flags.isAlbino = true
+            if bestIndex < 6 then
+                info.id = "Mythic"
+                bestIndex = 6
             end
         end
         if flags.isLuminous and rarityIndexOf(info.id) < 9 then
