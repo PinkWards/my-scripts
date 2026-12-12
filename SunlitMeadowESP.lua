@@ -25,6 +25,7 @@ local CONFIG = {
     ShowTracers = true,        -- lines from bottom-center of screen to each horse
     WholeMapStream = true,     -- preload minimap zones so wilds show from anywhere
     StreamingRadius = 1024,    -- client StreamingTargetRadius while ESP runs (restored on unload)
+    StreamRequestTimeout = 3,  -- seconds cap per zone preload request (keeps the sweep cycling)
     ShowOwned = false,         -- wild unowned horses only: owned/other mounts excluded
     ShowOtherMounts = false,
     ScanInterval = 0.5,        -- seconds between world rescans (wilds rotate/spawn)
@@ -1092,10 +1093,13 @@ trackConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 end))
 
 -- Whole-map visibility: a dedicated thread continuously preloads minimap
--- zones round-robin so wild horses anywhere stream in within seconds and
--- the ESP can show them from anywhere on the map.
+-- zones (nearest first each cycle, per-request timeout capped so one slow
+-- zone can't stall the sweep) so wild horses anywhere stream in and the ESP
+-- can show them from anywhere on the map. Server streaming is the hard
+-- limit: radius raises past ~1024 had no effect in testing, so coverage
+-- comes from cycling request foci across all zones faster than they unload.
 Runtime.streamThread = task.spawn(function()
-    local zones, idx = nil, 1
+    local zones = nil
     while Runtime.alive do
         if CONFIG.WholeMapStream then
             if not zones then
@@ -1111,11 +1115,25 @@ Runtime.streamThread = task.spawn(function()
                 end
             end
             if zones and #zones > 0 then
-                pcall(function() return player:RequestStreamAroundAsync(zones[idx]) end)
-                idx = (idx % #zones) + 1
+                local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+                if root then
+                    table.sort(zones, function(a, b)
+                        return (a - root.Position).Magnitude < (b - root.Position).Magnitude
+                    end)
+                end
+                for _, pos in ipairs(zones) do
+                    if not Runtime.alive or not CONFIG.WholeMapStream then break end
+                    local okReq = pcall(function()
+                        return player:RequestStreamAroundAsync(pos, CONFIG.StreamRequestTimeout)
+                    end)
+                    if not okReq then
+                        pcall(function() return player:RequestStreamAroundAsync(pos) end)
+                    end
+                    task.wait(0.02)
+                end
             end
         end
-        task.wait(0.05)
+        task.wait(0.1)
     end
 end)
 
