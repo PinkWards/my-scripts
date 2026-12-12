@@ -16,6 +16,10 @@ local CONFIG = {
     AutoTpNeedsPrivacy = true, -- auto-TP waits while players are near you or the target
     TpHopDistance = 60,        -- studs per hop (fast stepped movement, not a pop)
     TpHopInterval = 0.05,      -- seconds between hops
+    AutoLassoFollow = true,    -- chase your lassoed horse automatically (ChaseTarget highlight)
+    LassoFollowDist = 14,      -- studs to hold from the horse while it runs (snap range is 28)
+    LassoFollowPatDist = 6,    -- studs to close to when it stops/winded (pat prompt range)
+    LassoFollowSpeed = 240,    -- studs/s stepped chase speed
     ShowWild = true,
     ShowTracers = true,        -- lines from bottom-center of screen to each horse
     WholeMapStream = true,     -- preload minimap zones so wilds show from anywhere
@@ -443,6 +447,94 @@ local function edgeIndicator(camera, targetPos)
     return pos, arrow
 end
 
+-- ============ AUTO LASSO FOLLOW ============ --
+-- The game marks the lassoed horse with a Highlight named "ChaseTarget" for
+-- the whole chase/winded/patting phase (removed again at bond). While that
+-- highlight exists on a wild horse, glide after it at follow distance so the
+-- server-side rope distance stays well inside the snap range (28 studs).
+local followState = {target = nil, lastPos = nil, lastAt = 0, vel = Vector3.zero, lastSearchAt = 0}
+
+local function findLassoTarget()
+    local wild = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("WildMounts")
+    if not wild then return nil end
+    for _, model in ipairs(wild:GetChildren()) do
+        if model:IsA("Model") and model:FindFirstChild("ChaseTarget", true) then
+            return model
+        end
+    end
+    return nil
+end
+
+trackConn(RunService.RenderStepped:Connect(function(dt)
+    if not Runtime.alive or not CONFIG.AutoLassoFollow then return end
+    dt = math.clamp(dt or 0.016, 0, 0.1)
+
+    local char = player.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health <= 0 or hum.Sit then
+        followState.target = nil
+        followState.lastPos = nil
+        followState.vel = Vector3.zero
+        return
+    end
+
+    local now = os.clock()
+    if followState.target and not followState.target.Parent then
+        followState.target = nil
+        followState.lastPos = nil
+    end
+    if not followState.target then
+        if (now - followState.lastSearchAt) < 0.25 then return end
+        followState.lastSearchAt = now
+        followState.target = findLassoTarget()
+        if not followState.target then return end
+    end
+
+    local ok, pivot = pcall(function() return followState.target:GetPivot() end)
+    if not ok or not pivot then
+        followState.target = nil
+        return
+    end
+    local pos = pivot.Position
+    if followState.lastPos and dt > 0 then
+        local instVel = (pos - followState.lastPos) / dt
+        if instVel.Magnitude < 1000 then
+            followState.vel = followState.vel:Lerp(instVel, 0.35)
+        end
+    end
+    followState.lastPos = pos
+    followState.lastAt = now
+
+    local vel = followState.vel
+    local velH = Vector3.new(vel.X, 0, vel.Z)
+    local running = velH.Magnitude > 4
+    local holdDist = running and CONFIG.LassoFollowDist or CONFIG.LassoFollowPatDist
+    local dest
+    if running then
+        dest = pos - velH.Unit * holdDist
+    else
+        local away = root.Position - pos
+        away = Vector3.new(away.X, 0, away.Z)
+        local dir = away.Magnitude > 0.1 and away.Unit or root.CFrame.LookVector
+        dest = pos + dir * holdDist
+    end
+    -- lead the horse by roughly the time it takes us to reach the point
+    local estDist = (Vector3.new(dest.X, 0, dest.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
+    local lead = math.clamp(estDist / CONFIG.LassoFollowSpeed, 0, 0.6)
+    dest = dest + vel * lead
+    dest = Vector3.new(dest.X, pos.Y + 3.5, dest.Z)
+
+    local toDest = dest - root.Position
+    local dist = toDest.Magnitude
+    if dist > 2 then
+        local step = math.min(dist, CONFIG.LassoFollowSpeed * dt)
+        root.CFrame = CFrame.lookAt(
+            root.Position + toDest.Unit * step,
+            Vector3.new(pos.X, root.Position.Y, pos.Z))
+    end
+end))
+
 trackConn(RunService.RenderStepped:Connect(function()
     if not Runtime.alive then return end
     local camera = workspace.CurrentCamera
@@ -804,6 +896,15 @@ local function buildGui()
         Value = CONFIG.WholeMapStream,
         Callback = function(state)
             CONFIG.WholeMapStream = state
+        end,
+    })
+
+    tab:Toggle({
+        Title = "Auto Lasso Follow",
+        Desc = "Chases the horse you lasso so the rope never snaps",
+        Value = CONFIG.AutoLassoFollow,
+        Callback = function(state)
+            CONFIG.AutoLassoFollow = state
         end,
     })
 
