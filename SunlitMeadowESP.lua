@@ -1,18 +1,18 @@
--- Sunlit Meadow Stables: horse ESP + teleport.
+-- Sunlit Meadow Stables: horse ESP + teleport with a WindUI mini GUI.
 -- Wild horses (Workspace.World.WildMounts) and equipped mounts (models with a
 -- MountId attribute under player characters) are labelled with the game's own
 -- rarity classification (Shared.Genetics.rarity) and rarity colour.
--- Keys: F6 ESP on/off | F7 TP nearest qualifying horse | F8 TP best horse.
+-- GUI controls: ESP toggle, min rarity, auto-TP mode, TP + list buttons.
 -- Console: getgenv().SunlitESP.list() / .tpNearest() / .tpBest() / .stats()
 
 local CONFIG = {
     Enabled = true,
-    ToggleKey = Enum.KeyCode.F6,
-    TpNearestKey = Enum.KeyCode.F7,
-    TpBestKey = Enum.KeyCode.F8,
 
     MinRarity = "Mythic",      -- wild/other horses below this index are hidden
     MaxDistance = 6000,        -- studs (streaming still limits what exists)
+    AutoTpMode = "off",        -- "off" | "nearest" | "best": auto-TP to qualifying horses
+    AutoTpCooldown = 2,        -- seconds between auto-teleports
+    AutoTpArrivalDist = 12,    -- studs: already there, don't TP again
     ShowWild = true,
     ShowOwned = true,          -- your equipped mount (always shown)
     ShowOtherMounts = true,    -- other players' equipped mounts (rarity-filtered)
@@ -22,7 +22,6 @@ local CONFIG = {
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local player = Players.LocalPlayer
 
@@ -51,7 +50,8 @@ local FALLBACK_COLORS = {
     Divine = "#A98BFF", Secret = "#5FE3D6",
 }
 
-local Runtime = {alive = true, connections = {}, scanThread = nil}
+local Runtime = {alive = true, connections = {}, scanThread = nil, guiThread = nil}
+local guiWindow = nil
 
 local function trackConn(conn)
     if conn then table.insert(Runtime.connections, conn) end
@@ -313,6 +313,28 @@ local function project(camera, position)
     return Vector2.new(point.X, point.Y)
 end
 
+-- Screen-edge position + arrow for targets behind the camera or off-screen,
+-- so qualifying horses are visible from anywhere, not just in view.
+local function edgeIndicator(camera, targetPos)
+    local vp = camera.ViewportSize
+    local point = camera:WorldToViewportPoint(targetPos)
+    local dir = Vector2.new(point.X - vp.X / 2, point.Y - vp.Y / 2)
+    if point.Z <= 0 then dir = -dir end
+    if dir.Magnitude < 0.01 then dir = Vector2.new(1, 0) end
+    dir = dir.Unit
+    local scale = math.huge
+    if math.abs(dir.X) > 0.001 then scale = math.min(scale, (vp.X / 2 - 46) / math.abs(dir.X)) end
+    if math.abs(dir.Y) > 0.001 then scale = math.min(scale, (vp.Y / 2 - 40) / math.abs(dir.Y)) end
+    local pos = Vector2.new(vp.X / 2, vp.Y / 2) + dir * scale
+    local arrow = ">"
+    if math.abs(dir.X) >= math.abs(dir.Y) then
+        arrow = dir.X >= 0 and ">" or "<"
+    else
+        arrow = dir.Y >= 0 and "v" or "^"
+    end
+    return pos, arrow
+end
+
 trackConn(RunService.RenderStepped:Connect(function()
     if not Runtime.alive then return end
     local camera = workspace.CurrentCamera
@@ -332,7 +354,19 @@ trackConn(RunService.RenderStepped:Connect(function()
                 local top = project(camera, pivot.Position + Vector3.new(0, entry.height * 0.5, 0))
                 local bottom = project(camera, pivot.Position - Vector3.new(0, entry.height * 0.5, 0))
                 if not center or not top or not bottom then
-                    hideSet(s)
+                    -- off-screen/behind: show a screen-edge indicator so the
+                    -- horse is visible from anywhere, with direction + distance
+                    local edgePos, arrow = edgeIndicator(camera, pivot.Position)
+                    local dist = (pivot.Position - camPos).Magnitude
+                    s.box.Visible = false
+                    s.info.Visible = false
+                    s.dist.Visible = false
+                    s.rarity.Visible = true
+                    s.rarity.Text = string.format("%s %s [%d studs]", arrow, entry.info.id, math.floor(dist))
+                    s.rarity.Size = 15
+                    s.rarity.Center = true
+                    s.rarity.Color = entry.info.color
+                    s.rarity.Position = edgePos
                 else
                     local h = math.abs(bottom.Y - top.Y)
                     local w = math.max(h * 0.9, 6)
@@ -354,7 +388,8 @@ trackConn(RunService.RenderStepped:Connect(function()
                     local labelX = center.X
                     s.rarity.Visible = true
                     s.rarity.Text = entry.info.id .. (entry.info.albino and " ALBINO" or "")
-                    s.rarity.Size = 15
+                        .. string.format(" [%d studs]", math.floor(dist))
+                    s.rarity.Size = 16
                     s.rarity.Center = true
                     s.rarity.Color = entry.info.color
                     s.rarity.Position = Vector2.new(labelX, y - 34)
@@ -368,10 +403,10 @@ trackConn(RunService.RenderStepped:Connect(function()
                     s.info.Position = Vector2.new(labelX, y - 18)
 
                     s.dist.Visible = true
-                    s.dist.Text = string.format("[%s] %d studs", entry.kind, math.floor(dist))
-                    s.dist.Size = 12
+                    s.dist.Text = string.format("[%s]", entry.kind)
+                    s.dist.Size = 14
                     s.dist.Center = true
-                    s.dist.Color = Color3.new(0.85, 0.85, 0.85)
+                    s.dist.Color = Color3.new(0.95, 0.95, 0.95)
                     s.dist.Position = Vector2.new(labelX, y + h + 2)
                 end
             end
@@ -379,26 +414,49 @@ trackConn(RunService.RenderStepped:Connect(function()
     end
 end))
 
-trackConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
-    if gameProcessed then return end
-    if input.KeyCode == CONFIG.ToggleKey then
-        CONFIG.Enabled = not CONFIG.Enabled
-        if not CONFIG.Enabled then hideAll() end
-        print("[SunlitESP] ESP " .. (CONFIG.Enabled and "ON" or "OFF"))
-    elseif input.KeyCode == CONFIG.TpNearestKey then
-        local best = pickEntry("nearest")
-        if best then tpToEntry(best) else print("[SunlitESP] TP: no qualifying horse in scan") end
-    elseif input.KeyCode == CONFIG.TpBestKey then
-        local best = pickEntry("best")
-        if best then tpToEntry(best) else print("[SunlitESP] TP: no qualifying horse in scan") end
+-- Auto-TP: fly straight to the nearest/best qualifying horse the ESP shows.
+-- Arrival check + cooldown stop it re-teleporting every scan while close.
+local lastAutoTpAt = -10
+
+local function autoTpStep()
+    local mode = CONFIG.AutoTpMode
+    if mode ~= "nearest" and mode ~= "best" then return end
+    if not CONFIG.Enabled then return end
+    local char = player.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health <= 0 then return end
+
+    local best, bestDist = nil, math.huge
+    for _, e in ipairs(entries) do
+        local ok, pivot = pcall(function() return e.model:GetPivot() end)
+        if ok and pivot then
+            local dist = (pivot.Position - root.Position).Magnitude
+            e._dist = dist
+            if mode == "best" then
+                if not best or e.info.index > best.info.index
+                    or (e.info.index == best.info.index and dist < bestDist) then
+                    best, bestDist = e, dist
+                end
+            elseif dist < bestDist then
+                best, bestDist = e, dist
+            end
+        end
     end
-end))
+    if not best then return end
+    if bestDist <= CONFIG.AutoTpArrivalDist then return end
+    if (os.clock() - lastAutoTpAt) < CONFIG.AutoTpCooldown then return end
+    lastAutoTpAt = os.clock()
+    tpToEntry(best)
+end
 
 -- ============ SHUTDOWN / API ============ --
 local function shutdown()
     if not Runtime.alive then return end
     Runtime.alive = false
     if Runtime.scanThread then pcall(function() task.cancel(Runtime.scanThread) end) end
+    if Runtime.guiThread then pcall(function() task.cancel(Runtime.guiThread) end) end
+    if guiWindow then pcall(function() guiWindow:Destroy() end); guiWindow = nil end
     for _, conn in ipairs(Runtime.connections) do pcall(function() conn:Disconnect() end) end
     Runtime.connections = {}
     local models = {}
@@ -443,6 +501,12 @@ local API = {
         local best = pickEntry("best")
         return best and tpToEntry(best) or false
     end,
+    setAutoTp = function(mode)
+        if mode ~= "off" and mode ~= "nearest" and mode ~= "best" then return false end
+        CONFIG.AutoTpMode = mode
+        print("[SunlitESP] AutoTP: " .. mode)
+        return true
+    end,
     stats = function()
         local wild, owned, other = 0, 0, 0
         for _, e in ipairs(entries) do
@@ -450,20 +514,102 @@ local API = {
             elseif e.kind == "owned" then owned = owned + 1
             else other = other + 1 end
         end
-        return string.format("enabled=%s tracked wild=%d owned=%d other=%d minRarity=%s",
-            tostring(CONFIG.Enabled), wild, owned, other, CONFIG.MinRarity)
+        return string.format("enabled=%s tracked wild=%d owned=%d other=%d minRarity=%s autoTp=%s",
+            tostring(CONFIG.Enabled), wild, owned, other, CONFIG.MinRarity, tostring(CONFIG.AutoTpMode))
     end,
 }
 
 G.__SunlitESPShutdown = shutdown
 G.SunlitESP = API
 
+-- ============ MINI GUI (WindUI) ============ --
+local function buildGui()
+    local okLib, WindUI = pcall(function()
+        return loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+    end)
+    if not okLib or type(WindUI) ~= "table" then
+        warn("[SunlitESP] WindUI failed to load (" .. tostring(WindUI) .. ") - ESP continues without GUI; use getgenv().SunlitESP API")
+        return
+    end
+    local window = WindUI:CreateWindow({
+        Title = "Sunlit ESP",
+        Icon = "sparkles",
+        Folder = "SunlitMeadowESP",
+        Size = UDim2.fromOffset(440, 340),
+        MinSize = Vector2.new(360, 280),
+        Theme = "Dark",
+    })
+    guiWindow = window
+    local tab = window:Tab({Title = "Horse ESP", Icon = "eye"})
+
+    tab:Toggle({
+        Title = "ESP Enabled",
+        Desc = "Distance and direction labels stay on screen wherever you are",
+        Value = CONFIG.Enabled,
+        Callback = function(state)
+            CONFIG.Enabled = state
+            if not state then hideAll() end
+        end,
+    })
+
+    tab:Dropdown({
+        Title = "Min Rarity",
+        Desc = "Wild/other horses below this stay hidden",
+        Values = {"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Divine", "Secret"},
+        Value = CONFIG.MinRarity,
+        Callback = function(selected)
+            CONFIG.MinRarity = selected
+            rescan(false)
+        end,
+    })
+
+    local autoTpLabels = {off = "Off", nearest = "Nearest", best = "Best"}
+    tab:Dropdown({
+        Title = "Auto TP",
+        Desc = "Fly straight to the qualifying horse the ESP shows",
+        Values = {"Off", "Nearest", "Best"},
+        Value = autoTpLabels[CONFIG.AutoTpMode] or "Off",
+        Callback = function(selected)
+            CONFIG.AutoTpMode = selected:lower()
+            print("[SunlitESP] AutoTP: " .. CONFIG.AutoTpMode)
+        end,
+    })
+
+    tab:Button({
+        Title = "TP Nearest",
+        Icon = "navigation",
+        Callback = function() API.tpNearest() end,
+    })
+
+    tab:Button({
+        Title = "TP Best Horse",
+        Icon = "gem",
+        Callback = function() API.tpBest() end,
+    })
+
+    tab:Button({
+        Title = "List Horses (console)",
+        Icon = "list",
+        Callback = function() API.list() end,
+    })
+
+    print("[SunlitESP] mini GUI loaded (WindUI)")
+end
+
+Runtime.guiThread = task.spawn(function()
+    local ok, err = pcall(buildGui)
+    if not ok and Runtime.alive then
+        warn("[SunlitESP] GUI build failed: " .. tostring(err))
+    end
+end)
+
 Runtime.scanThread = task.spawn(function()
     while Runtime.alive do
         pcall(function() rescan(false) end)
+        pcall(autoTpStep)
         task.wait(CONFIG.ScanInterval)
     end
 end)
 pcall(function() rescan(false) end)
 
-print("[SunlitESP] loaded - F6 toggle | F7 TP nearest | F8 TP best | getgenv().SunlitESP.list()")
+print("[SunlitESP] loaded - mini GUI (WindUI) | getgenv().SunlitESP.list()")
