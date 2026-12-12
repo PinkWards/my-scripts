@@ -813,6 +813,14 @@ local function reapplySavedAnimations()
     -- custom layer always overrides the pack base for its slots (BOTH/CUSTOM)
     if mode ~= "pack" and hasCustom then overlayCustomSlots(merged) end
 
+    if mode ~= "pack" and hasCustom then
+        for slotName, info in pairs(customSlots) do
+            if type(info) == "table" and info.id and not (info.bundledItems or getBundled(info.id)) then
+                warn(string.format("[PinkEmotes] reapply: custom slot %s (%s) has no bundle data - skipped", slotName, tostring(info.name or info.id)))
+            end
+        end
+    end
+
     local slotCount = 0
     for _ in pairs(merged) do slotCount = slotCount + 1 end
     print(string.format("[PinkEmotes] reapply mode=%s pack=%s custom=%s slots=%d",
@@ -827,6 +835,41 @@ local function reapplySavedAnimations()
     local totalApplied = applyAllSlotsWithFreeze(animate, merged)
     State.applyingAnim = false
     return (totalApplied or 0) > 0
+end
+
+-- Legacy saved slots/pack picks written before bundledItems were stored at
+-- pick time: resolve them from the loaded catalog once and persist them, so
+-- execute/respawn restores never depend on cache timing again. Slots whose
+-- ids are no longer in the catalog stay unresolved and are named in a warn.
+local function healSavedBundles()
+    local healed = 0
+    local slots = State.config.CustomAnimSlots
+    if slots then
+        for slotName, info in pairs(slots) do
+            if type(info) == "table" and info.id and not info.bundledItems then
+                local bundled = getBundled(info.id)
+                if bundled then
+                    info.bundledItems = bundled
+                    healed = healed + 1
+                else
+                    warn(string.format("[PinkEmotes] saved custom slot %s (%s) not in catalog - re-pick it in the Custom tab", slotName, tostring(info.name or info.id)))
+                end
+            end
+        end
+    end
+    local last = getgenv().lastAnim
+    if last and last.id and not last.bundledItems then
+        local bundled = getBundled(last.id)
+        if bundled then
+            last.bundledItems = bundled
+            saveLastAnim()
+            healed = healed + 1
+        end
+    end
+    if healed > 0 then
+        SaveConfig()
+        print(string.format("[PinkEmotes] healed %d saved bundle(s) into persistent storage", healed))
+    end
 end
 
 -- Runs the restore on its own thread and waits out any manual apply already in
@@ -2043,6 +2086,13 @@ local function onCharacterAdded(char)
     -- spawned before INIT loads the saved config / last animation, so reading
     -- the defaults here used to skip the restore for that first character.
     task.wait(1)
+    -- at execute time the catalog fetch may still be running in INIT;
+    -- restoring before it lands resolves legacy slots against an empty
+    -- cache and marks the character restored, suppressing the real restore
+    local loadDeadline = os.clock() + 15
+    while State.isLoadingAnims and os.clock() < loadDeadline do
+        task.wait(0.2)
+    end
     if State.config.AutoReapplyEnabled or not restoredOnce then
         -- respawn restore (RE on), plus the execute-before-spawn case: if the
         -- INIT restore found no character yet, this spawn is its first chance
@@ -2095,13 +2145,16 @@ spawnTask(function()
     loadLastAnim()
     fetchEmotes()
     fetchAnims()
+    healSavedBundles()
 
     -- Execute-time restore: put back the last-used pack/custom/mode now that
-    -- config, the saved pack, AND the anims cache (getBundled fallback for
-    -- legacy custom slots saved without bundledItems) are all loaded.
+    -- config, the saved pack, AND the anims cache are all loaded. Rebuild
+    -- force: the spawn handler may already have restored this character
+    -- during the catalog fetch (its 1s wait races the HttpGets), and the
+    -- dedupe window must not suppress the fully-resolved restore.
     -- RE still governs later respawns.
     print("[PinkEmotes] restoring last-used animations (mode=" .. tostring(State.config.ActiveAnimMode) .. ")")
-    queueReapplySavedAnimations(true)
+    queueReapplySavedAnimations(true, true)
     refreshCustomLabels()
     State.cacheDirty = true
     refreshGrid()
