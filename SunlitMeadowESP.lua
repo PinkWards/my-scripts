@@ -8,7 +8,7 @@
 local CONFIG = {
     Enabled = true,
 
-    MinRarity = "Mythic",      -- wild/other horses below this index are hidden
+    Rarities = {Mythic = true, Divine = true, Secret = true, Luminous = true, Event = true, Exclusive = true}, -- only these tiers show (GUI multi-select)
     MaxDistance = 6000,        -- studs (streaming still limits what exists)
     AutoTpMode = "off",        -- "off" | "nearest" | "best": auto-TP to qualifying horses
     AutoTpCooldown = 2,        -- seconds between auto-teleports
@@ -217,8 +217,17 @@ local function entryPosition(entry)
     return entry.lastPos
 end
 
+local RARITY_ORDER = {"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Divine", "Secret", "Luminous", "Event", "Exclusive", "Developer"}
+
+local function raritySetString()
+    local parts = {}
+    for _, id in ipairs(RARITY_ORDER) do
+        if CONFIG.Rarities[id] then table.insert(parts, id) end
+    end
+    return #parts > 0 and table.concat(parts, "+") or "none"
+end
+
 local function collectEntries(includeBelowMin)
-    local minIndex = rarityIndexOf(CONFIG.MinRarity)
     local out = {}
 
     if CONFIG.ShowWild then
@@ -235,7 +244,7 @@ local function collectEntries(includeBelowMin)
                             knownWilds[tostring(mid)] = {info = info, pos = pivot.Position, height = height, at = os.clock()}
                         end
                     end
-                    if includeBelowMin or info.index >= minIndex then
+                    if includeBelowMin or CONFIG.Rarities[info.id] then
                         out[#out + 1] = {model = model, key = model, kind = "wild", info = info, height = height, mountId = mid and tostring(mid) or nil}
                     end
                 end
@@ -260,7 +269,7 @@ local function collectEntries(includeBelowMin)
                             info = classifyFromAttributes(child:GetAttributes())
                             info.name = child.Name
                         end
-                        if includeBelowMin or info.index >= minIndex or isMine then
+                        if includeBelowMin or CONFIG.Rarities[info.id] or isMine then
                             out[#out + 1] = {
                                 model = child, key = child, kind = isMine and "owned" or "other",
                                 info = info, height = modelHeight(child), mountId = mid,
@@ -283,7 +292,7 @@ local function collectEntries(includeBelowMin)
             if not liveIds[mid] then
                 if (now - known.at) > CONFIG.KnownExpire then
                     knownWilds[mid] = nil
-                elseif includeBelowMin or known.info.index >= minIndex then
+                elseif includeBelowMin or CONFIG.Rarities[known.info.id] then
                     out[#out + 1] = {
                         model = nil, key = "stale:" .. mid, kind = "wild", stale = true,
                         info = known.info, height = known.height, mountId = mid, lastPos = known.pos,
@@ -608,6 +617,17 @@ local API = {
         print("[SunlitESP] AutoTP: " .. mode)
         return true
     end,
+    setRarities = function(list)
+        if type(list) ~= "table" then return false end
+        local set = {}
+        for _, id in ipairs(list) do
+            if FALLBACK_INDEX[id] then set[id] = true end
+        end
+        CONFIG.Rarities = set
+        rescan(false)
+        print("[SunlitESP] Rarities: " .. raritySetString())
+        return true
+    end,
     stats = function()
         local wild, owned, other = 0, 0, 0
         for _, e in ipairs(entries) do
@@ -615,8 +635,8 @@ local API = {
             elseif e.kind == "owned" then owned = owned + 1
             else other = other + 1 end
         end
-        return string.format("enabled=%s tracked wild=%d owned=%d other=%d minRarity=%s autoTp=%s",
-            tostring(CONFIG.Enabled), wild, owned, other, CONFIG.MinRarity, tostring(CONFIG.AutoTpMode))
+        return string.format("enabled=%s tracked wild=%d owned=%d other=%d rarities=%s autoTp=%s",
+            tostring(CONFIG.Enabled), wild, owned, other, raritySetString(), tostring(CONFIG.AutoTpMode))
     end,
 }
 
@@ -670,16 +690,35 @@ local function buildGui()
         end,
     })
 
-    tab:Dropdown({
-        Title = "Min Rarity",
-        Desc = "Wild/other horses below this stay hidden",
-        Values = {"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Divine", "Secret"},
-        Value = CONFIG.MinRarity,
+    local rarityDropdown = tab:Dropdown({
+        Title = "Rarities Shown",
+        Desc = "Only the ticked rarities get ESP, tracers and AutoTP",
+        Values = {"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Divine", "Secret", "Luminous", "Event", "Exclusive", "Developer"},
+        Multi = true,
+        AllowNone = true,
         Callback = function(selected)
-            CONFIG.MinRarity = selected
+            local set = {}
+            if type(selected) == "table" then
+                for k, v in pairs(selected) do
+                    if type(v) == "string" then
+                        set[v] = true
+                    elseif type(k) == "string" and v then
+                        set[k] = true
+                    end
+                end
+            elseif type(selected) == "string" then
+                set[selected] = true
+            end
+            CONFIG.Rarities = set
             rescan(false)
         end,
     })
+    -- sync the dropdown to the config defaults (fires the callback once)
+    local defaultRarities = {}
+    for _, id in ipairs(RARITY_ORDER) do
+        if CONFIG.Rarities[id] then table.insert(defaultRarities, id) end
+    end
+    pcall(function() rarityDropdown:Select(defaultRarities) end)
 
     local autoTpLabels = {off = "Off", nearest = "Nearest", best = "Best"}
     tab:Dropdown({
