@@ -21,6 +21,7 @@ local CONFIG = {
     AfkTargetMode = "selected", -- "selected" rarities first | "highest" highest available overall
     AfkAutoPat = true,
     AfkAutoBond = true,
+    AfkAutoClaim = true,       -- dismiss the Tamed reveal card (mount is already owned on catch)
     LassoFollowDist = 14,      -- studs to hold from the horse while it runs (snap range is 28)
     LassoFollowPatDist = 8.5,  -- studs to hold when it stops/winded (beside it, clear of a bump)
     LassoFollowDeadband = 3,   -- studs around the hold point where we stand still for the pat
@@ -90,6 +91,7 @@ local function saveEspConfig()
             AfkTargetMode = CONFIG.AfkTargetMode,
             AfkAutoPat = CONFIG.AfkAutoPat,
             AfkAutoBond = CONFIG.AfkAutoBond,
+            AfkAutoClaim = CONFIG.AfkAutoClaim,
         }))
     end)
 end
@@ -122,6 +124,7 @@ local function loadEspConfig()
     if type(data.AfkEnabled) == "boolean" then CONFIG.AfkEnabled = data.AfkEnabled end
     if type(data.AfkAutoPat) == "boolean" then CONFIG.AfkAutoPat = data.AfkAutoPat end
     if type(data.AfkAutoBond) == "boolean" then CONFIG.AfkAutoBond = data.AfkAutoBond end
+    if type(data.AfkAutoClaim) == "boolean" then CONFIG.AfkAutoClaim = data.AfkAutoClaim end
 end
 
 loadEspConfig()
@@ -1017,7 +1020,59 @@ local function pickAfkTarget(root)
     return best
 end
 
+-- Auto-claim: on catch success the mount is already owned server-side; the
+-- Claim button only dismisses the reveal card. Activate that button via its
+-- own Activated connections (game's windUI-free closeCard handler), falling
+-- back to destroying the card if no connection could be called.
+local claimFrame, claimSeenAt = nil, 0
+
+local function tryAutoClaim()
+    if not CONFIG.AfkAutoClaim then return end
+    local pg = player:FindFirstChild("PlayerGui")
+    if not pg then return end
+    local frame = pg:FindFirstChild("TamedReveal", true)
+    if not frame then
+        claimFrame, claimSeenAt = nil, 0
+        return
+    end
+    if claimFrame ~= frame then
+        claimFrame = frame
+        claimSeenAt = os.clock()
+        return
+    end
+    if (os.clock() - claimSeenAt) < 0.8 then return end
+
+    local button = nil
+    for _, d in ipairs(frame:GetDescendants()) do
+        if (d:IsA("TextButton") or d:IsA("ImageButton")) and d.Text == "Claim" then
+            button = d
+            break
+        end
+    end
+    local clicked = false
+    if button and getconnections then
+        local ok, conns = pcall(function() return getconnections(button.Activated) end)
+        if ok and type(conns) == "table" then
+            for _, conn in ipairs(conns) do
+                if conn.Function then
+                    local okF = pcall(function() conn.Function() end)
+                    if okF then clicked = true end
+                end
+            end
+        end
+    end
+    task.wait(0.3)
+    if frame.Parent then
+        pcall(function() frame:Destroy() end)
+        print("[SunlitESP] AFK auto-claim (reveal dismissed)")
+    elseif clicked then
+        print("[SunlitESP] AFK auto-claim")
+    end
+    claimFrame, claimSeenAt = nil, 0
+end
+
 local function afkStep()
+    tryAutoClaim()
     if not CONFIG.AfkEnabled then return end
     local char = player.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -1441,6 +1496,16 @@ local function buildGui()
         Value = CONFIG.AfkAutoBond,
         Callback = function(state)
             CONFIG.AfkAutoBond = state
+            saveEspConfig()
+        end,
+    })
+
+    afkTab:Toggle({
+        Title = "Auto Claim",
+        Desc = "Dismisses the Tamed reveal card automatically (mount is already yours)",
+        Value = CONFIG.AfkAutoClaim,
+        Callback = function(state)
+            CONFIG.AfkAutoClaim = state
             saveEspConfig()
         end,
     })
