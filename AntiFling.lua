@@ -49,13 +49,17 @@ local CONFIG = {
     GhostPlayers = true,
     GhostSweepInterval = 0.25,   -- seconds between re-applying to new spawns/accessories
 
-    -- loose-part guard (ring/orbit flings): fast unanchored parts near you
+    -- loose-part guard (ring/orbit flings): fast parts near you
     -- (exploiter-controlled map parts, spawned fling parts) arm protection,
     -- and over the ghost speed they are made non-collidable on your client
     -- until they slow down. Ring drags you gradually, so spike caps alone
-    -- never saw it; removing the contact removes the drag entirely.
+    -- never saw it; removing the contact removes the drag entirely. Speed
+    -- is measured three ways: replicated velocity properties, linear
+    -- displacement, and rotation displacement between scans -- the last
+    -- catches rings spun in place by CFrame, whose position never moves
+    -- and whose velocity properties read ~0.
     LoosePartGuard = true,
-    LooseScanInterval = 0.1,     -- seconds between spatial part scans
+    LooseScanInterval = 0.05,    -- seconds between spatial part scans
     LooseArmSpeed = 60,          -- contact speed at your position that arms protection
     LooseGhostSpeed = 100,       -- contact speed that ghosts the part locally
     LooseCloseGhostSpeed = 50,   -- contact speed that ghosts when the part surface is within CloseGhostDistance
@@ -153,10 +157,11 @@ local looseGhosted = setmetatable({}, {__mode = "k"}) -- part -> {collide=, touc
 local lastLooseScan = 0
 local looseParams, looseParamsChar = nil, nil
 local looseMaxSpeed, looseScanParts = 0, 0
--- last scanned position per part: displacement between scans gives a speed
--- even for parts whose velocity properties read low (CFrame-driven movers,
--- ownership-replicated assemblies sampled at replication rate)
-local lastPartPos = setmetatable({}, {__mode = "k"}) -- part -> {pos=, at=}
+-- last scanned CFrame per part: linear + rotation displacement between
+-- scans gives a speed even for parts whose velocity properties read low
+-- (CFrame-driven movers, ownership-replicated assemblies, spin-in-place
+-- rings whose position never moves)
+local lastPartCF = setmetatable({}, {__mode = "k"}) -- part -> {cf=, at=}
 local prevLooseScanAt = nil
 
 local function restoreLooseGhosted()
@@ -215,7 +220,7 @@ local function scanLooseParts(myChar, myRoot)
     end
 
     local ok, parts = pcall(function()
-        return workspace:GetPartBoundsInBox(myRoot.CFrame, Vector3.new(48, 24, 48), looseParams)
+        return workspace:GetPartBoundsInBox(myRoot.CFrame, Vector3.new(48, 36, 48), looseParams)
     end)
     if not ok or type(parts) ~= "table" then return end
 
@@ -227,10 +232,10 @@ local function scanLooseParts(myChar, myRoot)
     -- forget parts not seen for a while, so a reappearing part's first
     -- displacement reads as new instead of a stale teleport spike
     local stale = {}
-    for part, rec in pairs(lastPartPos) do
+    for part, rec in pairs(lastPartCF) do
         if (now - rec.at) > 2 then table.insert(stale, part) end
     end
-    for _, part in ipairs(stale) do lastPartPos[part] = nil end
+    for _, part in ipairs(stale) do lastPartCF[part] = nil end
 
     local myPos = myRoot.Position
     for _, part in ipairs(parts) do
@@ -241,15 +246,43 @@ local function scanLooseParts(myChar, myRoot)
             -- distance gate: big ring/map parts have centres far away while
             -- their surfaces are sweeping straight through you.
             local offset = myPos - part.Position
-            local contactSpeed = (part.AssemblyLinearVelocity
-                + part.AssemblyAngularVelocity:Cross(offset)).Magnitude
+            local linVel = part.AssemblyLinearVelocity
+            local angVel = part.AssemblyAngularVelocity
+            local contactSpeed = (linVel + angVel:Cross(offset)).Magnitude
+            -- spin lever: a ring centred on you has offset ~0, but its rim
+            -- still sweeps through you, so the lever never drops below a
+            -- quarter of the part's diagonal
+            local lever = math.max(offset.Magnitude, part.Size.Magnitude * 0.25)
+            local propSpinSpeed = linVel.Magnitude + angVel.Magnitude * lever
+            -- displacement speed from the previous scan: linear travel plus
+            -- the rotation delta, so CFrame-spun parts (static position,
+            -- velocity properties reading ~0) still register their rim speed
             local dispSpeed = 0
-            local prev = lastPartPos[part]
+            local curCF = part.CFrame
+            local prev = lastPartCF[part]
             if prev and dt > 0 then
-                dispSpeed = (part.Position - prev.pos).Magnitude / dt
+                local deltaPos = curCF.Position - prev.cf.Position
+                -- a jump this large in one scan is a replication/streaming
+                -- teleport, not physical travel: resync with no reading
+                -- (network-owned parts rubber-band like this routinely)
+                if deltaPos.Magnitude <= 120 then
+                    local linDispVel = deltaPos / dt
+                    local angDispVel = Vector3.zero
+                    local okRot, axis, angle = pcall(function()
+                        local rel = (curCF - curCF.Position)
+                            * ((prev.cf - prev.cf.Position):Inverse())
+                        return rel:ToAxisAngle()
+                    end)
+                    if okRot and axis and angle then
+                        angDispVel = axis * (angle / dt)
+                    end
+                    local dispAtVictim = (linDispVel + angDispVel:Cross(offset)).Magnitude
+                    local dispSpin = linDispVel.Magnitude + angDispVel.Magnitude * lever
+                    dispSpeed = math.min(math.max(dispAtVictim, dispSpin), 4000)
+                end
             end
-            lastPartPos[part] = {pos = part.Position, at = now}
-            local speed = math.max(contactSpeed, dispSpeed)
+            lastPartCF[part] = {cf = curCF, at = now}
+            local speed = math.max(contactSpeed, propSpinSpeed, dispSpeed)
             if speed > looseMaxSpeed then looseMaxSpeed = speed end
             local surfaceDist = offset.Magnitude - part.Size.Magnitude * 0.5
 
