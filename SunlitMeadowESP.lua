@@ -538,6 +538,7 @@ local function buildGui()
         Size = UDim2.fromOffset(440, 340),
         MinSize = Vector2.new(360, 280),
         Theme = "Dark",
+        ToggleKey = Enum.KeyCode.LeftShift,
     })
     guiWindow = window
     local tab = window:Tab({Title = "Horse ESP", Icon = "eye"})
