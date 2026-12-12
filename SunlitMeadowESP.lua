@@ -17,6 +17,10 @@ local CONFIG = {
     TpHopDistance = 60,        -- studs per hop (fast stepped movement, not a pop)
     TpHopInterval = 0.05,      -- seconds between hops
     AutoLassoFollow = true,    -- chase your lassoed horse automatically (ChaseTarget highlight)
+    AfkEnabled = false,        -- AFK tab master switch (persisted)
+    AfkTargetMode = "selected", -- "selected" rarities first | "highest" highest available overall
+    AfkAutoPat = true,
+    AfkAutoBond = true,
     LassoFollowDist = 14,      -- studs to hold from the horse while it runs (snap range is 28)
     LassoFollowPatDist = 8.5,  -- studs to hold when it stops/winded (beside it, clear of a bump)
     LassoFollowDeadband = 3,   -- studs around the hold point where we stand still for the pat
@@ -82,6 +86,10 @@ local function saveEspConfig()
             ShowTracers = CONFIG.ShowTracers,
             WholeMapStream = CONFIG.WholeMapStream,
             AutoLassoFollow = CONFIG.AutoLassoFollow,
+            AfkEnabled = CONFIG.AfkEnabled,
+            AfkTargetMode = CONFIG.AfkTargetMode,
+            AfkAutoPat = CONFIG.AfkAutoPat,
+            AfkAutoBond = CONFIG.AfkAutoBond,
         }))
     end)
 end
@@ -108,11 +116,17 @@ local function loadEspConfig()
     if type(data.ShowTracers) == "boolean" then CONFIG.ShowTracers = data.ShowTracers end
     if type(data.WholeMapStream) == "boolean" then CONFIG.WholeMapStream = data.WholeMapStream end
     if type(data.AutoLassoFollow) == "boolean" then CONFIG.AutoLassoFollow = data.AutoLassoFollow end
+    if data.AfkTargetMode == "selected" or data.AfkTargetMode == "highest" then
+        CONFIG.AfkTargetMode = data.AfkTargetMode
+    end
+    if type(data.AfkEnabled) == "boolean" then CONFIG.AfkEnabled = data.AfkEnabled end
+    if type(data.AfkAutoPat) == "boolean" then CONFIG.AfkAutoPat = data.AfkAutoPat end
+    if type(data.AfkAutoBond) == "boolean" then CONFIG.AfkAutoBond = data.AfkAutoBond end
 end
 
 loadEspConfig()
 
-local Runtime = {alive = true, connections = {}, scanThread = nil, guiThread = nil, streamThread = nil}
+local Runtime = {alive = true, connections = {}, scanThread = nil, guiThread = nil, streamThread = nil, afkThread = nil}
 local guiWindow = nil
 local guiVisible = true
 local lastGuiToggleAt = -10
@@ -749,6 +763,7 @@ local function turnAutoTpOff()
 end
 
 local function autoTpStep()
+    if CONFIG.AfkEnabled then return end
     local mode = CONFIG.AutoTpMode
     if mode ~= "nearest" and mode ~= "best" then return end
     if not CONFIG.Enabled then return end
@@ -806,6 +821,310 @@ local function autoTpStep()
     tpToEntry(best)
 end
 
+-- ============ AFK CATCH LOOP ============ --
+-- Stepped by server events (CatchStart/ChaseState/BondRound/CatchEnd): find
+-- best wild -> TP-walk to it -> equip lasso + fire its LassoPrompt ->
+-- AutoLassoFollow chase -> fire pat prompt when winded -> answer bond
+-- rounds (guide/hold/clue solver) -> repeat on the next horse.
+local afk = {
+    catchId = nil, info = nil, targetModel = nil, targetMountId = nil,
+    chasePhase = nil, bondRound = nil, bondAt = 0, chosenKey = nil,
+    targetEntry = nil, targetSince = 0, lastTpAt = 0, lastLassoAt = 0,
+    lassoAttempts = 0, lassoEquipped = false, lastPatAt = 0, catchStartedAt = 0,
+    lastResult = nil,
+}
+local afkBlacklist = {}
+
+local function afkRemote(name)
+    local folder = ReplicatedStorage:FindFirstChild("Remotes")
+    return folder and folder:FindFirstChild(name)
+end
+
+local function listenRemote(name, fn)
+    local r = afkRemote(name)
+    if r then trackConn(r.OnClientEvent:Connect(fn)) end
+end
+
+listenRemote("CatchStart", function(cid, info)
+    afk.catchId = cid
+    afk.info = info
+    afk.chasePhase = "chase"
+    afk.catchStartedAt = os.clock()
+    afk.targetModel = type(info) == "table" and info.model or nil
+    afk.bondRound = nil
+    afk.chosenKey = nil
+    print(string.format("[SunlitESP] AFK catch started: %s", tostring(type(info) == "table" and info.rarity or "?")))
+end)
+
+listenRemote("ChaseState", function(cid, data)
+    if cid == afk.catchId and type(data) == "table" then
+        afk.chasePhase = data.phase
+        afk.dist = data.dist
+        afk.range = data.range
+        afk.stamina = data.stamina
+    end
+end)
+
+listenRemote("BondRound", function(cid, round)
+    if cid == afk.catchId then
+        afk.bondRound = round
+        afk.bondAt = os.clock()
+    end
+end)
+
+listenRemote("BondResult", function(cid, res)
+    if cid == afk.catchId then afk.bondRound = nil end
+end)
+
+listenRemote("CatchEnd", function(cid, res)
+    if cid == afk.catchId then
+        afk.lastResult = type(res) == "table" and res.success or nil
+        print("[SunlitESP] AFK catch ended, success=" .. tostring(afk.lastResult))
+        afk.catchId = nil
+        afk.info = nil
+        afk.targetModel = nil
+        afk.targetMountId = nil
+        afk.targetEntry = nil
+        afk.chasePhase = nil
+        afk.bondRound = nil
+        afk.chosenKey = nil
+        afk.lassoEquipped = false
+        afk.lassoAttempts = 0
+    end
+end)
+
+local function promptWorldPos(prompt)
+    local parent = prompt.Parent
+    if not parent then return nil end
+    local ok1, v1 = pcall(function() return parent.WorldPosition end)
+    if ok1 and typeof(v1) == "Vector3" then return v1 end
+    local ok2, v2 = pcall(function() return parent.Position end)
+    if ok2 and typeof(v2) == "Vector3" then return v2 end
+    local ok3, pv = pcall(function() return parent:GetPivot() end)
+    if ok3 and pv then return pv.Position end
+    return nil
+end
+
+local function findPrompt(model, needle)
+    if not model then return nil end
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("ProximityPrompt") then
+            local hay = (d.Name .. " " .. (d.ActionText or "") .. " " .. (d.ObjectText or "")):lower()
+            if hay:find(needle, 1, true) then return d end
+        end
+    end
+    return nil
+end
+
+local function firePrompt(prompt)
+    if not prompt then return false end
+    if fireproximityprompt then
+        local ok = pcall(function() fireproximityprompt(prompt) end)
+        if ok then return true end
+    end
+    local ok = pcall(function()
+        prompt:InputHoldBegin()
+        task.wait(0.15)
+        prompt:InputHoldEnd()
+    end)
+    return ok
+end
+
+local BOND_SYNONYMS = {
+    nervous = {"slow", "still", "quiet", "back", "gentle", "wait"},
+    scared = {"slow", "still", "back", "quiet", "gentle"},
+    afraid = {"slow", "still", "back", "quiet", "gentle"},
+    fearful = {"slow", "still", "back", "quiet", "gentle"},
+    spooked = {"still", "slow", "back", "quiet"},
+    startled = {"still", "slow", "back", "quiet"},
+    curious = {"approach", "offer", "step", "forward", "treat"},
+    hungry = {"treat", "food", "offer", "feed"},
+    angry = {"back", "away", "still", "wait"},
+    aggressive = {"back", "away", "still", "wait"},
+    playful = {"play", "approach", "bounce", "toss"},
+    tired = {"quiet", "still", "gentle", "rest"},
+    sleepy = {"quiet", "still", "gentle", "rest"},
+    calm = {"approach", "gentle", "slow", "pat"},
+}
+
+local function solveBond(round)
+    if type(round) ~= "table" then return nil end
+    if round.hold then return "Hold" end
+    if round.guide then return round.guide end
+    local actions = afk.info and afk.info.actions
+    if type(actions) ~= "table" or #actions == 0 then return nil end
+    local text = ((round.moodName or "") .. " " .. (round.text or "") .. " " .. (round.tip or "")):lower()
+    local mood = (round.moodName or ""):lower()
+    local bestId, bestScore = nil, -1
+    for _, act in ipairs(actions) do
+        if type(act) == "table" and act.id then
+            local hay = ((act.label or "") .. " " .. tostring(act.id)):lower()
+            local score = 0
+            for word in hay:gmatch("[%a]+") do
+                if #word > 2 and text:find(word, 1, true) then score = score + 3 end
+            end
+            for synMood, syns in pairs(BOND_SYNONYMS) do
+                if mood:find(synMood, 1, true) then
+                    for _, syn in ipairs(syns) do
+                        if hay:find(syn, 1, true) then score = score + 4 end
+                    end
+                end
+            end
+            if score > bestScore then bestScore = score; bestId = act.id end
+        end
+    end
+    return bestId or actions[1].id
+end
+
+local function sendBondChoice(choice)
+    local remote = afkRemote("BondChoice")
+    if not remote or not afk.catchId or not afk.bondRound then return false end
+    local key = tostring(afk.catchId) .. ":" .. tostring(afk.bondRound.no)
+    if afk.chosenKey == key then return false end
+    afk.chosenKey = key
+    local ok = pcall(function()
+        remote:FireServer(afk.catchId, afk.bondRound.no, choice)
+    end)
+    if ok then
+        print(string.format("[SunlitESP] AFK bond choice %s (round %s)", tostring(choice), tostring(afk.bondRound.no)))
+    end
+    return ok
+end
+
+local function pickAfkTarget(root)
+    local all = collectEntries(true)
+    local now = os.clock()
+    local best, bestDist = nil, math.huge
+    local function consider(e)
+        if e.kind ~= "wild" or not e.model or not e.model.Parent or not e.mountId then return end
+        if (afkBlacklist[e.mountId] or 0) > now then return end
+        local pos = entryPosition(e)
+        if not pos then return end
+        local dist = (pos - root.Position).Magnitude
+        e._dist = dist
+        if not best or e.info.index > best.info.index
+            or (e.info.index == best.info.index and dist < bestDist) then
+            best, bestDist = e, dist
+        end
+    end
+    if CONFIG.AfkTargetMode == "selected" then
+        for _, e in ipairs(all) do
+            if CONFIG.Rarities[e.info.id] then consider(e) end
+        end
+        if best then return best end
+    end
+    for _, e in ipairs(all) do consider(e) end
+    return best
+end
+
+local function afkStep()
+    if not CONFIG.AfkEnabled then return end
+    local char = player.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health <= 0 or hum.Sit then return end
+    local now = os.clock()
+
+    if afk.catchId then
+        if (now - afk.catchStartedAt) > 180 then
+            print("[SunlitESP] AFK catch timed out, resetting")
+            afk.catchId = nil; afk.info = nil; afk.targetModel = nil
+            afk.bondRound = nil; afk.chasePhase = nil; afk.targetEntry = nil
+            return
+        end
+        if CONFIG.AfkAutoPat and (afk.chasePhase == "winded" or afk.chasePhase == "patting") then
+            local tPos = afk.targetModel and entryPosition({model = afk.targetModel})
+            if tPos and (tPos - root.Position).Magnitude < 14 and (now - afk.lastPatAt) >= 2 then
+                local prompt = findPrompt(afk.targetModel, "pat")
+                if not prompt then
+                    for _, d in ipairs(afk.targetModel:GetDescendants()) do
+                        if d:IsA("ProximityPrompt") and d.Enabled and d.Name ~= "LassoPrompt" then
+                            prompt = d; break
+                        end
+                    end
+                end
+                if prompt and firePrompt(prompt) then
+                    afk.lastPatAt = now
+                    print("[SunlitESP] AFK pat")
+                end
+            end
+        end
+        if CONFIG.AfkAutoBond and afk.bondRound and (now - afk.bondAt) >= 0.7 then
+            local choice = solveBond(afk.bondRound)
+            if choice then sendBondChoice(choice) end
+        end
+        return
+    end
+
+    if not afk.targetEntry or not afk.targetEntry.model or not afk.targetEntry.model.Parent then
+        afk.targetEntry = pickAfkTarget(root)
+        afk.targetSince = now
+        afk.lassoEquipped = false
+        afk.lassoAttempts = 0
+        if not afk.targetEntry then return end
+        print(string.format("[SunlitESP] AFK target: %s %s/%s dist=%.0f",
+            tostring(afk.targetEntry.info.id), tostring(afk.targetEntry.info.breed),
+            tostring(afk.targetEntry.info.coat), afk.targetEntry._dist or -1))
+    end
+    local entry = afk.targetEntry
+    if (now - afk.targetSince) > 150 then
+        if entry.mountId then afkBlacklist[entry.mountId] = now + 60 end
+        print("[SunlitESP] AFK target timed out, skipping")
+        afk.targetEntry = nil
+        return
+    end
+    local pos = entryPosition(entry)
+    if not pos then
+        afk.targetEntry = nil
+        return
+    end
+    local dist = (pos - root.Position).Magnitude
+    if dist > CONFIG.AutoTpArrivalDist + 2 then
+        if (now - afk.lastTpAt) >= CONFIG.AutoTpCooldown then
+            afk.lastTpAt = now
+            tpToEntry(entry)
+        end
+        return
+    end
+    if not afk.lassoEquipped then
+        local equip = afkRemote("LassoEquip")
+        if equip then pcall(function() equip:FireServer(true) end) end
+        afk.lassoEquipped = true
+        task.wait(0.4)
+    end
+    local prompt = findPrompt(entry.model, "lasso")
+    if prompt then
+        local pPos = promptWorldPos(prompt)
+        local pDist = pPos and (pPos - root.Position).Magnitude or dist
+        local maxAct = tonumber(prompt.MaxActivationDistance) or 12
+        if pDist <= math.max(8, maxAct - 1) then
+            if (now - afk.lastLassoAt) >= 3 then
+                afk.lastLassoAt = now
+                afk.lassoAttempts = afk.lassoAttempts + 1
+                if firePrompt(prompt) then
+                    print("[SunlitESP] AFK lasso thrown")
+                end
+            end
+            if afk.lassoAttempts >= 3 and (now - afk.lastLassoAt) > 6 and not afk.catchId then
+                if entry.mountId then afkBlacklist[entry.mountId] = now + 60 end
+                print("[SunlitESP] AFK lasso failed on this horse, skipping")
+                afk.targetEntry = nil
+            end
+        elseif (now - afk.lastTpAt) >= CONFIG.AutoTpCooldown then
+            afk.lastTpAt = now
+            tpToEntry(entry)
+        end
+    end
+end
+
+local function afkStatus()
+    return string.format("afk=%s mode=%s catchId=%s phase=%s target=%s lastResult=%s",
+        tostring(CONFIG.AfkEnabled), CONFIG.AfkTargetMode, tostring(afk.catchId),
+        tostring(afk.chasePhase),
+        afk.targetEntry and tostring(afk.targetEntry.info.id) or "none",
+        tostring(afk.lastResult))
+end
+
 local function toggleGuiWindow()
     if not guiWindow then return guiVisible end
     local now = os.clock()
@@ -830,6 +1149,7 @@ local function shutdown()
     Runtime.alive = false
     if Runtime.scanThread then pcall(function() task.cancel(Runtime.scanThread) end) end
     if Runtime.streamThread then pcall(function() task.cancel(Runtime.streamThread) end) end
+    if Runtime.afkThread then pcall(function() task.cancel(Runtime.afkThread) end) end
     if Runtime.guiThread then pcall(function() task.cancel(Runtime.guiThread) end) end
     if guiWindow then pcall(function() guiWindow:Destroy() end); guiWindow = nil end
     if followState.savedWalkSpeed then
@@ -908,6 +1228,14 @@ local API = {
         print("[SunlitESP] Rarities: " .. raritySetString())
         return true
     end,
+    setAfk = function(on)
+        CONFIG.AfkEnabled = on and true or false
+        if CONFIG.AfkEnabled then CONFIG.AutoLassoFollow = true end
+        saveEspConfig()
+        print("[SunlitESP] AFK loop " .. (CONFIG.AfkEnabled and "ON" or "OFF"))
+        return CONFIG.AfkEnabled
+    end,
+    afkStatus = function() return afkStatus() end,
     stats = function()
         local wild, owned, other = 0, 0, 0
         for _, e in ipairs(entries) do
@@ -1071,6 +1399,58 @@ local function buildGui()
         Callback = function() API.list() end,
     })
 
+    local afkTab = window:Tab({Title = "AFK Farm", Icon = "moon"})
+
+    afkTab:Toggle({
+        Title = "AFK Catch Loop",
+        Desc = "Finds a horse, lassos, chases, pats, bonds - fully automatic",
+        Value = CONFIG.AfkEnabled,
+        Callback = function(state)
+            CONFIG.AfkEnabled = state
+            if state then CONFIG.AutoLassoFollow = true end
+            saveEspConfig()
+            print("[SunlitESP] AFK loop " .. (state and "ON" or "OFF"))
+        end,
+    })
+
+    afkTab:Dropdown({
+        Title = "AFK Target",
+        Desc = "Selected rarities first, or highest available in the map",
+        Values = {"Selected rarities", "Highest available"},
+        Value = CONFIG.AfkTargetMode == "highest" and "Highest available" or "Selected rarities",
+        Callback = function(selected)
+            CONFIG.AfkTargetMode = selected == "Highest available" and "highest" or "selected"
+            saveEspConfig()
+            print("[SunlitESP] AFK target mode: " .. CONFIG.AfkTargetMode)
+        end,
+    })
+
+    afkTab:Toggle({
+        Title = "Auto Pat",
+        Desc = "Pats the horse automatically when it winds down",
+        Value = CONFIG.AfkAutoPat,
+        Callback = function(state)
+            CONFIG.AfkAutoPat = state
+            saveEspConfig()
+        end,
+    })
+
+    afkTab:Toggle({
+        Title = "Auto Bond",
+        Desc = "Answers bond minigame rounds (guide/hold/clue solver)",
+        Value = CONFIG.AfkAutoBond,
+        Callback = function(state)
+            CONFIG.AfkAutoBond = state
+            saveEspConfig()
+        end,
+    })
+
+    afkTab:Button({
+        Title = "AFK Status (console)",
+        Icon = "activity",
+        Callback = function() print("[SunlitESP] " .. afkStatus()) end,
+    })
+
     print("[SunlitESP] mini GUI loaded (WindUI)")
 end
 
@@ -1147,6 +1527,13 @@ Runtime.scanThread = task.spawn(function()
         pcall(function() rescan(false) end)
         pcall(autoTpStep)
         task.wait(CONFIG.ScanInterval)
+    end
+end)
+
+Runtime.afkThread = task.spawn(function()
+    while Runtime.alive do
+        pcall(afkStep)
+        task.wait(0.25)
     end
 end)
 pcall(function() rescan(false) end)
