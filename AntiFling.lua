@@ -1,8 +1,10 @@
 -- AntiFling - client-side fling protection that leaves normal physics alone.
 -- No Anchored, no PlatformStand, no velocity fighting at walking/falling/
 -- disaster speeds. Other *players* ghost through you (their character parts
--- get CanCollide/CanTouch = false on your client only; world and disaster
--- parts are never touched). The velocity guard only acts on spike frames:
+-- get CanCollide/CanTouch = false on your client only), and loose parts
+-- moving faster than the ghost speed near you (ring/orbit fling parts) get
+-- the same local treatment until they slow down. Slow world and disaster
+-- parts are never touched. The velocity guard only acts on spike frames:
 --   1. extreme caps far above legit disaster physics: roll back one frame, and
 --   2. armed caps while a fast foreign character is near: clamp in place.
 -- Tier 2 never touches your position, and only speed gains count as spikes,
@@ -42,10 +44,22 @@ local CONFIG = {
     ArmedDuration = 0.8,         -- seconds protection stays armed after last sighting
 
     -- players-only ghost: you and other players pass through each other.
-    -- World/disaster/debris parts are never modified, so your own physics
+    -- Slow world/disaster/debris parts are never modified, so your own physics
     -- against the map stays completely normal.
     GhostPlayers = true,
     GhostSweepInterval = 0.25,   -- seconds between re-applying to new spawns/accessories
+
+    -- loose-part guard (ring/orbit flings): fast unanchored parts near you
+    -- (exploiter-controlled map parts, spawned fling parts) arm protection,
+    -- and over the ghost speed they are made non-collidable on your client
+    -- until they slow down. Ring drags you gradually, so spike caps alone
+    -- never saw it; removing the contact removes the drag entirely.
+    LoosePartGuard = true,
+    LooseScanInterval = 0.1,     -- seconds between spatial part scans
+    LooseDetectRadius = 20,
+    LooseArmSpeed = 90,          -- surface speed that arms protection
+    LooseGhostSpeed = 140,       -- surface speed that ghosts the part locally
+    LooseGhostExpire = 1.5,      -- seconds after last fast sighting to restore it
 
     Verbose = true,
 }
@@ -133,6 +147,98 @@ local function ghostedCount()
     return n
 end
 
+-- ============ LOOSE-PART GUARD ============ --
+local looseGhosted = setmetatable({}, {__mode = "k"}) -- part -> {collide=, touch=, lastSeen=}
+local lastLooseScan = 0
+local looseParams, looseParamsChar = nil, nil
+
+local function restoreLooseGhosted()
+    local parts = {}
+    for part in pairs(looseGhosted) do table.insert(parts, part) end
+    for _, part in ipairs(parts) do
+        local rec = looseGhosted[part]
+        looseGhosted[part] = nil
+        if rec then
+            pcall(function()
+                if part.Parent then
+                    part.CanCollide = rec.collide
+                    part.CanTouch = rec.touch
+                end
+            end)
+        end
+    end
+end
+
+local function looseGhostedCount()
+    local n = 0
+    for _ in pairs(looseGhosted) do n = n + 1 end
+    return n
+end
+
+local function scanLooseParts(myChar, myRoot)
+    if not CONFIG.Enabled or not CONFIG.LoosePartGuard then return end
+    local now = os.clock()
+
+    -- restore parts that stopped being fast (or were destroyed) a while ago
+    local expired = {}
+    for part, rec in pairs(looseGhosted) do
+        if not part.Parent or (now - rec.lastSeen) > CONFIG.LooseGhostExpire then
+            table.insert(expired, part)
+        end
+    end
+    for _, part in ipairs(expired) do
+        local rec = looseGhosted[part]
+        looseGhosted[part] = nil
+        if rec then
+            pcall(function()
+                if part.Parent then
+                    part.CanCollide = rec.collide
+                    part.CanTouch = rec.touch
+                end
+            end)
+        end
+    end
+
+    if looseParamsChar ~= myChar then
+        looseParamsChar = myChar
+        looseParams = OverlapParams.new()
+        looseParams.FilterType = Enum.RaycastFilterType.Exclude
+        looseParams.FilterDescendantsInstances = {myChar}
+        looseParams.MaxParts = 256
+    end
+
+    local ok, parts = pcall(function()
+        return workspace:GetPartBoundsInBox(myRoot.CFrame, Vector3.new(40, 20, 40), looseParams)
+    end)
+    if not ok or type(parts) ~= "table" then return end
+
+    for _, part in ipairs(parts) do
+        if part.Parent and not ghosted[part] then
+            local dist = (part.Position - myRoot.Position).Magnitude
+            if dist < CONFIG.LooseDetectRadius then
+                local radiusFactor = math.clamp(part.Size.Magnitude * 0.5, 1, 6)
+                local speed = part.AssemblyLinearVelocity.Magnitude
+                    + part.AssemblyAngularVelocity.Magnitude * radiusFactor
+                if speed > CONFIG.LooseArmSpeed then
+                    armedUntil = math.max(armedUntil, now + CONFIG.ArmedDuration)
+                end
+                if speed > CONFIG.LooseGhostSpeed then
+                    local rec = looseGhosted[part]
+                    if not rec then
+                        rec = {collide = part.CanCollide, touch = part.CanTouch, lastSeen = now}
+                        looseGhosted[part] = rec
+                    end
+                    rec.lastSeen = now
+                    pcall(function()
+                        part.CanCollide = false
+                        part.CanTouch = false
+                    end)
+                end
+            end
+        end
+    end
+end
+
 local function getLocal()
     local char = player.Character
     if char ~= cached.char then
@@ -212,7 +318,7 @@ local function onHeartbeat()
         sweepGhostPlayers()
     end
 
-    local _, hum, root = getLocal()
+    local myChar, hum, root = getLocal()
     if not root or not root.Parent or not hum or hum.Health <= 0 then
         lastSafe = nil
         prevVel = nil
@@ -227,6 +333,10 @@ local function onHeartbeat()
     end
 
     updateArmed(root)
+    if CONFIG.LoosePartGuard and (os.clock() - lastLooseScan) >= CONFIG.LooseScanInterval then
+        lastLooseScan = os.clock()
+        scanLooseParts(myChar, root)
+    end
     local armed = os.clock() <= armedUntil
 
     local vel = root.AssemblyLinearVelocity
@@ -316,6 +426,7 @@ local function shutdown()
     if not Runtime.alive then return end
     Runtime.alive = false
     restoreGhosted()
+    restoreLooseGhosted()
     for _, conn in ipairs(Runtime.connections) do
         pcall(function() conn:Disconnect() end)
     end
@@ -340,7 +451,10 @@ local API = {
         end
         lastSafe = nil
         prevVel = nil
-        if not CONFIG.Enabled then restoreGhosted() end
+        if not CONFIG.Enabled then
+            restoreGhosted()
+            restoreLooseGhosted()
+        end
         print("[AntiFling] " .. (CONFIG.Enabled and "ON" or "OFF"))
         return CONFIG.Enabled
     end,
@@ -356,10 +470,10 @@ local API = {
     end,
     stats = function()
         return string.format(
-            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d",
+            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d",
             tostring(CONFIG.Enabled), stats.blocks, stats.lastBlockKind,
             tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil),
-            tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount())
+            tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount())
     end,
     -- injects a fake fling spike into your own root; the next heartbeat
     -- should roll it back and bump the block counter
