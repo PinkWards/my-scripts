@@ -19,6 +19,7 @@ local CONFIG = {
     AutoLassoFollow = true,    -- chase your lassoed horse automatically (ChaseTarget highlight)
     AfkEnabled = false,        -- AFK tab master switch (persisted)
     AfkTargetMode = "selected", -- "selected" rarities first | "highest" highest available overall
+    AfkHuntRarity = "Any",     -- exact tier AFK farms when set ("Any" = use target mode above)
     AfkAutoPat = true,
     AfkAutoBond = true,
     AfkAutoClaim = true,       -- dismiss the Tamed reveal card (mount is already owned on catch)
@@ -89,6 +90,7 @@ local function saveEspConfig()
             AutoLassoFollow = CONFIG.AutoLassoFollow,
             AfkEnabled = CONFIG.AfkEnabled,
             AfkTargetMode = CONFIG.AfkTargetMode,
+            AfkHuntRarity = CONFIG.AfkHuntRarity,
             AfkAutoPat = CONFIG.AfkAutoPat,
             AfkAutoBond = CONFIG.AfkAutoBond,
             AfkAutoClaim = CONFIG.AfkAutoClaim,
@@ -120,6 +122,9 @@ local function loadEspConfig()
     if type(data.AutoLassoFollow) == "boolean" then CONFIG.AutoLassoFollow = data.AutoLassoFollow end
     if data.AfkTargetMode == "selected" or data.AfkTargetMode == "highest" then
         CONFIG.AfkTargetMode = data.AfkTargetMode
+    end
+    if data.AfkHuntRarity == "Any" or FALLBACK_INDEX[data.AfkHuntRarity] then
+        CONFIG.AfkHuntRarity = data.AfkHuntRarity
     end
     if type(data.AfkEnabled) == "boolean" then CONFIG.AfkEnabled = data.AfkEnabled end
     if type(data.AfkAutoPat) == "boolean" then CONFIG.AfkAutoPat = data.AfkAutoPat end
@@ -1010,6 +1015,14 @@ local function pickAfkTarget(root)
             best, bestDist = e, dist
         end
     end
+    -- exact-tier hunt overrides both modes: only that rarity, nothing else
+    local hunt = CONFIG.AfkHuntRarity or "Any"
+    if hunt ~= "Any" then
+        for _, e in ipairs(all) do
+            if e.info.id == hunt then consider(e) end
+        end
+        return best
+    end
     if CONFIG.AfkTargetMode == "selected" then
         for _, e in ipairs(all) do
             if CONFIG.Rarities[e.info.id] then consider(e) end
@@ -1291,6 +1304,16 @@ local API = {
         return CONFIG.AfkEnabled
     end,
     afkStatus = function() return afkStatus() end,
+    setHuntRarity = function(id)
+        if id ~= "Any" and not FALLBACK_INDEX[id] then return false end
+        CONFIG.AfkHuntRarity = id
+        if afk.targetEntry and id ~= "Any" and afk.targetEntry.info.id ~= id then
+            afk.targetEntry = nil
+        end
+        saveEspConfig()
+        print("[SunlitESP] AFK hunt rarity: " .. id)
+        return true
+    end,
     stats = function()
         local wild, owned, other = 0, 0, 0
         for _, e in ipairs(entries) do
@@ -1298,8 +1321,8 @@ local API = {
             elseif e.kind == "owned" then owned = owned + 1
             else other = other + 1 end
         end
-        return string.format("enabled=%s tracked wild=%d owned=%d other=%d rarities=%s autoTp=%s",
-            tostring(CONFIG.Enabled), wild, owned, other, raritySetString(), tostring(CONFIG.AutoTpMode))
+        return string.format("enabled=%s tracked wild=%d owned=%d other=%d rarities=%s hunt=%s autoTp=%s",
+            tostring(CONFIG.Enabled), wild, owned, other, raritySetString(), tostring(CONFIG.AfkHuntRarity), tostring(CONFIG.AutoTpMode))
     end,
 }
 
@@ -1477,6 +1500,21 @@ local function buildGui()
             CONFIG.AfkTargetMode = selected == "Highest available" and "highest" or "selected"
             saveEspConfig()
             print("[SunlitESP] AFK target mode: " .. CONFIG.AfkTargetMode)
+        end,
+    })
+
+    afkTab:Dropdown({
+        Title = "Hunt Rarity",
+        Desc = "Exact tier AFK farms (Any = follow the target mode above)",
+        Values = {"Any", "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Divine", "Secret", "Luminous", "Event", "Exclusive", "Developer"},
+        Value = CONFIG.AfkHuntRarity,
+        Callback = function(selected)
+            CONFIG.AfkHuntRarity = selected
+            if afk.targetEntry and selected ~= "Any" and afk.targetEntry.info.id ~= selected then
+                afk.targetEntry = nil
+            end
+            saveEspConfig()
+            print("[SunlitESP] AFK hunt rarity: " .. selected)
         end,
     })
 
