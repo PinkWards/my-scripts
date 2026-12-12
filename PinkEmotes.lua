@@ -633,7 +633,7 @@ local function overlayCustomSlots(allAnimData)
     if not slots or not next(slots) then return allAnimData end
     for slotName, info in pairs(slots) do
         if type(info) == "table" and info.id then
-            local bundled = getBundled(info.id)
+            local bundled = info.bundledItems or getBundled(info.id)
             if bundled then
                 for sn, anims in pairs(collectBundleAnimData(bundled, slotName)) do
                     if sn:lower() == slotName:lower() then
@@ -708,16 +708,18 @@ local function applySlotFromBundle(slotName, bundleData)
     end
     if not targetAnims or #targetAnims == 0 then return false end
 
-    -- PACK mode pauses the custom layer: saved, applied on mode switch
+    -- PACK mode pauses the custom layer: saved, applied on mode switch.
+    -- bundledItems are stored with the slot so execute/respawn restores never
+    -- depend on the in-memory anims cache being populated yet.
     if State.config.ActiveAnimMode == "pack" then
-        State.config.CustomAnimSlots[slotName] = {id = bundleData.id, name = bundleData.name}
+        State.config.CustomAnimSlots[slotName] = {id = bundleData.id, name = bundleData.name, bundledItems = bundled}
         SaveConfig()
         return true
     end
 
     local applied = applySlotWithFreeze(animate, slotName, targetAnims)
     if applied > 0 then
-        State.config.CustomAnimSlots[slotName] = {id = bundleData.id, name = bundleData.name}
+        State.config.CustomAnimSlots[slotName] = {id = bundleData.id, name = bundleData.name, bundledItems = bundled}
         SaveConfig()
         return true
     end
@@ -747,7 +749,7 @@ local function applyAllCustomSlots()
         local allAnimData = {}
         for slotName, info in pairs(State.config.CustomAnimSlots) do
             if type(info) == "table" and info.id then
-                local bundled = getBundled(info.id)
+                local bundled = info.bundledItems or getBundled(info.id)
                 if bundled then
                     for sn, anims in pairs(collectBundleAnimData(bundled, slotName)) do
                         if not allAnimData[sn] or #allAnimData[sn] == 0 then allAnimData[sn] = anims end
@@ -811,7 +813,14 @@ local function reapplySavedAnimations()
     -- custom layer always overrides the pack base for its slots (BOTH/CUSTOM)
     if mode ~= "pack" and hasCustom then overlayCustomSlots(merged) end
 
-    if not next(merged) then return false end
+    local slotCount = 0
+    for _ in pairs(merged) do slotCount = slotCount + 1 end
+    print(string.format("[PinkEmotes] reapply mode=%s pack=%s custom=%s slots=%d",
+        mode, tostring(hasLast and last.id or "none"), tostring(hasCustom), slotCount))
+    if not next(merged) then
+        warn("[PinkEmotes] reapply: saved data exists but no bundle data resolved (cache/network?)")
+        return false
+    end
     if player.Character ~= char then return false end
 
     State.applyingAnim = true
@@ -2084,14 +2093,15 @@ spawnTask(function()
 
     rebuildFavLookup()
     loadLastAnim()
-
-    -- Execute-time restore: put back the last-used pack/custom/mode now that
-    -- config and the saved pack are loaded, instead of relying on the initial
-    -- character handler racing this INIT. RE still governs later respawns.
-    print("[PinkEmotes] restoring last-used animations (mode=" .. tostring(State.config.ActiveAnimMode) .. ")")
-    queueReapplySavedAnimations(true)
     fetchEmotes()
     fetchAnims()
+
+    -- Execute-time restore: put back the last-used pack/custom/mode now that
+    -- config, the saved pack, AND the anims cache (getBundled fallback for
+    -- legacy custom slots saved without bundledItems) are all loaded.
+    -- RE still governs later respawns.
+    print("[PinkEmotes] restoring last-used animations (mode=" .. tostring(State.config.ActiveAnimMode) .. ")")
+    queueReapplySavedAnimations(true)
     refreshCustomLabels()
     State.cacheDirty = true
     refreshGrid()
