@@ -13,9 +13,17 @@ local CONFIG = {
     AutoTpMode = "off",        -- "off" | "nearest" | "best": auto-TP to qualifying horses
     AutoTpCooldown = 2,        -- seconds between auto-teleports
     AutoTpArrivalDist = 12,    -- studs: already there, don't TP again
+    AutoTpNeedsPrivacy = true, -- auto-TP waits while players are near you or the target
+    TpHopDistance = 35,        -- studs per hop (stepped movement, not a cross-map pop)
+    TpHopInterval = 0.07,      -- seconds between hops
     ShowWild = true,
-    ShowOwned = true,          -- your equipped mount (always shown)
-    ShowOtherMounts = true,    -- other players' equipped mounts (rarity-filtered)
+    ShowTracers = true,        -- lines from bottom-center of screen to each horse
+    WholeMapStream = true,     -- preload minimap zones so wilds show from anywhere
+    StreamZoneInterval = 3,    -- seconds between zone preload requests
+    StreamingRadius = 1024,    -- client StreamingTargetRadius while ESP runs (restored on unload)
+    KnownExpire = 300,         -- seconds a streamed-out wild's last-known marker stays
+    ShowOwned = false,         -- wild unowned horses only: owned/other mounts excluded
+    ShowOtherMounts = false,
     ScanInterval = 1,          -- seconds between world rescans (wilds rotate)
     OwnedRefreshInterval = 5,  -- seconds between GetState refreshes
 }
@@ -52,6 +60,7 @@ local FALLBACK_COLORS = {
 
 local Runtime = {alive = true, connections = {}, scanThread = nil, guiThread = nil}
 local guiWindow = nil
+local originalStreamRadius = nil
 
 local function trackConn(conn)
     if conn then table.insert(Runtime.connections, conn) end
@@ -138,16 +147,17 @@ local function newDrawing(kind)
     return d
 end
 
-local function setFor(model)
-    local s = setsByModel[model]
+local function setFor(key)
+    local s = setsByModel[key]
     if not s then
         s = {
             box = newDrawing("Square"),
             rarity = newDrawing("Text"),
             info = newDrawing("Text"),
             dist = newDrawing("Text"),
+            tracer = newDrawing("Line"),
         }
-        setsByModel[model] = s
+        setsByModel[key] = s
     end
     return s
 end
@@ -194,6 +204,19 @@ local function modelHeight(model)
     return 8
 end
 
+-- Last-known positions of wild horses by MountId. Horses stream out beyond
+-- the client's streaming radius; keeping their last seen spot lets the ESP
+-- keep showing them (marked last seen) from anywhere on the map.
+local knownWilds = {} -- mountId -> {info=, pos=, height=, at=}
+
+local function entryPosition(entry)
+    if entry.model and entry.model.Parent then
+        local ok, pivot = pcall(function() return entry.model:GetPivot() end)
+        if ok and pivot then return pivot.Position end
+    end
+    return entry.lastPos
+end
+
 local function collectEntries(includeBelowMin)
     local minIndex = rarityIndexOf(CONFIG.MinRarity)
     local out = {}
@@ -204,8 +227,16 @@ local function collectEntries(includeBelowMin)
             for _, model in ipairs(wild:GetChildren()) do
                 if model:IsA("Model") then
                     local info = classifyFromAttributes(model:GetAttributes())
+                    local height = modelHeight(model)
+                    local mid = model:GetAttribute("MountId")
+                    if mid then
+                        local okP, pivot = pcall(function() return model:GetPivot() end)
+                        if okP and pivot then
+                            knownWilds[tostring(mid)] = {info = info, pos = pivot.Position, height = height, at = os.clock()}
+                        end
+                    end
                     if includeBelowMin or info.index >= minIndex then
-                        out[#out + 1] = {model = model, kind = "wild", info = info, height = modelHeight(model)}
+                        out[#out + 1] = {model = model, key = model, kind = "wild", info = info, height = height, mountId = mid and tostring(mid) or nil}
                     end
                 end
             end
@@ -231,8 +262,8 @@ local function collectEntries(includeBelowMin)
                         end
                         if includeBelowMin or info.index >= minIndex or isMine then
                             out[#out + 1] = {
-                                model = child, kind = isMine and "owned" or "other",
-                                info = info, height = modelHeight(child),
+                                model = child, key = child, kind = isMine and "owned" or "other",
+                                info = info, height = modelHeight(child), mountId = mid,
                             }
                         end
                     end
@@ -240,23 +271,45 @@ local function collectEntries(includeBelowMin)
             end
         end
     end
+
+    -- streamed-out wilds: keep showing their last known position until expiry
+    if CONFIG.ShowWild then
+        local liveIds = {}
+        for _, e in ipairs(out) do
+            if e.kind == "wild" and e.mountId then liveIds[e.mountId] = true end
+        end
+        local now = os.clock()
+        for mid, known in pairs(knownWilds) do
+            if not liveIds[mid] then
+                if (now - known.at) > CONFIG.KnownExpire then
+                    knownWilds[mid] = nil
+                elseif includeBelowMin or known.info.index >= minIndex then
+                    out[#out + 1] = {
+                        model = nil, key = "stale:" .. mid, kind = "wild", stale = true,
+                        info = known.info, height = known.height, mountId = mid, lastPos = known.pos,
+                    }
+                end
+            end
+        end
+    end
+
     return out
 end
 
 local function rescan(includeBelowMin)
-    if (os.clock() - lastOwnedRefresh) >= CONFIG.OwnedRefreshInterval then
+    if CONFIG.ShowOwned and (os.clock() - lastOwnedRefresh) >= CONFIG.OwnedRefreshInterval then
         lastOwnedRefresh = os.clock()
         refreshOwned()
     end
     entries = collectEntries(includeBelowMin or false)
 
     local alive = {}
-    for _, e in ipairs(entries) do alive[e.model] = true end
+    for _, e in ipairs(entries) do alive[e.key] = true end
     local stale = {}
-    for model in pairs(setsByModel) do
-        if not alive[model] then table.insert(stale, model) end
+    for key in pairs(setsByModel) do
+        if not alive[key] then table.insert(stale, key) end
     end
-    for _, model in ipairs(stale) do removeSet(model) end
+    for _, key in ipairs(stale) do removeSet(key) end
 end
 
 -- ============ TELEPORT ============ --
@@ -268,19 +321,34 @@ local function tpToEntry(entry)
         print("[SunlitESP] TP failed: no living character")
         return false
     end
-    local ok, pivot = pcall(function() return entry.model:GetPivot() end)
-    if not ok or not pivot then
+    local target = entryPosition(entry)
+    if not target then
         print("[SunlitESP] TP failed: horse model gone")
         return false
     end
-    local target = pivot.Position
     local away = root.Position - target
     away = Vector3.new(away.X, 0, away.Z)
     local dir = away.Magnitude > 0.1 and away.Unit or root.CFrame.LookVector
     local dest = target - dir * 7 + Vector3.new(0, 3.5, 0)
+    -- stepped movement instead of one cross-map pop: hops of TpHopDistance
+    -- along a slight arc, so it reads as fast travel rather than a teleport
+    local startPos = root.Position
+    local total = (dest - startPos).Magnitude
+    if total > 70 then
+        local hops = math.ceil(total / CONFIG.TpHopDistance)
+        for i = 1, hops do
+            if not Runtime.alive or player.Character ~= char or hum.Health <= 0 then
+                return false
+            end
+            local alpha = i / hops
+            local pos = startPos:Lerp(dest, alpha) + Vector3.new(0, math.sin(alpha * math.pi) * 4, 0)
+            root.CFrame = CFrame.lookAt(pos, Vector3.new(target.X, pos.Y, target.Z))
+            task.wait(CONFIG.TpHopInterval)
+        end
+    end
     root.CFrame = CFrame.lookAt(dest, Vector3.new(target.X, dest.Y, target.Z))
     print(string.format("[SunlitESP] TP -> %s (%s) %s", entry.kind,
-        tostring(entry.info.id), tostring(entry.info.name or entry.model.Name)))
+        tostring(entry.info.id), tostring(entry.info.name or (entry.model and entry.model.Name) or "wild horse")))
     return true
 end
 
@@ -288,10 +356,10 @@ local function pickEntry(bestMode)
     rescan(false)
     local best, bestDist = nil, math.huge
     for _, e in ipairs(entries) do
-        local ok, pivot = pcall(function() return e.model:GetPivot() end)
-        if ok and pivot then
+        local pos = entryPosition(e)
+        if pos then
             local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
-            local dist = root and (pivot.Position - root.Position).Magnitude or math.huge
+            local dist = root and (pos - root.Position).Magnitude or math.huge
             e._dist = dist
             if bestMode == "best" then
                 if not best or e.info.index > best.info.index
@@ -340,39 +408,45 @@ trackConn(RunService.RenderStepped:Connect(function()
     local camera = workspace.CurrentCamera
     if not camera or not CONFIG.Enabled then return end
 
+    local vp = camera.ViewportSize
+    local tracerFrom = Vector2.new(vp.X / 2, vp.Y - 2)
+
     for _, entry in ipairs(entries) do
-        local s = setsByModel[entry.model]
-        if not s or not entry.model.Parent then
-            if s then hideSet(s) end
+        local s = setFor(entry.key)
+        local pos = entryPosition(entry)
+        local camPos = camera.CFrame.Position
+        if not pos or (pos - camPos).Magnitude > CONFIG.MaxDistance then
+            hideSet(s)
         else
-            local ok, pivot = pcall(function() return entry.model:GetPivot() end)
-            local camPos = camera.CFrame.Position
-            if not ok or not pivot or (pivot.Position - camPos).Magnitude > CONFIG.MaxDistance then
-                hideSet(s)
+            local center = project(camera, pos)
+            local top = project(camera, pos + Vector3.new(0, entry.height * 0.5, 0))
+            local bottom = project(camera, pos - Vector3.new(0, entry.height * 0.5, 0))
+            if not center or not top or not bottom then
+                -- off-screen/behind: show a screen-edge indicator so the
+                -- horse is visible from anywhere, with direction + distance
+                local edgePos, arrow = edgeIndicator(camera, pos)
+                local dist = (pos - camPos).Magnitude
+                s.box.Visible = false
+                s.info.Visible = false
+                s.dist.Visible = false
+                s.rarity.Visible = true
+                s.rarity.Text = string.format("%s %s [%d studs]", arrow, entry.info.id, math.floor(dist))
+                s.rarity.Size = 15
+                s.rarity.Center = true
+                s.rarity.Color = entry.info.color
+                s.rarity.Position = edgePos
+                s.tracer.Visible = CONFIG.ShowTracers
+                s.tracer.Color = entry.info.color
+                s.tracer.Thickness = 1
+                s.tracer.Transparency = 0.55
+                s.tracer.From = tracerFrom
+                s.tracer.To = edgePos
             else
-                local center = project(camera, pivot.Position)
-                local top = project(camera, pivot.Position + Vector3.new(0, entry.height * 0.5, 0))
-                local bottom = project(camera, pivot.Position - Vector3.new(0, entry.height * 0.5, 0))
-                if not center or not top or not bottom then
-                    -- off-screen/behind: show a screen-edge indicator so the
-                    -- horse is visible from anywhere, with direction + distance
-                    local edgePos, arrow = edgeIndicator(camera, pivot.Position)
-                    local dist = (pivot.Position - camPos).Magnitude
-                    s.box.Visible = false
-                    s.info.Visible = false
-                    s.dist.Visible = false
-                    s.rarity.Visible = true
-                    s.rarity.Text = string.format("%s %s [%d studs]", arrow, entry.info.id, math.floor(dist))
-                    s.rarity.Size = 15
-                    s.rarity.Center = true
-                    s.rarity.Color = entry.info.color
-                    s.rarity.Position = edgePos
-                else
-                    local h = math.abs(bottom.Y - top.Y)
-                    local w = math.max(h * 0.9, 6)
-                    local x = top.X - w / 2
-                    local y = math.min(top.Y, bottom.Y)
-                    local dist = (pivot.Position - camPos).Magnitude
+                local h = math.abs(bottom.Y - top.Y)
+                local w = math.max(h * 0.9, 6)
+                local x = top.X - w / 2
+                local y = math.min(top.Y, bottom.Y)
+                local dist = (pos - camPos).Magnitude
 
                     if h >= 8 then
                         s.box.Visible = true
@@ -395,6 +469,7 @@ trackConn(RunService.RenderStepped:Connect(function()
                     s.rarity.Position = Vector2.new(labelX, y - 34)
 
                     local second = entry.info.name or (tostring(entry.info.breed) .. " " .. tostring(entry.info.coat))
+                    if entry.stale then second = second .. " (last seen)" end
                     s.info.Visible = true
                     s.info.Text = second
                     s.info.Size = 12
@@ -408,10 +483,16 @@ trackConn(RunService.RenderStepped:Connect(function()
                     s.dist.Center = true
                     s.dist.Color = Color3.new(0.95, 0.95, 0.95)
                     s.dist.Position = Vector2.new(labelX, y + h + 2)
+
+                    s.tracer.Visible = CONFIG.ShowTracers
+                    s.tracer.Color = entry.info.color
+                    s.tracer.Thickness = 1
+                    s.tracer.Transparency = 0.55
+                    s.tracer.From = tracerFrom
+                    s.tracer.To = center
                 end
             end
         end
-    end
 end))
 
 -- Auto-TP: fly straight to the nearest/best qualifying horse the ESP shows.
@@ -429,9 +510,9 @@ local function autoTpStep()
 
     local best, bestDist = nil, math.huge
     for _, e in ipairs(entries) do
-        local ok, pivot = pcall(function() return e.model:GetPivot() end)
-        if ok and pivot then
-            local dist = (pivot.Position - root.Position).Magnitude
+        local pos = entryPosition(e)
+        if pos then
+            local dist = (pos - root.Position).Magnitude
             e._dist = dist
             if mode == "best" then
                 if not best or e.info.index > best.info.index
@@ -446,6 +527,22 @@ local function autoTpStep()
     if not best then return end
     if bestDist <= CONFIG.AutoTpArrivalDist then return end
     if (os.clock() - lastAutoTpAt) < CONFIG.AutoTpCooldown then return end
+    -- stay inconspicuous: don't auto-TP while another player is near you
+    -- or near the destination horse
+    if CONFIG.AutoTpNeedsPrivacy then
+        local targetPos = entryPosition(best)
+        if targetPos then
+            for _, other in ipairs(Players:GetPlayers()) do
+                if other ~= player and other.Character then
+                    local oRoot = other.Character:FindFirstChild("HumanoidRootPart")
+                    if oRoot and ((oRoot.Position - root.Position).Magnitude < 35
+                        or (oRoot.Position - targetPos).Magnitude < 35) then
+                        return
+                    end
+                end
+            end
+        end
+    end
     lastAutoTpAt = os.clock()
     tpToEntry(best)
 end
@@ -457,6 +554,10 @@ local function shutdown()
     if Runtime.scanThread then pcall(function() task.cancel(Runtime.scanThread) end) end
     if Runtime.guiThread then pcall(function() task.cancel(Runtime.guiThread) end) end
     if guiWindow then pcall(function() guiWindow:Destroy() end); guiWindow = nil end
+    if originalStreamRadius then
+        pcall(function() workspace.StreamingTargetRadius = originalStreamRadius end)
+        originalStreamRadius = nil
+    end
     for _, conn in ipairs(Runtime.connections) do pcall(function() conn:Disconnect() end) end
     Runtime.connections = {}
     local models = {}
@@ -478,9 +579,9 @@ local API = {
         rescan(true)
         local rows = {}
         for _, e in ipairs(entries) do
-            local ok, pivot = pcall(function() return e.model:GetPivot() end)
+            local pos = entryPosition(e)
             local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
-            local dist = (ok and root) and math.floor((pivot.Position - root.Position).Magnitude) or -1
+            local dist = (pos and root) and math.floor((pos - root.Position).Magnitude) or -1
             rows[#rows + 1] = {
                 index = e.info.index,
                 text = string.format("%s %-10s %-4s %-16s %-12s dist=%d", e.kind,
@@ -524,11 +625,27 @@ G.SunlitESP = API
 
 -- ============ MINI GUI (WindUI) ============ --
 local function buildGui()
-    local okLib, WindUI = pcall(function()
-        return loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
-    end)
-    if not okLib or type(WindUI) ~= "table" then
-        warn("[SunlitESP] WindUI failed to load (" .. tostring(WindUI) .. ") - ESP continues without GUI; use getgenv().SunlitESP API")
+    -- latest release first, raw dist fallback; HttpGet to github.com is
+    -- intermittently unreachable, so retry across both hosts before giving up
+    local urls = {
+        "https://github.com/Footagesus/WindUI/releases/latest/download/main.lua",
+        "https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua",
+        "https://github.com/Footagesus/WindUI/releases/latest/download/main.lua",
+    }
+    local WindUI, lastErr = nil, nil
+    for _, url in ipairs(urls) do
+        local okLib, lib = pcall(function()
+            return loadstring(game:HttpGet(url))()
+        end)
+        if okLib and type(lib) == "table" then
+            WindUI = lib
+            break
+        end
+        lastErr = lib
+        task.wait(2)
+    end
+    if not WindUI then
+        warn("[SunlitESP] WindUI failed to load (" .. tostring(lastErr) .. ") - ESP continues without GUI; use getgenv().SunlitESP API")
         return
     end
     local window = WindUI:CreateWindow({
@@ -538,7 +655,7 @@ local function buildGui()
         Size = UDim2.fromOffset(440, 340),
         MinSize = Vector2.new(360, 280),
         Theme = "Dark",
-        ToggleKey = Enum.KeyCode.LeftShift,
+        ToggleKey = Enum.KeyCode.RightShift,
     })
     guiWindow = window
     local tab = window:Tab({Title = "Horse ESP", Icon = "eye"})
@@ -576,6 +693,24 @@ local function buildGui()
         end,
     })
 
+    tab:Toggle({
+        Title = "Tracers",
+        Desc = "Lines from the bottom of your screen to each horse",
+        Value = CONFIG.ShowTracers,
+        Callback = function(state)
+            CONFIG.ShowTracers = state
+        end,
+    })
+
+    tab:Toggle({
+        Title = "Whole-map Stream",
+        Desc = "Preload meadow zones so wilds show from anywhere",
+        Value = CONFIG.WholeMapStream,
+        Callback = function(state)
+            CONFIG.WholeMapStream = state
+        end,
+    })
+
     tab:Button({
         Title = "TP Nearest",
         Icon = "navigation",
@@ -604,10 +739,43 @@ Runtime.guiThread = task.spawn(function()
     end
 end)
 
+-- Whole-map visibility: periodically preload the next minimap zone so wild
+-- horses far from you stream in and the ESP can show them from anywhere.
+local streamZones, streamZoneIdx, lastStreamAt = nil, 1, 0
+
+local function streamStep()
+    if not CONFIG.WholeMapStream then return end
+    local now = os.clock()
+    if (now - lastStreamAt) < CONFIG.StreamZoneInterval then return end
+    lastStreamAt = now
+    if not streamZones then
+        streamZones = {}
+        local folder = ReplicatedStorage:FindFirstChild("MinimapZones")
+        if folder then
+            for _, c in ipairs(folder:GetChildren()) do
+                local ok, v = pcall(function() return c.Value end)
+                if ok and typeof(v) == "CFrame" then
+                    table.insert(streamZones, v.Position)
+                end
+            end
+        end
+    end
+    if #streamZones == 0 then return end
+    local pos = streamZones[streamZoneIdx]
+    streamZoneIdx = (streamZoneIdx % #streamZones) + 1
+    pcall(function() return player:RequestStreamAroundAsync(pos) end)
+end
+
+pcall(function()
+    originalStreamRadius = workspace.StreamingTargetRadius
+    workspace.StreamingTargetRadius = CONFIG.StreamingRadius
+end)
+
 Runtime.scanThread = task.spawn(function()
     while Runtime.alive do
         pcall(function() rescan(false) end)
         pcall(autoTpStep)
+        pcall(streamStep)
         task.wait(CONFIG.ScanInterval)
     end
 end)
