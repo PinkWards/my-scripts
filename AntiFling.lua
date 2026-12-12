@@ -56,9 +56,10 @@ local CONFIG = {
     -- never saw it; removing the contact removes the drag entirely.
     LoosePartGuard = true,
     LooseScanInterval = 0.1,     -- seconds between spatial part scans
-    LooseDetectRadius = 20,
-    LooseArmSpeed = 90,          -- surface speed that arms protection
-    LooseGhostSpeed = 140,       -- surface speed that ghosts the part locally
+    LooseArmSpeed = 60,          -- contact speed at your position that arms protection
+    LooseGhostSpeed = 100,       -- contact speed that ghosts the part locally
+    LooseCloseGhostSpeed = 50,   -- contact speed that ghosts when the part surface is within CloseGhostDistance
+    LooseCloseGhostDistance = 8, -- studs from your root to the part surface (approx)
     LooseGhostExpire = 1.5,      -- seconds after last fast sighting to restore it
 
     Verbose = true,
@@ -151,6 +152,7 @@ end
 local looseGhosted = setmetatable({}, {__mode = "k"}) -- part -> {collide=, touch=, lastSeen=}
 local lastLooseScan = 0
 local looseParams, looseParamsChar = nil, nil
+local looseMaxSpeed, looseScanParts = 0, 0
 
 local function restoreLooseGhosted()
     local parts = {}
@@ -204,36 +206,47 @@ local function scanLooseParts(myChar, myRoot)
         looseParams = OverlapParams.new()
         looseParams.FilterType = Enum.RaycastFilterType.Exclude
         looseParams.FilterDescendantsInstances = {myChar}
-        looseParams.MaxParts = 256
+        looseParams.MaxParts = 1024
     end
 
     local ok, parts = pcall(function()
-        return workspace:GetPartBoundsInBox(myRoot.CFrame, Vector3.new(40, 20, 40), looseParams)
+        return workspace:GetPartBoundsInBox(myRoot.CFrame, Vector3.new(48, 24, 48), looseParams)
     end)
     if not ok or type(parts) ~= "table" then return end
 
+    looseScanParts = #parts
+    looseMaxSpeed = 0
+    local myPos = myRoot.Position
     for _, part in ipairs(parts) do
         if part.Parent and not ghosted[part] then
-            local dist = (part.Position - myRoot.Position).Magnitude
-            if dist < CONFIG.LooseDetectRadius then
-                local radiusFactor = math.clamp(part.Size.Magnitude * 0.5, 1, 6)
-                local speed = part.AssemblyLinearVelocity.Magnitude
-                    + part.AssemblyAngularVelocity.Magnitude * radiusFactor
-                if speed > CONFIG.LooseArmSpeed then
-                    armedUntil = math.max(armedUntil, now + CONFIG.ArmedDuration)
+            -- contact velocity at your position: linear part velocity plus the
+            -- surface sweep from assembly spin, omega x (you - part centre).
+            -- The box query already proves proximity by overlap, so no centre
+            -- distance gate: big ring/map parts have centres far away while
+            -- their surfaces are sweeping straight through you.
+            local offset = myPos - part.Position
+            local contactSpeed = (part.AssemblyLinearVelocity
+                + part.AssemblyAngularVelocity:Cross(offset)).Magnitude
+            if contactSpeed > looseMaxSpeed then looseMaxSpeed = contactSpeed end
+            local surfaceDist = offset.Magnitude - part.Size.Magnitude * 0.5
+
+            if contactSpeed > CONFIG.LooseArmSpeed then
+                armedUntil = math.max(armedUntil, now + CONFIG.ArmedDuration)
+            end
+            local shouldGhost = contactSpeed > CONFIG.LooseGhostSpeed
+                or (contactSpeed > CONFIG.LooseCloseGhostSpeed
+                    and surfaceDist < CONFIG.LooseCloseGhostDistance)
+            if shouldGhost then
+                local rec = looseGhosted[part]
+                if not rec then
+                    rec = {collide = part.CanCollide, touch = part.CanTouch, lastSeen = now}
+                    looseGhosted[part] = rec
                 end
-                if speed > CONFIG.LooseGhostSpeed then
-                    local rec = looseGhosted[part]
-                    if not rec then
-                        rec = {collide = part.CanCollide, touch = part.CanTouch, lastSeen = now}
-                        looseGhosted[part] = rec
-                    end
-                    rec.lastSeen = now
-                    pcall(function()
-                        part.CanCollide = false
-                        part.CanTouch = false
-                    end)
-                end
+                rec.lastSeen = now
+                pcall(function()
+                    part.CanCollide = false
+                    part.CanTouch = false
+                end)
             end
         end
     end
@@ -470,10 +483,11 @@ local API = {
     end,
     stats = function()
         return string.format(
-            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d",
+            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d",
             tostring(CONFIG.Enabled), stats.blocks, stats.lastBlockKind,
             tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil),
-            tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount())
+            tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount(),
+            looseMaxSpeed, looseScanParts)
     end,
     -- injects a fake fling spike into your own root; the next heartbeat
     -- should roll it back and bump the block counter
