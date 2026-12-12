@@ -25,6 +25,7 @@ local CONFIG = {
     AfkAutoClaim = true,       -- dismiss the Tamed reveal card (mount is already owned on catch)
     AfkExplore = true,         -- when no target is streamed in, TP-walk zone to zone to render/find horses
     AfkExploreDwell = 8,       -- seconds minimum stay per zone before moving on
+    AfkExploreMinHopDist = 800, -- minimum studs from your current position to the next explore zone
     AfkExploreCooldown = 60,   -- seconds a visited zone stays out of the pick pool
     AfkExploreMinRarities = {Epic = true, Legendary = true, Mythic = true, Divine = true, Secret = true, Luminous = true, Event = true, Exclusive = true, Developer = true}, -- Highest mode: keep exploring until one of these tiers is around (empty = any)
     LassoFollowDist = 14,      -- studs to hold from the horse while it runs (snap range is 28)
@@ -100,6 +101,7 @@ local function saveEspConfig()
             AfkAutoClaim = CONFIG.AfkAutoClaim,
             AfkExplore = CONFIG.AfkExplore,
             AfkExploreDwell = CONFIG.AfkExploreDwell,
+            AfkExploreMinHopDist = CONFIG.AfkExploreMinHopDist,
             AfkExploreCooldown = CONFIG.AfkExploreCooldown,
             AfkExploreMinRarities = CONFIG.AfkExploreMinRarities,
         }))
@@ -149,6 +151,9 @@ local function loadEspConfig()
     if type(data.AfkExplore) == "boolean" then CONFIG.AfkExplore = data.AfkExplore end
     if type(data.AfkExploreDwell) == "number" then
         CONFIG.AfkExploreDwell = math.clamp(data.AfkExploreDwell, 2, 30)
+    end
+    if type(data.AfkExploreMinHopDist) == "number" then
+        CONFIG.AfkExploreMinHopDist = math.clamp(data.AfkExploreMinHopDist, 0, 2000)
     end
     if type(data.AfkExploreCooldown) == "number" then
         CONFIG.AfkExploreCooldown = math.clamp(data.AfkExploreCooldown, 5, 300)
@@ -1063,7 +1068,7 @@ local afk = {
     chasePhase = nil, bondRound = nil, bondAt = 0, chosenKey = nil,
     targetEntry = nil, targetSince = 0, lastTpAt = 0, lastLassoAt = 0,
     lassoAttempts = 0, lassoEquipped = false, lastPatAt = 0, catchStartedAt = 0,
-    lastResult = nil, exploreIdx = 0, exploreArrivedAt = 0,
+    lastResult = nil, exploreIdx = 0, exploreArrivedAt = 0, exploreRetryAt = 0,
     exploreVisited = {}, exploreLastPos = nil, exploreCooldownUntil = {},
 }
 local afkBlacklist = {}
@@ -1332,13 +1337,13 @@ end
 -- Farthest unvisited zone from refPos (the last explored zone, or the
 -- character when no sweep has run yet) so roaming crosses the whole map
 -- instead of hopping between neighbouring zones.
-local function chooseFarthestZone(zones, refPos, visited, cooldowns, now)
+local function chooseFarthestZone(zones, refPos, visited, cooldowns, now, minDist)
     local bestIdx, bestDist = nil, -1
     for i, z in ipairs(zones) do
         local cooling = cooldowns and cooldowns[i] and cooldowns[i] > now
         if not visited[i] and not cooling then
             local d = (z.pos - refPos).Magnitude
-            if d > bestDist then
+            if d >= (minDist or 0) and d > bestDist then
                 bestIdx, bestDist = i, d
             end
         end
@@ -1351,39 +1356,36 @@ local function exploreStep(char, root, hum, now)
     local zones = getAfkZones()
     if #zones == 0 then return end
     if afk.exploreIdx == 0 then
-        -- farthest unvisited zone from the last explored zone; when every
-        -- zone has been visited, start a fresh whole-map sweep
-        local refPos = afk.exploreLastPos or root.Position
-        local bestIdx, bestDist = chooseFarthestZone(zones, refPos, afk.exploreVisited, afk.exploreCooldownUntil, now)
+        -- farthest unvisited zone from where you are NOW (not the last
+        -- explored zone), at least AfkExploreMinHopDist away, so every hop
+        -- crosses the map; when the sweep is exhausted, reset and go again
+        if afk.exploreRetryAt and now < afk.exploreRetryAt then return end
+        local refPos = root.Position
+        local minHop = CONFIG.AfkExploreMinHopDist or 800
+        local bestIdx, bestDist = chooseFarthestZone(zones, refPos, afk.exploreVisited, afk.exploreCooldownUntil, now, minHop)
         if not bestIdx then
-            -- whole sweep visited (or everything is cooling down): reset the
-            -- sweep, then ignore cooldowns only if still nothing is eligible
             afk.exploreVisited = {}
-            bestIdx, bestDist = chooseFarthestZone(zones, refPos, afk.exploreVisited, afk.exploreCooldownUntil, now)
+            bestIdx, bestDist = chooseFarthestZone(zones, refPos, afk.exploreVisited, afk.exploreCooldownUntil, now, minHop)
         end
         if not bestIdx then
-            bestIdx, bestDist = chooseFarthestZone(zones, refPos, {}, {})
+            -- every far zone is cooling down: wait briefly instead of
+            -- instantly re-picking the same farthest zone in a tight loop
+            afk.exploreRetryAt = now + 5
+            return
         end
-        if not bestIdx then bestIdx, bestDist = 1, 0 end
         afk.exploreIdx = bestIdx
         local z = zones[bestIdx]
         print(string.format("[SunlitESP] AFK exploring -> %s (%.0f studs)", z.name, bestDist))
-        -- zone markers sit near y=2 regardless of terrain; raycast down so
-        -- the destination root height stands on the actual ground there
+        -- destination height from a ground raycast when terrain is already
+        -- streamed in; far zones have NO geometry loaded yet (that's the
+        -- point of travelling there), so a miss just means "not streamed",
+        -- not void -- fall back to marker height and let the terrain-aware
+        -- hops + void rescue handle the approach
         local destY = z.pos.Y + 4
         local okRay, hit = pcall(function()
             return workspace:Raycast(Vector3.new(z.pos.X, z.pos.Y + 120, z.pos.Z), Vector3.new(0, -240, 0))
         end)
         if okRay and hit then destY = hit.Position.Y + 3.5 end
-        if not (okRay and hit) then
-            -- no ground under this zone marker: skip it this sweep instead
-            -- of hopping out over the void
-            print(string.format("[SunlitESP] AFK explore skipping %s (no ground)", z.name))
-            afk.exploreVisited[bestIdx] = true
-            afk.exploreCooldownUntil[bestIdx] = now + 120
-            afk.exploreIdx = 0
-            return
-        end
         local dest = Vector3.new(z.pos.X, destY, z.pos.Z)
         if steppedMoveTo(char, root, hum, dest, z.pos) then
             afk.exploreVisited[bestIdx] = true
@@ -1391,6 +1393,10 @@ local function exploreStep(char, root, hum, now)
             afk.exploreLastPos = z.pos
             afk.exploreArrivedAt = os.clock()
         else
+            -- failed hop (death/respawn/interrupt): don't retry this zone
+            -- in a loop, mark it visited + cooled and move on next tick
+            afk.exploreVisited[bestIdx] = true
+            afk.exploreCooldownUntil[bestIdx] = os.clock() + 120
             afk.exploreIdx = 0
         end
         return
@@ -1978,6 +1984,17 @@ local function buildGui()
         Step = 1,
         Callback = function(value)
             CONFIG.AfkExploreDwell = value
+            saveEspConfig()
+        end,
+    })
+
+    afkTab:Slider({
+        Title = "Explore Min Hop (studs)",
+        Desc = "Next zone must be at least this far from where you are now",
+        Value = {Min = 0, Max = 2000, Default = CONFIG.AfkExploreMinHopDist},
+        Step = 100,
+        Callback = function(value)
+            CONFIG.AfkExploreMinHopDist = value
             saveEspConfig()
         end,
     })
