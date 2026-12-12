@@ -31,6 +31,7 @@ local CONFIG = {
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
 local player = Players.LocalPlayer
 
 local G = getgenv()
@@ -60,6 +61,8 @@ local FALLBACK_COLORS = {
 
 local Runtime = {alive = true, connections = {}, scanThread = nil, guiThread = nil}
 local guiWindow = nil
+local guiVisible = true
+local lastGuiToggleAt = -10
 local originalStreamRadius = nil
 
 local function trackConn(conn)
@@ -584,6 +587,24 @@ local function autoTpStep()
     tpToEntry(best)
 end
 
+local function toggleGuiWindow()
+    if not guiWindow then return guiVisible end
+    local now = os.clock()
+    if (now - lastGuiToggleAt) < 0.25 then return guiVisible end
+    lastGuiToggleAt = now
+    local ok = pcall(function() guiWindow:Toggle() end)
+    if ok then
+        guiVisible = not guiVisible
+    elseif guiVisible then
+        pcall(function() guiWindow:Close() end)
+        guiVisible = false
+    else
+        pcall(function() guiWindow:Open() end)
+        guiVisible = true
+    end
+    return guiVisible
+end
+
 -- ============ SHUTDOWN / API ============ --
 local function shutdown()
     if not Runtime.alive then return end
@@ -645,6 +666,7 @@ local API = {
         print("[SunlitESP] AutoTP: " .. mode)
         return true
     end,
+    toggleGui = function() return toggleGuiWindow() end,
     setRarities = function(list)
         if type(list) ~= "table" then return false end
         local set = {}
@@ -703,9 +725,11 @@ local function buildGui()
         Size = UDim2.fromOffset(440, 340),
         MinSize = Vector2.new(360, 280),
         Theme = "Dark",
-        ToggleKey = Enum.KeyCode.RightShift,
+        -- no ToggleKey here: RightShift show/hide is handled by our own
+        -- InputBegan handler below (WindUI's built-in toggle proved unreliable)
     })
     guiWindow = window
+    guiVisible = true
     local tab = window:Tab({Title = "Horse ESP", Icon = "eye"})
 
     tab:Toggle({
@@ -810,6 +834,17 @@ Runtime.guiThread = task.spawn(function()
         warn("[SunlitESP] GUI build failed: " .. tostring(err))
     end
 end)
+
+-- RightShift show/hide: press-begin only, debounced in toggleGuiWindow, and
+-- ignored while typing in chat/a search box so capitals never flicker the GUI
+trackConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if input.KeyCode ~= Enum.KeyCode.RightShift then return end
+    if input.UserInputState ~= Enum.UserInputState.Begin then return end
+    -- no gameProcessed bail: if the game sinks RightShift for its own binding
+    -- the toggle must still fire; typing is covered by the textbox check
+    if UserInputService:GetFocusedTextBox() then return end
+    toggleGuiWindow()
+end))
 
 -- Whole-map visibility: periodically preload the next minimap zone so wild
 -- horses far from you stream in and the ESP can show them from anywhere.
