@@ -19,7 +19,7 @@ local CONFIG = {
     AutoLassoFollow = true,    -- chase your lassoed horse automatically (ChaseTarget highlight)
     LassoFollowDist = 14,      -- studs to hold from the horse while it runs (snap range is 28)
     LassoFollowPatDist = 6,    -- studs to close to when it stops/winded (pat prompt range)
-    LassoFollowSpeed = 240,    -- studs/s stepped chase speed
+    LassoFollowSpeed = 85,     -- WalkSpeed while following (realistic sprint, restored after)
     ShowWild = true,
     ShowTracers = true,        -- lines from bottom-center of screen to each horse
     WholeMapStream = true,     -- preload minimap zones so wilds show from anywhere
@@ -519,7 +519,20 @@ end
 -- the whole chase/winded/patting phase (removed again at bond). While that
 -- highlight exists on a wild horse, glide after it at follow distance so the
 -- server-side rope distance stays well inside the snap range (28 studs).
-local followState = {target = nil, lastPos = nil, lastAt = 0, vel = Vector3.zero, lastSearchAt = 0}
+local followState = {target = nil, lastPos = nil, lastAt = 0, vel = Vector3.zero, lastSearchAt = 0, savedWalkSpeed = nil}
+
+local function stopFollow(hum, root)
+    if followState.savedWalkSpeed and hum then
+        pcall(function() hum.WalkSpeed = followState.savedWalkSpeed end)
+    end
+    followState.savedWalkSpeed = nil
+    if hum and root then
+        pcall(function() hum:MoveTo(root.Position) end)
+    end
+    followState.target = nil
+    followState.lastPos = nil
+    followState.vel = Vector3.zero
+end
 
 local function findLassoTarget()
     local wild = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("WildMounts")
@@ -533,29 +546,40 @@ local function findLassoTarget()
 end
 
 trackConn(RunService.RenderStepped:Connect(function(dt)
-    if not Runtime.alive or not CONFIG.AutoLassoFollow then return end
+    if not Runtime.alive then return end
     dt = math.clamp(dt or 0.016, 0, 0.1)
 
     local char = player.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
     local hum = char and char:FindFirstChildOfClass("Humanoid")
-    if not root or not hum or hum.Health <= 0 or hum.Sit then
-        followState.target = nil
-        followState.lastPos = nil
-        followState.vel = Vector3.zero
+    if not CONFIG.AutoLassoFollow or not root or not hum or hum.Health <= 0 or hum.Sit then
+        if followState.target or followState.savedWalkSpeed then stopFollow(hum, root) end
         return
     end
 
     local now = os.clock()
-    if followState.target and not followState.target.Parent then
-        followState.target = nil
-        followState.lastPos = nil
+    -- re-verify the highlight periodically: bond phase and catch-end both
+    -- destroy it while the model still exists, which is when following stops
+    if followState.target then
+        if not followState.target.Parent then
+            stopFollow(hum, root)
+        elseif (now - followState.lastSearchAt) >= 0.25 then
+            followState.lastSearchAt = now
+            if not followState.target:FindFirstChild("ChaseTarget", true) then
+                stopFollow(hum, root)
+            end
+        end
+        if not followState.target then return end
     end
     if not followState.target then
         if (now - followState.lastSearchAt) < 0.25 then return end
         followState.lastSearchAt = now
         followState.target = findLassoTarget()
         if not followState.target then return end
+        if not followState.savedWalkSpeed then
+            followState.savedWalkSpeed = hum.WalkSpeed
+            hum.WalkSpeed = CONFIG.LassoFollowSpeed
+        end
     end
 
     local ok, pivot = pcall(function() return followState.target:GetPivot() end)
@@ -590,15 +614,15 @@ trackConn(RunService.RenderStepped:Connect(function(dt)
     local estDist = (Vector3.new(dest.X, 0, dest.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
     local lead = math.clamp(estDist / CONFIG.LassoFollowSpeed, 0, 0.6)
     dest = dest + vel * lead
-    dest = Vector3.new(dest.X, pos.Y + 3.5, dest.Z)
 
-    local toDest = dest - root.Position
-    local dist = toDest.Magnitude
-    if dist > 2 then
-        local step = math.min(dist, CONFIG.LassoFollowSpeed * dt)
-        root.CFrame = CFrame.lookAt(
-            root.Position + toDest.Unit * step,
-            Vector3.new(pos.X, root.Position.Y, pos.Z))
+    -- realistic movement: sprint via WalkSpeed + Humanoid:MoveTo pathing,
+    -- no CFrame hops. Your own WASD input still fights through if you steer.
+    -- WalkSpeed is re-set every frame: the game's gait controller rewrites
+    -- it (standing gait reads ~0), so a one-time set would be overwritten.
+    dest = Vector3.new(dest.X, root.Position.Y, dest.Z)
+    hum.WalkSpeed = CONFIG.LassoFollowSpeed
+    if (dest - root.Position).Magnitude > 1.5 then
+        hum:MoveTo(dest)
     end
 end))
 
@@ -697,6 +721,16 @@ end))
 -- Auto-TP: fly straight to the nearest/best qualifying horse the ESP shows.
 -- Arrival check + cooldown stop it re-teleporting every scan while close.
 local lastAutoTpAt = -10
+local autoTpTargetId = nil
+local autoTpDropdown = nil
+
+local function turnAutoTpOff()
+    CONFIG.AutoTpMode = "off"
+    autoTpTargetId = nil
+    if autoTpDropdown then
+        pcall(function() autoTpDropdown:Select("Off") end)
+    end
+end
 
 local function autoTpStep()
     local mode = CONFIG.AutoTpMode
@@ -724,7 +758,16 @@ local function autoTpStep()
         end
     end
     if not best then return end
-    if bestDist <= CONFIG.AutoTpArrivalDist then return end
+    -- one-and-done per activation: arriving, or the target horse vanishing
+    -- (caught/despawned), switches AutoTP off instead of chaining teleports
+    if bestDist <= CONFIG.AutoTpArrivalDist then
+        turnAutoTpOff()
+        return
+    end
+    if autoTpTargetId and best.mountId ~= autoTpTargetId then
+        turnAutoTpOff()
+        return
+    end
     if (os.clock() - lastAutoTpAt) < CONFIG.AutoTpCooldown then return end
     -- stay inconspicuous: don't auto-TP while another player is near you
     -- or near the destination horse
@@ -743,6 +786,7 @@ local function autoTpStep()
         end
     end
     lastAutoTpAt = os.clock()
+    autoTpTargetId = best.mountId
     tpToEntry(best)
 end
 
@@ -771,6 +815,12 @@ local function shutdown()
     if Runtime.scanThread then pcall(function() task.cancel(Runtime.scanThread) end) end
     if Runtime.guiThread then pcall(function() task.cancel(Runtime.guiThread) end) end
     if guiWindow then pcall(function() guiWindow:Destroy() end); guiWindow = nil end
+    if followState.savedWalkSpeed then
+        local c = player.Character
+        local h = c and c:FindFirstChildOfClass("Humanoid")
+        if h then pcall(function() h.WalkSpeed = followState.savedWalkSpeed end) end
+        followState.savedWalkSpeed = nil
+    end
     if originalStreamRadius then
         pcall(function() workspace.StreamingTargetRadius = originalStreamRadius end)
         originalStreamRadius = nil
@@ -822,6 +872,7 @@ local API = {
     setAutoTp = function(mode)
         if mode ~= "off" and mode ~= "nearest" and mode ~= "best" then return false end
         CONFIG.AutoTpMode = mode
+        autoTpTargetId = nil
         print("[SunlitESP] AutoTP: " .. mode)
         return true
     end,
@@ -937,13 +988,14 @@ local function buildGui()
     suppressRarityInit = false
 
     local autoTpLabels = {off = "Off", nearest = "Nearest", best = "Best"}
-    tab:Dropdown({
+    autoTpDropdown = tab:Dropdown({
         Title = "Auto TP",
-        Desc = "Fly straight to the qualifying horse the ESP shows",
+        Desc = "Fly straight to the qualifying horse the ESP shows (one trip, then off)",
         Values = {"Off", "Nearest", "Best"},
         Value = autoTpLabels[CONFIG.AutoTpMode] or "Off",
         Callback = function(selected)
             CONFIG.AutoTpMode = selected:lower()
+            autoTpTargetId = nil
             print("[SunlitESP] AutoTP: " .. CONFIG.AutoTpMode)
         end,
     })
