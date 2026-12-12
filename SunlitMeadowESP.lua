@@ -21,7 +21,7 @@ local CONFIG = {
     WholeMapStream = true,     -- preload minimap zones so wilds show from anywhere
     StreamZoneInterval = 2,    -- seconds between zone preload requests (2 zones per step)
     StreamingRadius = 1024,    -- client StreamingTargetRadius while ESP runs (restored on unload)
-    KnownExpire = 300,         -- seconds a streamed-out wild's last-known marker stays
+    KnownExpire = 90,          -- seconds a streamed-out wild's last-known marker stays
     ShowOwned = false,         -- wild unowned horses only: owned/other mounts excluded
     ShowOtherMounts = false,
     ScanInterval = 0.5,        -- seconds between world rescans (wilds rotate/spawn)
@@ -303,16 +303,22 @@ local function collectEntries(includeBelowMin)
         end
     end
 
-    -- streamed-out wilds: keep showing their last known position until expiry
+    -- streamed-out wilds: keep showing their last known position until expiry.
+    -- A missing horse well inside streaming range cannot have streamed out -
+    -- it was caught/despawned - so drop its marker on the next scan instead
+    -- of flashing an ESP box on empty ground for minutes.
     if CONFIG.ShowWild then
         local liveIds = {}
         for _, e in ipairs(out) do
             if e.kind == "wild" and e.mountId then liveIds[e.mountId] = true end
         end
         local now = os.clock()
+        local myRoot = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+        local myPos = myRoot and myRoot.Position
         for mid, known in pairs(knownWilds) do
             if not liveIds[mid] then
-                if (now - known.at) > CONFIG.KnownExpire then
+                local distToMe = myPos and (known.pos - myPos).Magnitude or nil
+                if (now - known.at) > CONFIG.KnownExpire or (distToMe and distToMe < 400) then
                     knownWilds[mid] = nil
                 elseif includeBelowMin or CONFIG.Rarities[known.info.id] then
                     out[#out + 1] = {
