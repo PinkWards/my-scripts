@@ -24,7 +24,7 @@ local CONFIG = {
     AfkAutoBond = true,
     AfkAutoClaim = true,       -- dismiss the Tamed reveal card (mount is already owned on catch)
     LassoFollowDist = 14,      -- studs to hold from the horse while it runs (snap range is 28)
-    LassoFollowPatDist = 8.5,  -- studs to hold when it stops/winded (beside it, clear of a bump)
+    LassoFollowPatDist = 4,    -- studs from the pat prompt point when it stops/winded (prompt actually appears)
     LassoFollowDeadband = 3,   -- studs around the hold point where we stand still for the pat
     LassoFollowSpeed = 85,     -- WalkSpeed while following (realistic sprint, restored after)
     ShowWild = true,
@@ -570,7 +570,7 @@ end
 -- the whole chase/winded/patting phase (removed again at bond). While that
 -- highlight exists on a wild horse, glide after it at follow distance so the
 -- server-side rope distance stays well inside the snap range (28 studs).
-local followState = {target = nil, lastPos = nil, lastAt = 0, vel = Vector3.zero, lastSearchAt = 0, savedWalkSpeed = nil}
+local followState = {target = nil, lastPos = nil, lastAt = 0, vel = Vector3.zero, lastSearchAt = 0, savedWalkSpeed = nil, mountModel = nil, dismountAt = 0}
 
 local function stopFollow(hum, root)
     if followState.savedWalkSpeed and hum then
@@ -583,6 +583,8 @@ local function stopFollow(hum, root)
     followState.target = nil
     followState.lastPos = nil
     followState.vel = Vector3.zero
+    followState.mountModel = nil
+    followState.dismountTries = 0
 end
 
 local function findLassoTarget()
@@ -596,6 +598,65 @@ local function findLassoTarget()
     return nil
 end
 
+local function promptWorldPos(prompt)
+    local parent = prompt and prompt.Parent
+    if not parent then return nil end
+    local ok1, v1 = pcall(function() return parent.WorldPosition end)
+    if ok1 and typeof(v1) == "Vector3" then return v1 end
+    local ok2, v2 = pcall(function() return parent.Position end)
+    if ok2 and typeof(v2) == "Vector3" then return v2 end
+    local ok3, pv = pcall(function() return parent:GetPivot() end)
+    if ok3 and pv then return pv.Position end
+    return nil
+end
+
+local function findPrompt(model, needle)
+    if not model then return nil end
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("ProximityPrompt") then
+            local hay = (d.Name .. " " .. (d.ActionText or "") .. " " .. (d.ObjectText or "")):lower()
+            if hay:find(needle, 1, true) then return d end
+        end
+    end
+    return nil
+end
+
+local function mountModelOf(char)
+    if not char then return nil end
+    for _, child in ipairs(char:GetChildren()) do
+        if child:IsA("Model") and child:GetAttribute("MountId") then
+            return child
+        end
+    end
+    return nil
+end
+
+-- Dismount via the game's own Dismount button when present (its handler is
+-- the game's real dismount path), falling back to unsitting the humanoid.
+local function tryDismount(hum)
+    local pg = player:FindFirstChild("PlayerGui")
+    if pg and getconnections then
+        for _, d in ipairs(pg:GetDescendants()) do
+            if (d:IsA("TextButton") or d:IsA("ImageButton"))
+                and type(d.Text) == "string"
+                and d.Text:lower():find("dismount", 1, true) then
+                local ok, conns = pcall(function() return getconnections(d.Activated) end)
+                if ok and type(conns) == "table" then
+                    for _, conn in ipairs(conns) do
+                        if conn.Function then
+                            pcall(function() conn.Function() end)
+                            return true
+                        end
+                    end
+                end
+                break
+            end
+        end
+    end
+    pcall(function() hum.Sit = false end)
+    return not hum.Sit
+end
+
 trackConn(RunService.RenderStepped:Connect(function(dt)
     if not Runtime.alive then return end
     dt = math.clamp(dt or 0.016, 0, 0.1)
@@ -603,7 +664,7 @@ trackConn(RunService.RenderStepped:Connect(function(dt)
     local char = player.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
     local hum = char and char:FindFirstChildOfClass("Humanoid")
-    if not CONFIG.AutoLassoFollow or not root or not hum or hum.Health <= 0 or hum.Sit then
+    if not CONFIG.AutoLassoFollow or not root or not hum or hum.Health <= 0 then
         if followState.target or followState.savedWalkSpeed then stopFollow(hum, root) end
         return
     end
@@ -656,15 +717,61 @@ trackConn(RunService.RenderStepped:Connect(function(dt)
     if running then
         dest = pos - velH.Unit * holdDist
     else
-        local away = root.Position - pos
+        -- settled/winded: hold beside the actual pat prompt point, not the
+        -- horse centre, so the prompt is really inside activation range
+        local anchorPos = pos
+        local patPrompt = findPrompt(followState.target, "pat")
+        if patPrompt then
+            local pp = promptWorldPos(patPrompt)
+            if pp then anchorPos = pp end
+        end
+        local away = root.Position - anchorPos
         away = Vector3.new(away.X, 0, away.Z)
         local dir = away.Magnitude > 0.1 and away.Unit or root.CFrame.LookVector
-        dest = pos + dir * holdDist
+        dest = anchorPos + dir * holdDist
     end
     -- lead the horse by roughly the time it takes us to reach the point
     local estDist = (Vector3.new(dest.X, 0, dest.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
     local lead = math.clamp(estDist / CONFIG.LassoFollowSpeed, 0, 0.6)
     dest = dest + vel * lead
+
+    if hum.Sit then
+        -- mounted: glide the mount itself toward the hold point; once the
+        -- horse winds down, dismount right at the pat spot (game's own
+        -- Dismount button first) and continue on foot below
+        if not followState.mountModel or not followState.mountModel.Parent then
+            followState.mountModel = mountModelOf(char)
+        end
+        if not running and (now - followState.dismountAt) >= 1 then
+            followState.dismountAt = now
+            followState.dismountTries = (followState.dismountTries or 0) + 1
+            if followState.dismountTries >= 3 then
+                pcall(function() hum.Sit = false end)
+            else
+                tryDismount(hum)
+            end
+        end
+        if hum.Sit then
+            local mount = followState.mountModel
+            if mount then
+                local okM, mp = pcall(function() return mount:GetPivot() end)
+                if okM and mp then
+                    local mDest = Vector3.new(dest.X, mp.Position.Y, dest.Z)
+                    local toDest = mDest - mp.Position
+                    local distM = toDest.Magnitude
+                    if distM > 2 then
+                        local stepM = math.min(distM, CONFIG.LassoFollowSpeed * dt)
+                        local newPos = mp.Position + toDest.Unit * stepM
+                        pcall(function()
+                            mount:PivotTo(CFrame.lookAt(newPos, Vector3.new(pos.X, newPos.Y, pos.Z)))
+                        end)
+                    end
+                end
+            end
+            return
+        end
+        -- dismounted this frame: fall through to on-foot movement below
+    end
 
     -- realistic movement: sprint via WalkSpeed + Humanoid:MoveTo pathing,
     -- no CFrame hops. Your own WASD input still fights through if you steer.
@@ -676,7 +783,10 @@ trackConn(RunService.RenderStepped:Connect(function(dt)
     dest = Vector3.new(dest.X, root.Position.Y, dest.Z)
     local distToDest = (dest - root.Position).Magnitude
     hum.WalkSpeed = math.clamp(distToDest * 2.5, 8, CONFIG.LassoFollowSpeed)
-    if distToDest > CONFIG.LassoFollowDeadband then
+    -- tighter deadband once settled: stand within ~5.5 studs of the prompt
+    -- point itself so its activation range is always satisfied
+    local deadband = running and CONFIG.LassoFollowDeadband or 1.5
+    if distToDest > deadband then
         hum:MoveTo(dest)
     end
 end))
@@ -917,29 +1027,6 @@ listenRemote("CatchEnd", function(cid, res)
     end
 end)
 
-local function promptWorldPos(prompt)
-    local parent = prompt.Parent
-    if not parent then return nil end
-    local ok1, v1 = pcall(function() return parent.WorldPosition end)
-    if ok1 and typeof(v1) == "Vector3" then return v1 end
-    local ok2, v2 = pcall(function() return parent.Position end)
-    if ok2 and typeof(v2) == "Vector3" then return v2 end
-    local ok3, pv = pcall(function() return parent:GetPivot() end)
-    if ok3 and pv then return pv.Position end
-    return nil
-end
-
-local function findPrompt(model, needle)
-    if not model then return nil end
-    for _, d in ipairs(model:GetDescendants()) do
-        if d:IsA("ProximityPrompt") then
-            local hay = (d.Name .. " " .. (d.ActionText or "") .. " " .. (d.ObjectText or "")):lower()
-            if hay:find(needle, 1, true) then return d end
-        end
-    end
-    return nil
-end
-
 local function firePrompt(prompt)
     if not prompt then return false end
     if fireproximityprompt then
@@ -1117,8 +1204,7 @@ local function afkStep()
             return
         end
         if CONFIG.AfkAutoPat and (afk.chasePhase == "winded" or afk.chasePhase == "patting") then
-            local tPos = afk.targetModel and entryPosition({model = afk.targetModel})
-            if tPos and (tPos - root.Position).Magnitude < 14 and (now - afk.lastPatAt) >= 2 then
+            if (now - afk.lastPatAt) >= 2 then
                 local prompt = findPrompt(afk.targetModel, "pat")
                 if not prompt then
                     for _, d in ipairs(afk.targetModel:GetDescendants()) do
@@ -1127,9 +1213,15 @@ local function afkStep()
                         end
                     end
                 end
-                if prompt and firePrompt(prompt) then
-                    afk.lastPatAt = now
-                    print("[SunlitESP] AFK pat")
+                -- pat only when actually inside the prompt's activation range:
+                -- follow now holds you beside the prompt point while winded
+                local pPos = prompt and promptWorldPos(prompt)
+                local maxAct = prompt and (tonumber(prompt.MaxActivationDistance) or 10) or 10
+                if prompt and pPos and (pPos - root.Position).Magnitude <= math.max(6, maxAct) then
+                    if firePrompt(prompt) then
+                        afk.lastPatAt = now
+                        print("[SunlitESP] AFK pat")
+                    end
                 end
             end
         end
