@@ -9,7 +9,7 @@ local CONFIG = {
     Enabled = true,
 
     Rarities = {Mythic = true, Divine = true, Secret = true, Luminous = true, Event = true, Exclusive = true}, -- only these tiers show (GUI multi-select)
-    MaxDistance = 6000,        -- studs (streaming still limits what exists)
+    MaxDistance = 20000,       -- studs: effectively whole-map (streaming is the real limit)
     AutoTpMode = "off",        -- "off" | "nearest" | "best": auto-TP to qualifying horses
     AutoTpCooldown = 1,        -- seconds between auto-teleports
     AutoTpArrivalDist = 10,    -- studs: already there, don't TP again
@@ -24,7 +24,6 @@ local CONFIG = {
     ShowWild = true,
     ShowTracers = true,        -- lines from bottom-center of screen to each horse
     WholeMapStream = true,     -- preload minimap zones so wilds show from anywhere
-    StreamZoneInterval = 2,    -- seconds between zone preload requests (2 zones per step)
     StreamingRadius = 1024,    -- client StreamingTargetRadius while ESP runs (restored on unload)
     ShowOwned = false,         -- wild unowned horses only: owned/other mounts excluded
     ShowOtherMounts = false,
@@ -63,7 +62,56 @@ local FALLBACK_COLORS = {
     Divine = "#A98BFF", Secret = "#5FE3D6",
 }
 
-local Runtime = {alive = true, connections = {}, scanThread = nil, guiThread = nil}
+-- Persisted settings: rarity selection, AutoTP mode and toggles survive
+-- re-executes/rejoins, so execute restores exactly what you left ticked
+-- instead of forcing a reselect every time.
+local HttpService = game:GetService("HttpService")
+local ESP_CONFIG_PATH = "SunlitESP/Config.json"
+
+local function saveEspConfig()
+    if not writefile then return end
+    pcall(function()
+        if isfolder and makefolder and not isfolder("SunlitESP") then
+            makefolder("SunlitESP")
+        end
+        writefile(ESP_CONFIG_PATH, HttpService:JSONEncode({
+            Rarities = CONFIG.Rarities,
+            AutoTpMode = CONFIG.AutoTpMode,
+            Enabled = CONFIG.Enabled,
+            ShowTracers = CONFIG.ShowTracers,
+            WholeMapStream = CONFIG.WholeMapStream,
+            AutoLassoFollow = CONFIG.AutoLassoFollow,
+        }))
+    end)
+end
+
+local function loadEspConfig()
+    local hasFile = false
+    pcall(function() hasFile = isfile and isfile(ESP_CONFIG_PATH) end)
+    if not hasFile or not readfile then return end
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(readfile(ESP_CONFIG_PATH))
+    end)
+    if not ok or type(data) ~= "table" then return end
+    if type(data.Rarities) == "table" then
+        local set = {}
+        for id in pairs(data.Rarities) do
+            if FALLBACK_INDEX[id] then set[id] = true end
+        end
+        CONFIG.Rarities = set
+    end
+    if data.AutoTpMode == "off" or data.AutoTpMode == "nearest" or data.AutoTpMode == "best" then
+        CONFIG.AutoTpMode = data.AutoTpMode
+    end
+    if type(data.Enabled) == "boolean" then CONFIG.Enabled = data.Enabled end
+    if type(data.ShowTracers) == "boolean" then CONFIG.ShowTracers = data.ShowTracers end
+    if type(data.WholeMapStream) == "boolean" then CONFIG.WholeMapStream = data.WholeMapStream end
+    if type(data.AutoLassoFollow) == "boolean" then CONFIG.AutoLassoFollow = data.AutoLassoFollow end
+end
+
+loadEspConfig()
+
+local Runtime = {alive = true, connections = {}, scanThread = nil, guiThread = nil, streamThread = nil}
 local guiWindow = nil
 local guiVisible = true
 local lastGuiToggleAt = -10
@@ -199,6 +247,8 @@ local function classifyFromAttributes(at)
                 if okF and v == true then flags[fn] = true end
             end
         end
+        -- MountVisuals writes Glow only when a glow layer is present
+        if at.Glow ~= nil then flags.isLuminous = true end
         -- MountVisuals writes a literal Albino attribute on the model; the
         -- game guarantees albinos are at least Mythic regardless of score
         if at.Albino == true then
@@ -778,6 +828,7 @@ local function shutdown()
     if not Runtime.alive then return end
     Runtime.alive = false
     if Runtime.scanThread then pcall(function() task.cancel(Runtime.scanThread) end) end
+    if Runtime.streamThread then pcall(function() task.cancel(Runtime.streamThread) end) end
     if Runtime.guiThread then pcall(function() task.cancel(Runtime.guiThread) end) end
     if guiWindow then pcall(function() guiWindow:Destroy() end); guiWindow = nil end
     if followState.savedWalkSpeed then
@@ -805,6 +856,7 @@ local API = {
     toggle = function()
         CONFIG.Enabled = not CONFIG.Enabled
         if not CONFIG.Enabled then hideAll() end
+        saveEspConfig()
         return CONFIG.Enabled
     end,
     list = function()
@@ -838,6 +890,7 @@ local API = {
         if mode ~= "off" and mode ~= "nearest" and mode ~= "best" then return false end
         CONFIG.AutoTpMode = mode
         autoTpTargetId = nil
+        saveEspConfig()
         print("[SunlitESP] AutoTP: " .. mode)
         return true
     end,
@@ -849,6 +902,7 @@ local API = {
             if FALLBACK_INDEX[id] then set[id] = true end
         end
         CONFIG.Rarities = set
+        saveEspConfig()
         rescan(false)
         print("[SunlitESP] Rarities: " .. raritySetString())
         return true
@@ -914,6 +968,7 @@ local function buildGui()
         Callback = function(state)
             CONFIG.Enabled = state
             if not state then hideAll() end
+            saveEspConfig()
         end,
     })
 
@@ -941,6 +996,7 @@ local function buildGui()
                 set[selected] = true
             end
             CONFIG.Rarities = set
+            saveEspConfig()
             rescan(false)
         end,
     })
@@ -961,6 +1017,7 @@ local function buildGui()
         Callback = function(selected)
             CONFIG.AutoTpMode = selected:lower()
             autoTpTargetId = nil
+            saveEspConfig()
             print("[SunlitESP] AutoTP: " .. CONFIG.AutoTpMode)
         end,
     })
@@ -971,6 +1028,7 @@ local function buildGui()
         Value = CONFIG.ShowTracers,
         Callback = function(state)
             CONFIG.ShowTracers = state
+            saveEspConfig()
         end,
     })
 
@@ -980,6 +1038,7 @@ local function buildGui()
         Value = CONFIG.WholeMapStream,
         Callback = function(state)
             CONFIG.WholeMapStream = state
+            saveEspConfig()
         end,
     })
 
@@ -989,6 +1048,7 @@ local function buildGui()
         Value = CONFIG.AutoLassoFollow,
         Callback = function(state)
             CONFIG.AutoLassoFollow = state
+            saveEspConfig()
         end,
     })
 
@@ -1031,34 +1091,33 @@ trackConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
     toggleGuiWindow()
 end))
 
--- Whole-map visibility: periodically preload the next minimap zone so wild
--- horses far from you stream in and the ESP can show them from anywhere.
-local streamZones, streamZoneIdx, lastStreamAt = nil, 1, 0
-
-local function streamStep()
-    if not CONFIG.WholeMapStream then return end
-    local now = os.clock()
-    if (now - lastStreamAt) < CONFIG.StreamZoneInterval then return end
-    lastStreamAt = now
-    if not streamZones then
-        streamZones = {}
-        local folder = ReplicatedStorage:FindFirstChild("MinimapZones")
-        if folder then
-            for _, c in ipairs(folder:GetChildren()) do
-                local ok, v = pcall(function() return c.Value end)
-                if ok and typeof(v) == "CFrame" then
-                    table.insert(streamZones, v.Position)
+-- Whole-map visibility: a dedicated thread continuously preloads minimap
+-- zones round-robin so wild horses anywhere stream in within seconds and
+-- the ESP can show them from anywhere on the map.
+Runtime.streamThread = task.spawn(function()
+    local zones, idx = nil, 1
+    while Runtime.alive do
+        if CONFIG.WholeMapStream then
+            if not zones then
+                zones = {}
+                local folder = ReplicatedStorage:FindFirstChild("MinimapZones")
+                if folder then
+                    for _, c in ipairs(folder:GetChildren()) do
+                        local ok, v = pcall(function() return c.Value end)
+                        if ok and typeof(v) == "CFrame" then
+                            table.insert(zones, v.Position)
+                        end
+                    end
                 end
             end
+            if zones and #zones > 0 then
+                pcall(function() return player:RequestStreamAroundAsync(zones[idx]) end)
+                idx = (idx % #zones) + 1
+            end
         end
+        task.wait(0.05)
     end
-    if #streamZones == 0 then return end
-    for _ = 1, 2 do
-        local pos = streamZones[streamZoneIdx]
-        streamZoneIdx = (streamZoneIdx % #streamZones) + 1
-        pcall(function() return player:RequestStreamAroundAsync(pos) end)
-    end
-end
+end)
 
 pcall(function()
     originalStreamRadius = workspace.StreamingTargetRadius
@@ -1069,7 +1128,6 @@ Runtime.scanThread = task.spawn(function()
     while Runtime.alive do
         pcall(function() rescan(false) end)
         pcall(autoTpStep)
-        pcall(streamStep)
         task.wait(CONFIG.ScanInterval)
     end
 end)
