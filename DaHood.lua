@@ -30,11 +30,11 @@ local Camera = workspace.CurrentCamera
 
 local CONFIG = {
     -- Silent aim
-    SilentAim = true,
+    SilentAim = false,         -- OFF by default: enable + tune it into your gameplay yourself
     SilentPart = "Head",       -- Head | UpperTorso | HumanoidRootPart | LowerTorso
-    SilentFov = 120,           -- px from cursor
-    SilentPrediction = 0.13,   -- velocity * prediction
-    SilentHitChance = 100,     -- %
+    SilentFov = 90,            -- px from cursor
+    SilentPrediction = 0.10,   -- velocity * prediction
+    SilentHitChance = 60,      -- % (mild default; 100 = every shot redirects)
     SilentWallCheck = false,   -- require line of sight
     TargetRange = 1500,        -- studs
     TeamCheck = true,          -- skip same crew/team
