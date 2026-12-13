@@ -209,6 +209,7 @@ end
 -- comparison (exact normalized, then shortest affix match), built once from
 -- Config.Species.Horse.genes (+ Eyes.colours).
 local canonicalByCategory = nil
+local promptTierCache = setmetatable({}, {__mode = "k"}) -- model -> tier string | false (no/invalid prompt text)
 
 local function normAlleleName(s)
     return s:lower():gsub("[%s%-_]+", ""):gsub("%d+$", "")
@@ -264,7 +265,31 @@ end
 -- flattened attributes (Genetics.rarity reads species + dominant gene alleles).
 -- Appaloosa attributes are White-category alleles in genetics (Blanket,
 -- Snowflake, Pinto...), so they feed the White slot in the canonical build.
-local function classifyFromAttributes(at)
+-- The wild model's LassoPrompt ObjectText ("Mythic Mustang") is stamped by
+-- the game from FULL mount data (dominant + recessive alleles). Recessives
+-- are not exposed in model attributes, so a dominant-only rebuild scores
+-- some true Mythics as Epic. The prompt text outranks the computed tier.
+local function promptTierOf(model)
+    if not model then return nil end
+    local cached = promptTierCache[model]
+    if cached ~= nil then return cached or nil end
+    local tier = false
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("ProximityPrompt") and d.Name == "LassoPrompt" then
+            local first = (d.ObjectText or ""):match("^(%a+)")
+            if first == "Chimera" then
+                tier = "Secret"
+            elseif first and FALLBACK_INDEX[first] then
+                tier = first
+            end
+            break
+        end
+    end
+    promptTierCache[model] = tier
+    return tier or nil
+end
+
+local function classifyFromAttributes(at, model)
     local info = {
         id = "Common",
         breed = at.Breed or "?",
@@ -330,6 +355,10 @@ local function classifyFromAttributes(at)
             info.id = "Secret"
         end
         if flags.isAlbino then info.albino = true end
+    end
+    local promptTier = promptTierOf(model)
+    if promptTier and FALLBACK_INDEX[promptTier] then
+        info.id = promptTier
     end
     info.index = rarityIndexOf(info.id)
     info.color = rarityColorOf(info.id, info.hex)
@@ -458,7 +487,7 @@ local function collectEntries(includeBelowMin)
         if wild then
             for _, model in ipairs(wild:GetChildren()) do
                 if model:IsA("Model") then
-                    local info = classifyFromAttributes(model:GetAttributes())
+                    local info = classifyFromAttributes(model:GetAttributes(), model)
                     local height = modelHeight(model)
                     local mid = model:GetAttribute("MountId")
                     if includeBelowMin or CONFIG.Rarities[info.id] then
@@ -483,7 +512,7 @@ local function collectEntries(includeBelowMin)
                             info = classifyOwnedData(data)
                             info.name = data.name or child.Name
                         else
-                            info = classifyFromAttributes(child:GetAttributes())
+                            info = classifyFromAttributes(child:GetAttributes(), child)
                             info.name = child.Name
                         end
                         if includeBelowMin or CONFIG.Rarities[info.id] or isMine then
