@@ -676,6 +676,7 @@ end))
 
 -- ============ SHUTDOWN / API ============
 local guiWindow = nil
+local toggleGuiWindow
 local guiVisible = true
 
 local function shutdown()
@@ -707,6 +708,7 @@ local API = {
             tostring(currentTargetPlayer and currentTargetPlayer.Name), tostring(silentHookOn))
     end,
     setSilent = function(on) CONFIG.SilentAim = on and true or false saveConfig() return CONFIG.SilentAim end,
+    toggleGui = function() return toggleGuiWindow and toggleGuiWindow() end,
 }
 G.__DaHoodShutdown = shutdown
 G.DaHood = API
@@ -910,14 +912,36 @@ task.spawn(function()
     if not ok then warn("[DaHood] GUI build failed: " .. tostring(err)) end
 end)
 
--- RightShift show/hide (own handler; WindUI ToggleKey unreliable)
+-- RightShift show/hide (own handler; WindUI ToggleKey unreliable).
+-- Uses Window:Toggle() with Close/Open fallbacks (SetVisibility does not
+-- exist on WindUI windows -- that was the stuck-hidden bug), and rebuilds
+-- the GUI if the window was closed/destroyed.
+local lastGuiToggleAt = 0
+toggleGuiWindow = function()
+    if not guiWindow then
+        task.spawn(function() buildGui() end)
+        return guiVisible
+    end
+    local now = os.clock()
+    if (now - lastGuiToggleAt) < 0.25 then return guiVisible end
+    lastGuiToggleAt = now
+    local ok = pcall(function() guiWindow:Toggle() end)
+    if ok then
+        guiVisible = not guiVisible
+    elseif guiVisible then
+        pcall(function() guiWindow:Close() end)
+        guiVisible = false
+    else
+        pcall(function() guiWindow:Open() end)
+        guiVisible = true
+    end
+    return guiVisible
+end
+
 trackConn(UIS.InputBegan:Connect(function(input, gp)
     if input.KeyCode == Enum.KeyCode.RightShift and input.UserInputState == Enum.UserInputState.Begin then
         if UIS:GetFocusedTextBox() then return end
-        if guiWindow then
-            guiVisible = not guiVisible
-            pcall(function() guiWindow:SetVisibility(guiVisible) end)
-        end
+        toggleGuiWindow()
     end
 end))
 
