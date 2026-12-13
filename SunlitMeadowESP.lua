@@ -1425,12 +1425,18 @@ local function exploreStep(char, root, hum, now)
         local minHop = CONFIG.AfkExploreMinHopDist or 800
         local bestIdx, bestDist = chooseFarthestZone(zones, refPos, afk.exploreVisited, afk.exploreCooldownUntil, now, minHop)
         if not bestIdx then
-            -- sweep exhausted (every zone visited, or all remaining inside
-            -- the min-hop radius): record completion for the auto-hop gate
-            -- BEFORE resetting -- visited count alone never reaches #zones
-            -- because the farthest-first sweep ends with nearby zones that
-            -- the min-hop floor then makes unpickable
-            afk.lastSweepDoneAt = now
+            -- Exhaustive finish: the farthest-first sweep strands the last
+            -- nearby zones under the min-hop floor -- visit those too (no
+            -- floor) so a sweep really covers the WHOLE map (every zone,
+            -- including satellite islets) before it counts as done
+            bestIdx, bestDist = chooseFarthestZone(zones, refPos, afk.exploreVisited, afk.exploreCooldownUntil, now, 0)
+        end
+        if not bestIdx then
+            local visitedCount = 0
+            for _ in pairs(afk.exploreVisited) do visitedCount = visitedCount + 1 end
+            if visitedCount >= #zones then
+                afk.lastSweepDoneAt = now
+            end
             afk.exploreVisited = {}
             bestIdx, bestDist = chooseFarthestZone(zones, refPos, afk.exploreVisited, afk.exploreCooldownUntil, now, minHop)
         end
