@@ -1459,6 +1459,22 @@ end
 local nextHopAt = 0
 local hopSessionStart = 0
 
+local function wildHuntIncoming()
+    -- The countdown/active banner lives in a frame literally named
+    -- WildHuntHUD under GameHud. (Other "Wild Hunt" texts are a permanent
+    -- dev event panel -- gating on those would suppress hops forever.)
+    local pg = player:FindFirstChild("PlayerGui")
+    if not pg then return false end
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d.Name == "WildHuntHUD" then
+            local okV, vis = pcall(function() return d.Visible end)
+            local okS, sz = pcall(function() return d.AbsoluteSize end)
+            return okV and vis and okS and sz ~= nil and sz.X > 0 and sz.Y > 0
+        end
+    end
+    return false
+end
+
 local function maybeAutoHop()
     if not CONFIG.AutoHopEnabled then return end
     if game.PlaceId ~= 78513108392366 then return end
@@ -1466,23 +1482,20 @@ local function maybeAutoHop()
     local now = os.clock()
     if hopSessionStart == 0 then hopSessionStart = now end
     if now < nextHopAt then return end
-    if (now - hopSessionStart) < 90 then return end -- minimum stay: let streaming/sweep settle
-    -- Hop only when this server has nothing you selected: a full explore
-    -- sweep visited every zone (or explore is off) AND no qualifying horse
-    -- is currently streamed in under your hunt/explore-min rules. If a
-    -- selected rarity IS around, we stay and farm it.
-    local sweepDone = not CONFIG.AfkExplore
-    if not sweepDone then
-        local zones = getAfkZones()
-        if not zones or #zones == 0 then return end
-        local visited = 0
-        for _ in pairs(afk.exploreVisited) do visited = visited + 1 end
-        sweepDone = visited >= #zones
-    end
-    if not sweepDone then return end
+    if (now - hopSessionStart) < 120 then return end -- minimum stay 2 min: let streaming/sweep settle
+    -- Roam first, hop second: only a COMPLETED full-map sweep (every zone
+    -- visited) with nothing qualifying found earns a hop. No bypass --
+    -- with explore roaming off it never hops. If a selected rarity IS
+    -- streamed in, we stay and farm it instead.
+    local zones = getAfkZones()
+    if not zones or #zones == 0 then return end
+    local visited = 0
+    for _ in pairs(afk.exploreVisited) do visited = visited + 1 end
+    if visited < #zones then return end
     local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
     if not root then return end
     if pickAfkTarget(root) ~= nil then return end
+    if wildHuntIncoming() then return end -- Wild Hunt imminent/active: stay for it
     saveEspConfig()
     print("[SunlitESP] Auto-hop: full sweep found none of your selected rarities here - fresh server (autoexec resumes AFK on join)")
     local TS = game:GetService("TeleportService")
