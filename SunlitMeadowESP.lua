@@ -27,6 +27,8 @@ local CONFIG = {
     AfkExploreDwell = 8,       -- seconds minimum stay per zone before moving on
     AfkExploreMinHopDist = 800, -- minimum studs from your current position to the next explore zone
     AfkExploreCooldown = 60,   -- seconds a visited zone stays out of the pick pool
+    AutoHopEnabled = false,    -- AFK tab: teleport to a fresh server every interval (fresh wild rolls)
+    AutoHopIntervalMin = 10,   -- minutes between server hops
     AfkExploreMinRarities = {Epic = true, Legendary = true, Mythic = true, Divine = true, Secret = true, Luminous = true, Event = true, Exclusive = true, Developer = true}, -- Highest mode: keep exploring until one of these tiers is around (empty = any)
     LassoFollowDist = 14,      -- studs to hold from the horse while it runs (snap range is 28)
     LassoFollowPatDist = 4,    -- studs from the pat prompt point when it stops/winded (prompt actually appears)
@@ -103,6 +105,8 @@ local function saveEspConfig()
             AfkExploreDwell = CONFIG.AfkExploreDwell,
             AfkExploreMinHopDist = CONFIG.AfkExploreMinHopDist,
             AfkExploreCooldown = CONFIG.AfkExploreCooldown,
+            AutoHopEnabled = CONFIG.AutoHopEnabled,
+            AutoHopIntervalMin = CONFIG.AutoHopIntervalMin,
             AfkExploreMinRarities = CONFIG.AfkExploreMinRarities,
         }))
     end)
@@ -157,6 +161,10 @@ local function loadEspConfig()
     end
     if type(data.AfkExploreCooldown) == "number" then
         CONFIG.AfkExploreCooldown = math.clamp(data.AfkExploreCooldown, 5, 300)
+    end
+    if type(data.AutoHopEnabled) == "boolean" then CONFIG.AutoHopEnabled = data.AutoHopEnabled end
+    if type(data.AutoHopIntervalMin) == "number" then
+        CONFIG.AutoHopIntervalMin = math.clamp(data.AutoHopIntervalMin, 2, 60)
     end
     if type(data.AfkExploreMinRarities) == "table" then
         local set = {}
@@ -1435,6 +1443,36 @@ local function exploreStep(char, root, hum, now)
     end
 end
 
+-- Auto server hop: every interval, teleport to a fresh server instance
+-- (new wild population rolls -- verified zero MountId overlap across hops).
+-- Never mid-catch. Resume is automatic: the Real autoexec loader
+-- (place-guarded, in Real's autoexec folder) re-runs this script on join
+-- and AFK restarts from the persisted config. Plain Teleport sometimes
+-- rejoins the same job -- that just wastes one cycle, next hop retries.
+local nextHopAt = 0
+
+local function maybeAutoHop()
+    if not CONFIG.AutoHopEnabled then return end
+    if game.PlaceId ~= 78513108392366 then return end
+    if afk.catchId then return end
+    local now = os.clock()
+    if nextHopAt == 0 then
+        nextHopAt = now + CONFIG.AutoHopIntervalMin * 60
+        return
+    end
+    if now < nextHopAt then return end
+    saveEspConfig()
+    print(string.format("[SunlitESP] Auto-hop: fresh server (every %d min) -- autoexec resumes AFK on join", CONFIG.AutoHopIntervalMin))
+    local TS = game:GetService("TeleportService")
+    local ok, err = pcall(function() return TS:Teleport(game.PlaceId, player) end)
+    if not ok then
+        print("[SunlitESP] Auto-hop teleport failed (" .. tostring(err) .. ") - retry in 60s")
+        nextHopAt = now + 60
+    else
+        nextHopAt = now + CONFIG.AutoHopIntervalMin * 60 + 180
+    end
+end
+
 local function afkStep()
     tryAutoClaim()
     if not CONFIG.AfkEnabled then return end
@@ -2028,6 +2066,29 @@ local function buildGui()
         end,
     })
 
+    afkTab:Toggle({
+        Title = "Auto Server Hop",
+        Desc = "Teleport to a fresh server every interval for new wild rolls (never mid-catch)",
+        Value = CONFIG.AutoHopEnabled,
+        Callback = function(state)
+            CONFIG.AutoHopEnabled = state
+            nextHopAt = 0
+            saveEspConfig()
+            print("[SunlitESP] Auto-hop " .. (state and "ON" or "OFF"))
+        end,
+    })
+
+    afkTab:Slider({
+        Title = "Auto Hop Interval (min)",
+        Desc = "Minutes between fresh-server hops",
+        Value = {Min = 2, Max = 60, Default = CONFIG.AutoHopIntervalMin},
+        Step = 1,
+        Callback = function(value)
+            CONFIG.AutoHopIntervalMin = value
+            saveEspConfig()
+        end,
+    })
+
     afkTab:Button({
         Title = "AFK Status (console)",
         Icon = "activity",
@@ -2115,6 +2176,7 @@ end)
 
 Runtime.afkThread = task.spawn(function()
     while Runtime.alive do
+        maybeAutoHop()
         pcall(afkStep)
         task.wait(0.25)
     end
