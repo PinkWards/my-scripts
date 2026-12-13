@@ -1,6 +1,8 @@
--- Da Hood: aimlock (camera lock) + ESP + fake macro movement + animation packs.
+-- Da Hood: aimlock (camera lock) + silent aim (hit redirect) + ESP + fake macro
+-- movement + animation packs + shop wishlist buyer.
 -- Slim build, WindUI GUI. Toggle GUI: RightShift. Aimlock: hold Right Mouse.
--- Console: getgenv().DaHood.stats() / .applyPack(name) / .playEmote(id) / .shutdown()
+-- Shop: press B at a counter.
+-- Console: getgenv().DaHood.stats() / .buy() / .setSilent(true) / .shutdown()
 
 -- Da Hood family places (orig + customs/modded variants). Unknown place
 -- -> refuse to load (second lock after the autoexec loader guard).
@@ -34,6 +36,27 @@ local CONFIG = {
     AimlockWallCheck = true,    -- skip targets with geometry in the way
     AimlockRange = 400,         -- studs, 0 = unlimited
     AimlockShowCircle = true,   -- faint ring marking the lock area
+
+    -- Silent aim (hit redirect). No camera movement: GunHandler.shoot takes the
+    -- aim point as an argument, so the module is wrapped and the bullet is told
+    -- to land on the target. The gun's own Range and wall raycast still apply.
+    SilentAim = false,
+    SilentPart = "UpperTorso",
+    SilentFov = 300,            -- px radius around the cursor
+    SilentPrediction = 0.09,    -- velocity * prediction
+    SilentWallCheck = true,
+    SilentRange = 400,          -- studs, 0 = unlimited
+    SilentShowCircle = true,
+
+    -- Shop: stands at the counter and buys the wishlist with real mouse
+    -- clicks. Da Hood's shop is a server-side ClickDetector, so the click has
+    -- to come from real input; the item also has to be within 9 studs.
+    BuyEnabled = false,
+    BuyKey = "B",
+    BuyList = "Medium Armor,Shotgun Ammo,Hamburger,Taco",
+    BuyMaxPrice = 5000,         -- never buy an item priced above this
+    BuyRange = 8,               -- studs; the detector allows 9
+    BuyDelay = 0.28,            -- seconds between clicks
 
     -- ESP
     EspEnabled = true,
@@ -186,6 +209,97 @@ local function computeAimlockTarget()
     return best
 end
 
+-- Same screen-space pick, but for the hit redirect: FOV is a pixel radius
+-- around the cursor and there is no camera movement at all.
+local function selectOnScreen(partName, fovPx, maxRange, needLOS)
+    local myRoot = rootOf(LP)
+    local camera = workspace.CurrentCamera
+    if not myRoot or not camera then return nil end
+    local mousePos = UIS:GetMouseLocation()
+    local cap = (maxRange and maxRange > 0) and maxRange or math.huge
+    local best, bestScreen = nil, math.huge
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if isEnemy(plr) and not isKO(plr) then
+            local part = aliveCharPart(plr, partName) or aliveCharPart(plr, "HumanoidRootPart")
+            if part then
+                local dist3d = (part.Position - myRoot.Position).Magnitude
+                if dist3d <= cap then
+                    local okV, sp = pcall(function() return camera:WorldToViewportPoint(part.Position) end)
+                    if okV and sp and sp.Z > 0 then
+                        local screenDist = (Vector2.new(sp.X, sp.Y) - mousePos).Magnitude
+                        if screenDist <= fovPx and screenDist < bestScreen then
+                            if not needLOS or #camera:GetPartsObscuringTarget(
+                                {camera.CFrame.Position, part.Position},
+                                {LP.Character, plr.Character}) == 0 then
+                                bestScreen = screenDist
+                                best = {player = plr, part = part, screen = screenDist, studs = dist3d}
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- ============ SILENT AIM (hit redirect) ============
+-- Ground truth, from ReplicatedStorage.Modules.GunHandler: shoot() takes an
+-- AimPosition, raycasts from the muzzle towards it inside the gun's Range,
+-- and returns (Position, Instance, Normal), which GunClient then puts on the
+-- wire as MainEvent:FireServer("ShootGun", Handle, Muzzle, pos, inst, normal, ...).
+-- The client decides the hit point, so wrapping shoot and handing it the
+-- target's position is a real hit redirect - no camera, no Mouse hook. A wall
+-- still stops the raycast, so line of sight stays honest.
+local GunHandler = nil
+local gunShootOriginal = nil
+local gunShootHook = nil
+local silentTarget = nil
+local silentLastScan = 0
+
+local function refreshSilentTarget()
+    if not (CONFIG.SilentAim and Runtime.alive) then
+        silentTarget = nil
+        return nil
+    end
+    local now = os.clock()
+    if now - silentLastScan >= 0.10 then
+        silentLastScan = now
+        silentTarget = selectOnScreen(CONFIG.SilentPart, CONFIG.SilentFov,
+            CONFIG.SilentRange, CONFIG.SilentWallCheck)
+    end
+    local t = silentTarget
+    if t and (not t.part or not t.part.Parent) then silentTarget = nil return nil end
+    return silentTarget
+end
+
+local function installShootHook()
+    local ok, mod = pcall(require, game:GetService("ReplicatedStorage").Modules.GunHandler)
+    if not ok or type(mod) ~= "table" or type(mod.shoot) ~= "function" then return false end
+    GunHandler = mod
+    if mod.shoot == gunShootHook then return true end
+    -- The module is cached by require, so this is the same table every gun
+    -- reads. Keep the first original: a re-run of this script must not wrap
+    -- the wrapper.
+    gunShootOriginal = mod.shoot
+    gunShootHook = function(args)
+        local t = refreshSilentTarget()
+        if not t or not gunShootOriginal then return gunShootOriginal(args) end
+        local copy = {}
+        for k, v in pairs(args) do copy[k] = v end
+        copy.AimPosition = t.part.Position
+            + (t.part.AssemblyLinearVelocity * (tonumber(CONFIG.SilentPrediction) or 0))
+        copy.Hit = nil
+        copy.Normal = nil
+        local packed = table.pack(pcall(gunShootOriginal, copy))
+        if packed[1] then return table.unpack(packed, 2, packed.n) end
+        -- The engine refused the redirect: shoot where the player aimed.
+        return gunShootOriginal(args)
+    end
+    mod.shoot = gunShootHook
+    return true
+end
+
 trackConn(UIS.InputBegan:Connect(function(input, gp)
     if gp then return end
     if bindHit(input) then
@@ -233,6 +347,119 @@ trackConn(RunService.RenderStepped:Connect(function()
     pcall(function() root.AssemblyLinearVelocity = cur:Lerp(goal, 0.5) end)
 end))
 
+-- ============ SHOP (auto buy) ============
+-- Da Hood's shelves are server-side ClickDetectors inside Workspace.Ignored.Shop,
+-- named "[Item] - $price" or "20 [Ammo] - $price". fireclickdetector does not
+-- reach the server here, so the purchase goes out as a real cursor move plus a
+-- real left click, which is why the item has to be inside the 9-stud activation
+-- range and on screen. Nothing is teleported.
+local BUY_KEY_FALLBACK = "B"
+local function parseShopName(name)
+    local item, price = name:match("^(.-)%s*%-%s*%$(%d+)$")
+    if not item then return nil end
+    item = item:gsub("%[", ""):gsub("%]", "")
+    local qty, rest = item:match("^(%d+)%s+(.+)$")
+    if qty then item, qty = rest, tonumber(qty) end
+    return item, tonumber(price), qty or 1
+end
+
+local function shopRoot()
+    local ig = workspace:FindFirstChild("Ignored")
+    return ig and ig:FindFirstChild("Shop")
+end
+
+local function anchorOf(model)
+    local head = model:FindFirstChild("Head")
+    if head and head:IsA("BasePart") then return head end
+    for _, d in ipairs(model:GetChildren()) do
+        if d:IsA("BasePart") then return d end
+    end
+    return nil
+end
+
+-- One real click on a shop item. Needs the Roblox window focused: the executor's
+-- mouse move and click are native OS input.
+local function clickShopItem(anchor)
+    local camera = workspace.CurrentCamera
+    if not camera or not anchor then return false end
+    local ok, sp = pcall(function() return camera:WorldToViewportPoint(anchor.Position) end)
+    if not ok or not sp or sp.Z <= 0 then return false end
+    local vp = camera.ViewportSize
+    if sp.X < 0 or sp.Y < 0 or sp.X > vp.X or sp.Y > vp.Y then return false end
+    if not mousemoveabs or not mouse1click then return false end
+    pcall(function() mousemoveabs(sp.X, sp.Y) end)
+    task.wait(0.04)
+    pcall(function() mouse1click() end)
+    return true
+end
+
+local BuyStats = {last = "never run", clicks = 0}
+
+local function buyOnce()
+    local shop = shopRoot()
+    if not shop then BuyStats.last = "no Workspace.Ignored.Shop" return 0 end
+    local myRoot = rootOf(LP)
+    if not myRoot then BuyStats.last = "no character" return 0 end
+    local tokens = {}
+    for tok in string.gmatch(tostring(CONFIG.BuyList or ""), "[^,]+") do
+        tok = tok:match("^%s*(.-)%s*$"):lower()
+        if #tok > 0 then tokens[#tokens + 1] = tok end
+    end
+    if #tokens == 0 then BuyStats.last = "buy list is empty" return 0 end
+    local maxPrice = tonumber(CONFIG.BuyMaxPrice) or 0
+    local range = tonumber(CONFIG.BuyRange) or 8
+    local delay = tonumber(CONFIG.BuyDelay) or 0.28
+    local clicked, offscreen, far = 0, 0, 0
+    for _, item in ipairs(shop:GetChildren()) do
+        local name, price = parseShopName(item.Name)
+        local anchor = anchorOf(item)
+        if name and anchor and price and price <= maxPrice then
+            local lower = name:lower()
+            local wanted = false
+            for _, tok in ipairs(tokens) do
+                if lower:find(tok, 1, true) then wanted = true break end
+            end
+            if wanted and Runtime.alive then
+                if (anchor.Position - myRoot.Position).Magnitude > range then
+                    far = far + 1
+                elseif clickShopItem(anchor) then
+                    clicked = clicked + 1
+                    task.wait(delay)
+                else
+                    offscreen = offscreen + 1
+                end
+            end
+        end
+    end
+    BuyStats.clicks = BuyStats.clicks + clicked
+    BuyStats.last = string.format("clicked=%d offscreen=%d outOfRange=%d", clicked, offscreen, far)
+    return clicked, BuyStats.last
+end
+
+local function buyKeyHit(input)
+    local want = CONFIG.BuyKey or BUY_KEY_FALLBACK
+    local ok, kc = pcall(function() return Enum.KeyCode[want] end)
+    return ok and input.KeyCode == kc
+end
+
+trackConn(UIS.InputBegan:Connect(function(input, gp)
+    if gp or input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+    if not CONFIG.BuyEnabled or not Runtime.alive then return end
+    if buyKeyHit(input) then spawnTask(function() buyOnce() end) end
+end))
+
+-- Keep the hit-redirect hook installed. require caches the module table, but a
+-- respawn or a game update can hand a fresh table out; re-checking is one
+-- table compare per second.
+spawnTask(function()
+    while Runtime.alive do
+        if CONFIG.SilentAim and (not GunHandler or GunHandler.shoot ~= gunShootHook) then
+            installShootHook()
+        end
+        task.wait(1)
+    end
+end)
+
 -- ============ ESP ============
 local espSets = setmetatable({}, {__mode = "k"})
 local function espSetFor(plr)
@@ -264,9 +491,12 @@ end
 -- Crosshair dot drawn while aimlock is held: marks the point the lock measures
 -- from, so it is obvious which player will be picked.
 local crosshair = nil
+local silentRing = nil
 if Drawing and Drawing.new then
     local ok, dot = pcall(function() return Drawing.new("Circle") end)
     if ok and dot then crosshair = dot end
+    local ok2, ring = pcall(function() return Drawing.new("Circle") end)
+    if ok2 and ring then silentRing = ring end
 end
 
 trackConn(RunService.RenderStepped:Connect(function()
@@ -309,6 +539,18 @@ trackConn(RunService.RenderStepped:Connect(function()
             crosshair.Filled = true
             crosshair.Transparency = 0.35
             crosshair.Color = aimlockTarget and Color3.fromRGB(0, 255, 140) or Color3.fromRGB(230, 230, 230)
+        end
+    end
+    refreshSilentTarget()
+    if silentRing then
+        silentRing.Visible = CONFIG.SilentAim and CONFIG.SilentShowCircle and Runtime.alive
+        if silentRing.Visible then
+            silentRing.Position = UIS:GetMouseLocation()
+            silentRing.Radius = CONFIG.SilentFov
+            silentRing.Thickness = 1
+            silentRing.Filled = false
+            silentRing.Transparency = 0.55
+            silentRing.Color = silentTarget and Color3.fromRGB(0, 255, 140) or Color3.fromRGB(255, 90, 90)
         end
     end
     local myRoot = rootOf(LP)
@@ -602,6 +844,12 @@ local function shutdown()
     if guiWindow then pcall(function() guiWindow:Destroy() end) guiWindow = nil end
     for plr in pairs(espSets) do removeEsp(plr) end
     if crosshair then pcall(function() crosshair:Remove() end) crosshair = nil end
+    if silentRing then pcall(function() silentRing:Remove() end) silentRing = nil end
+    -- Put the gun module back the way it was found.
+    if GunHandler and gunShootHook and gunShootOriginal and GunHandler.shoot == gunShootHook then
+        pcall(function() GunHandler.shoot = gunShootOriginal end)
+    end
+    GunHandler, gunShootHook, gunShootOriginal = nil, nil, nil
     for _, c in ipairs(Runtime.connections) do pcall(function() c:Disconnect() end) end
     Runtime.connections = {}
     if G.DaHood and G.DaHood.shutdown == shutdown then G.DaHood = nil end
@@ -617,13 +865,28 @@ local API = {
         if t and t.player and t.player.Parent then
             tgt = string.format("%s@%.0fst/%.0fpx", t.player.Name, t.studs or 0, t.screen or 0)
         end
-        return string.format("aimlock=%s held=%s target=%s | part=%s smooth=%.2f range=%s wall=%s | pack=%s",
+        local st = "nil"
+        local s = silentTarget
+        if s and s.player and s.player.Parent then
+            st = string.format("%s@%.0fst/%.0fpx", s.player.Name, s.studs or 0, s.screen or 0)
+        end
+        return string.format(
+            "aimlock=%s held=%s target=%s | silent=%s hooked=%s hit=%s fov=%s | buy=%s %s | pack=%s",
             tostring(CONFIG.AimlockEnabled), tostring(aimlockHeld), tgt,
-            tostring(CONFIG.AimlockPart), tonumber(CONFIG.AimlockSmoothness) or 0,
-            tostring(CONFIG.AimlockRange), tostring(CONFIG.AimlockWallCheck),
+            tostring(CONFIG.SilentAim), tostring(GunHandler ~= nil and GunHandler.shoot == gunShootHook),
+            st, tostring(CONFIG.SilentFov),
+            tostring(CONFIG.BuyEnabled), BuyStats.last,
             tostring(CONFIG.CurrentPack))
     end,
     setAimlock = function(on) CONFIG.AimlockEnabled = on and true or false saveConfig() return CONFIG.AimlockEnabled end,
+    setSilent = function(on)
+        CONFIG.SilentAim = on and true or false
+        saveConfig()
+        if CONFIG.SilentAim then installShootHook() end
+        return CONFIG.SilentAim
+    end,
+    buy = function() return buyOnce() end,
+    installShootHook = function() return installShootHook() end,
     -- Manual arm, for testing the bind without touching the mouse.
     armLock = function(on)
         aimlockHeld = on and true or false
@@ -718,6 +981,85 @@ local function buildGui()
         Title = "Show Lock Dot", Desc = "Crosshair dot at the cursor while the lock is armed (green = target held)",
         Value = CONFIG.AimlockShowCircle,
         Callback = function(s) CONFIG.AimlockShowCircle = s saveConfig() end,
+    })
+    combat:Section({Title = "Silent Aim (hit redirect)"})
+    combat:Toggle({
+        Title = "Silent Aim",
+        Desc = "Bullets land on the player nearest the cursor - no camera movement. Honest walls and gun Range still apply",
+        Value = CONFIG.SilentAim,
+        Callback = function(s)
+            CONFIG.SilentAim = s
+            saveConfig()
+            if s then installShootHook() end
+        end,
+    })
+    combat:Dropdown({
+        Title = "Silent Part", Values = {"Head", "UpperTorso", "HumanoidRootPart", "LowerTorso"},
+        Value = CONFIG.SilentPart,
+        Callback = function(v) CONFIG.SilentPart = v saveConfig() end,
+    })
+    combat:Slider({
+        Title = "Silent FOV (px)", Desc = "Pixel radius around the cursor that counts as a target",
+        Value = {Min = 20, Max = 800, Default = CONFIG.SilentFov}, Step = 5,
+        Callback = function(v) CONFIG.SilentFov = v saveConfig() end,
+    })
+    combat:Slider({
+        Title = "Silent Prediction", Value = {Min = 0, Max = 0.4, Default = CONFIG.SilentPrediction}, Step = 0.005,
+        Callback = function(v) CONFIG.SilentPrediction = v saveConfig() end,
+    })
+    combat:Slider({
+        Title = "Silent Range (studs)", Desc = "0 = unlimited, but the gun's own Range still caps the bullet",
+        Value = {Min = 0, Max = 1000, Default = CONFIG.SilentRange}, Step = 10,
+        Callback = function(v) CONFIG.SilentRange = v saveConfig() end,
+    })
+    combat:Toggle({
+        Title = "Silent Wall Check", Desc = "Only redirect when the target is visible",
+        Value = CONFIG.SilentWallCheck,
+        Callback = function(s) CONFIG.SilentWallCheck = s saveConfig() end,
+    })
+    combat:Toggle({
+        Title = "Show Silent FOV", Desc = "Ring at the cursor showing the silent-aim radius (green = target held)",
+        Value = CONFIG.SilentShowCircle,
+        Callback = function(s) CONFIG.SilentShowCircle = s saveConfig() end,
+    })
+
+    local shop = window:Tab({Title = "Shop", Icon = "shopping-cart"})
+    shop:Toggle({
+        Title = "Auto Buy",
+        Desc = "Press the buy key at a counter: clicks every wishlist item within range",
+        Value = CONFIG.BuyEnabled,
+        Callback = function(s) CONFIG.BuyEnabled = s saveConfig() end,
+    })
+    shop:Dropdown({
+        Title = "Buy Key", Values = {"B", "G", "H", "J", "K", "L", "N", "M"},
+        Value = CONFIG.BuyKey,
+        Callback = function(v) CONFIG.BuyKey = v saveConfig() end,
+    })
+    shop:Input({
+        Title = "Wishlist", Desc = "Comma separated, matches part of the shelf name",
+        Value = CONFIG.BuyList, Placeholder = "Medium Armor,Shotgun Ammo,Hamburger",
+        Callback = function(v) CONFIG.BuyList = v saveConfig() end,
+    })
+    shop:Slider({
+        Title = "Max Price", Desc = "Never buy an item priced above this",
+        Value = {Min = 0, Max = 50000, Default = CONFIG.BuyMaxPrice}, Step = 100,
+        Callback = function(v) CONFIG.BuyMaxPrice = v saveConfig() end,
+    })
+    shop:Slider({
+        Title = "Buy Range (studs)", Desc = "Shelves activate at 9 studs; stay under that",
+        Value = {Min = 2, Max = 9, Default = CONFIG.BuyRange}, Step = 1,
+        Callback = function(v) CONFIG.BuyRange = v saveConfig() end,
+    })
+    shop:Slider({
+        Title = "Click Delay (s)", Value = {Min = 0.1, Max = 1, Default = CONFIG.BuyDelay}, Step = 0.02,
+        Callback = function(v) CONFIG.BuyDelay = v saveConfig() end,
+    })
+    shop:Button({
+        Title = "Buy Now",
+        Callback = function()
+            local n, msg = buyOnce()
+            print("[DaHood] buy: " .. tostring(msg))
+        end,
     })
 
     local move = window:Tab({Title = "Movement", Icon = "wind"})
