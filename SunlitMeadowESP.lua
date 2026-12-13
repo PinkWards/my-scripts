@@ -2323,6 +2323,19 @@ Runtime.scanThread = task.spawn(function()
             applyFpsBooster()
         elseif not CONFIG.FpsBooster and boosterApplied then
             restoreFpsBooster()
+        elseif boosterApplied then
+            -- server replication reverts Lighting/fpscap within seconds:
+            -- reassert every scan tick (same reason the tornado script
+            -- re-sets SimulationRadius every heartbeat)
+            pcall(function() game:GetService("Lighting").GlobalShadows = false end)
+            if type(setfpscap) == "function" then pcall(function() return setfpscap(30) end) end
+            for _, rec in ipairs(boosterState.effects) do
+                if rec.kind == "enabled" then
+                    pcall(function() rec.inst.Enabled = false end)
+                elseif rec.kind == "parent" then
+                    pcall(function() rec.inst.Parent = nil end)
+                end
+            end
         end
         if CONFIG.FpsBooster and os.clock() >= trackStopAt then
             trackStopAt = os.clock() + 2
