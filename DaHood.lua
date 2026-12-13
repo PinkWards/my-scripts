@@ -52,6 +52,17 @@ local CONFIG = {
     MacroBind = "Q",
     MacroSpeedValue = 310,
 
+    -- Aimlock (camera-lock): hold the bind and the camera Lerps onto the
+    -- nearest enemy in view. Visible movement, unlike silent aim - use it when
+    -- you want the shot to look aimed.
+    AimlockEnabled = false,
+    AimlockBind = "E",
+    AimlockPart = "HumanoidRootPart",
+    AimlockSmoothness = 0.60,   -- 0.01 slow ... 1 instant
+    AimlockPrediction = 0.085,  -- velocity * prediction
+    AimlockWallCheck = true,
+    AimlockRange = 400,         -- studs
+
     -- Animations
     CurrentPack = "Default",   -- pack name or "Default"
 }
@@ -198,6 +209,63 @@ local function aimPoint(part)
     return part.CFrame + (part.AssemblyLinearVelocity * CONFIG.SilentPrediction)
 end
 
+-- ============ AIMLOCK (camera lock) ============
+-- Rotates the real camera onto the target so Mouse.Hit lands on it naturally.
+-- Visible by design: the shot looks aimed instead of silent.
+local aimlockHeld = false
+local aimlockTarget = nil
+
+local function aimlockKey()
+    local ok, kc = pcall(function() return Enum.KeyCode[CONFIG.AimlockBind] end)
+    return ok and kc or Enum.KeyCode.E
+end
+
+-- Nearest enemy in view, by screen distance to the cursor, using AimlockPart.
+local function computeAimlockTarget()
+    local myRoot = rootOf(LP)
+    local camera = workspace.CurrentCamera
+    if not myRoot or not camera then return nil end
+    local mousePos = UIS:GetMouseLocation()
+    local best, bestScreen = nil, math.huge
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP and isEnemy(plr) and not isKO(plr) then
+            local part = aliveCharPart(plr, CONFIG.AimlockPart) or aliveCharPart(plr, "HumanoidRootPart")
+            if part then
+                local dist3d = (part.Position - myRoot.Position).Magnitude
+                if dist3d <= CONFIG.AimlockRange then
+                    local okV, sp = pcall(function() return camera:WorldToViewportPoint(part.Position) end)
+                    if okV and sp and sp.Z > 0 then
+                        local screenDist = (Vector2.new(sp.X, sp.Y) - mousePos).Magnitude
+                        if screenDist < bestScreen then
+                            if not CONFIG.AimlockWallCheck
+                                or #camera:GetPartsObscuringTarget(
+                                    {camera.CFrame.Position, part.Position},
+                                    {LP.Character, plr.Character}) == 0 then
+                                bestScreen = screenDist
+                                best = {player = plr, part = part}
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+trackConn(UIS.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if input.KeyCode == aimlockKey() then
+        aimlockHeld = true
+    end
+end))
+trackConn(UIS.InputEnded:Connect(function(input)
+    if input.KeyCode == aimlockKey() then
+        aimlockHeld = false
+        aimlockTarget = nil
+    end
+end))
+
 -- ============ SILENT AIM HOOK ============
 local silentHookOn = false
 if hookmetamethod then
@@ -294,6 +362,26 @@ end
 
 trackConn(RunService.RenderStepped:Connect(function()
     computeTarget()
+    -- Aimlock: reacquire on press, then keep the camera Lerping onto the part
+    if CONFIG.AimlockEnabled and aimlockHeld then
+        if not aimlockTarget or not aimlockTarget.part.Parent then
+            aimlockTarget = computeAimlockTarget()
+        else
+            local tgtChar = aimlockTarget.player and aimlockTarget.player.Character
+            local hum = tgtChar and tgtChar:FindFirstChildOfClass("Humanoid")
+            local degraded = (not tgtChar) or (not hum) or hum.Health <= 0 or isKO(aimlockTarget.player)
+                or (hum:GetState() == Enum.HumanoidStateType.Dead)
+                or (hum:GetState() == Enum.HumanoidStateType.Physics)
+            if degraded then aimlockTarget = nil end
+        end
+        local camera = workspace.CurrentCamera
+        local t = aimlockTarget
+        if camera and t and t.part.Parent then
+            local aimAt = t.part.Position + (t.part.AssemblyLinearVelocity * CONFIG.AimlockPrediction)
+            local want = CFrame.lookAt(camera.CFrame.Position, aimAt)
+            workspace.CurrentCamera.CFrame = camera.CFrame:Lerp(want, CONFIG.AimlockSmoothness)
+        end
+    end
     if fovCircle then
         if CONFIG.EspEnabled and CONFIG.SilentAim then
             fovCircle.Visible = true
@@ -620,9 +708,10 @@ local API = {
                 tgt = currentTargetPlayer.Name
             end
         end
-        return string.format("silent=%s redirects=%d | target=%s | fov=%d wall=%s | hook=%s pack=%s",
+        return string.format("silent=%s redirects=%d | target=%s | fov=%d wall=%s | hook=%s pack=%s | aimlock=%s held=%s",
             tostring(CONFIG.SilentAim), stats.silentRedirects, tgt, CONFIG.SilentFov,
-            tostring(CONFIG.SilentWallCheck), tostring(silentHookOn), tostring(CONFIG.CurrentPack))
+            tostring(CONFIG.SilentWallCheck), tostring(silentHookOn), tostring(CONFIG.CurrentPack),
+            tostring(CONFIG.AimlockEnabled), tostring(aimlockHeld))
     end,
     setSilent = function(on) CONFIG.SilentAim = on and true or false saveConfig() return CONFIG.SilentAim end,
     toggleGui = function() return toggleGuiWindow and toggleGuiWindow() end,
@@ -700,6 +789,39 @@ local function buildGui()
         Title = "Team/Crew Check", Desc = "Never target same crew/team",
         Value = CONFIG.TeamCheck,
         Callback = function(s) CONFIG.TeamCheck = s saveConfig() end,
+    })
+    combat:Section({Title = "Aimlock (camera lock)"})
+    combat:Toggle({
+        Title = "Aimlock", Desc = "Hold the bind: the camera Lerps onto the nearest enemy in view (visible movement, unlike silent aim)",
+        Value = CONFIG.AimlockEnabled,
+        Callback = function(s) CONFIG.AimlockEnabled = s saveConfig() end,
+    })
+    combat:Dropdown({
+        Title = "Aimlock Bind", Values = {"E", "Q", "F", "R", "V", "C", "LeftAlt", "LeftShift"},
+        Value = CONFIG.AimlockBind,
+        Callback = function(v) CONFIG.AimlockBind = v saveConfig() end,
+    })
+    combat:Dropdown({
+        Title = "Aimlock Part", Values = {"HumanoidRootPart", "Head", "UpperTorso", "LowerTorso"},
+        Value = CONFIG.AimlockPart,
+        Callback = function(v) CONFIG.AimlockPart = v saveConfig() end,
+    })
+    combat:Slider({
+        Title = "Aimlock Smoothness", Value = {Min = 0.01, Max = 1, Default = CONFIG.AimlockSmoothness}, Step = 0.01,
+        Callback = function(v) CONFIG.AimlockSmoothness = v saveConfig() end,
+    })
+    combat:Slider({
+        Title = "Aimlock Prediction", Value = {Min = 0, Max = 0.4, Default = CONFIG.AimlockPrediction}, Step = 0.005,
+        Callback = function(v) CONFIG.AimlockPrediction = v saveConfig() end,
+    })
+    combat:Slider({
+        Title = "Aimlock Range (studs)", Value = {Min = 50, Max = 1000, Default = CONFIG.AimlockRange}, Step = 10,
+        Callback = function(v) CONFIG.AimlockRange = v saveConfig() end,
+    })
+    combat:Toggle({
+        Title = "Aimlock Wall Check", Desc = "Skip targets with geometry in the way (camera ray test)",
+        Value = CONFIG.AimlockWallCheck,
+        Callback = function(s) CONFIG.AimlockWallCheck = s saveConfig() end,
     })
 
     local move = window:Tab({Title = "Movement", Icon = "wind"})
