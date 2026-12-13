@@ -81,7 +81,7 @@ local CONFIG = {
     FreezeMaxHold = 3,            -- seconds before a pinned part is checked for far-release
     FreezeScanInterval = 0.25,    -- seconds between wide freeze scans
     FreezeMaxParts = 400,         -- registry cap: stop pinning new parts past this
-    SimClaimRadius = 200,         -- SimulationRadius for the ownership claim (100000 sims EVERYTHING = lag in debris fields; 200 covers pin/friend range)
+    SimClaimRadius = 120,         -- SimulationRadius for the ownership claim (100000 sims EVERYTHING = lag in debris fields; 120 covers pin/friend range)
     FreezeMaxAssemblyParts = 12,  -- assemblies bigger than this are map machinery (carousels, rides) -- never pinned
     FreezeMaxAssemblySpan = 90,   -- assembly bounding span over which pinning is skipped
 
@@ -159,7 +159,7 @@ local lastGhostSweep = 0
 
 local function ghostPart(part)
     if not part:IsA("BasePart") then return end
-    if ghosted[part] and not part.CanCollide and not part.CanTouch then return end
+    if ghosted[part] then return end -- trust the table: re-reading props per sweep was a measurable cost for zero gain
     if not ghosted[part] then
         ghosted[part] = {collide = part.CanCollide, touch = part.CanTouch}
     end
@@ -205,6 +205,7 @@ local frozenCountNum = 0 -- registry size mirror for the FreezeMaxParts cap
 local machinerySkip = setmetatable({}, {__mode = "k"}) -- part -> skip-pin-until (big assemblies)
 local lastLooseScan = 0
 local lastFreezeScan = 0
+local lastStaleSweep = 0
 local lastHoldAt = 0
 local simClaimed = false
 local origSimRadius = nil
@@ -287,11 +288,15 @@ local function looseGhostedCount()
     return n
 end
 
+local charSetCache, charSetAt = nil, 0
 local function buildCharSet()
+    local now = os.clock()
+    if charSetCache and (now - charSetAt) < 0.5 then return charSetCache end
     local charSet = {}
     for _, p in ipairs(Players:GetPlayers()) do
         if p.Character then charSet[p.Character] = true end
     end
+    charSetCache, charSetAt = charSet, now
     return charSet
 end
 
@@ -411,11 +416,16 @@ local function scanLooseParts(myChar, myRoot)
 
     -- forget parts not seen for a while, so a reappearing part's first
     -- displacement reads as new instead of a stale teleport spike
-    local stale = {}
-    for part, rec in pairs(lastPartCF) do
-        if (now - rec.at) > 2 then table.insert(stale, part) end
+    -- (throttled to 1Hz: the table holds every part that ever entered the
+    -- box, sweeping it 33x/s was a real cost in debris fields)
+    if (now - lastStaleSweep) > 1 then
+        lastStaleSweep = now
+        local stale = {}
+        for part, rec in pairs(lastPartCF) do
+            if (now - rec.at) > 2 then table.insert(stale, part) end
+        end
+        for _, part in ipairs(stale) do lastPartCF[part] = nil end
     end
-    for _, part in ipairs(stale) do lastPartCF[part] = nil end
 
     local myPos = myRoot.Position
     local charSet = buildCharSet()
@@ -428,8 +438,16 @@ local function scanLooseParts(myChar, myRoot)
             -- their surfaces are sweeping straight through you.
             local offset = myPos - part.Position
             local linVel = part.AssemblyLinearVelocity
-            local angVel = part.AssemblyAngularVelocity
-            local contactSpeed = (linVel + angVel:Cross(offset)).Magnitude
+            local linMag = linVel.Magnitude
+            local angVel = Vector3.zero
+            local contactSpeed = linMag
+            if linMag < 150 then
+                -- angular read only matters when linear alone is under the
+                -- ghost thresholds (spin-in-place cases); fast movers are
+                -- already decided by linMag/propSpin floors below
+                angVel = part.AssemblyAngularVelocity
+                contactSpeed = (linVel + angVel:Cross(offset)).Magnitude
+            end
             -- spin lever: a ring centred on you has offset ~0, but its rim
             -- still sweeps through you, so the lever never drops below a
             -- quarter of the part's diagonal
@@ -672,12 +690,32 @@ local function surfaceSpeed(part)
     return vel + ang * CONFIG.AngularRadiusFactor
 end
 
+-- player roots cached at 2Hz: FindFirstChild per player per heartbeat was
+-- a top frame cost in crowded servers; roots barely move between refreshes
+local cachedPlayerRoots = {}
+local lastRootsRefresh = 0
+
+local function refreshPlayerRoots()
+    local now = os.clock()
+    if (now - lastRootsRefresh) < 0.5 then return end
+    lastRootsRefresh = now
+    local list = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player and p.Character then
+            local r = p.Character:FindFirstChild("HumanoidRootPart")
+            if r then table.insert(list, {player = p, root = r}) end
+        end
+    end
+    cachedPlayerRoots = list
+end
+
 local function updateArmed(myRoot)
+    refreshPlayerRoots()
     local myPos = myRoot.Position
-    for _, other in ipairs(Players:GetPlayers()) do
-        if other ~= player and other.Character then
-            local oRoot = other.Character:FindFirstChild("HumanoidRootPart")
-            if oRoot and oRoot.Parent then
+    for _, entry in ipairs(cachedPlayerRoots) do
+        local other = entry.player
+        local oRoot = entry.root
+        if oRoot and oRoot.Parent then
                 local dist = (oRoot.Position - myPos).Magnitude
                 if dist < CONFIG.DetectRadius then
                     suspectNearUntil = math.max(suspectNearUntil, os.clock() + 0.5)
@@ -724,7 +762,6 @@ local function updateArmed(myRoot)
                     end
                 end
             end
-        end
     end
 end
 
