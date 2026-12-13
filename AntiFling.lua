@@ -71,6 +71,16 @@ local CONFIG = {
     LooseImminentGhostSpeed = 35, -- any part this slow still ghosts at imminent-contact distance
     LooseImminentDistance = 2,    -- surface distance (approx) that counts as imminent
 
+    -- dodge: ghosting stops local physics, but server-side touch/distance
+    -- damage from a controlled hazard part (volcano box, avalanche snow,
+    -- acid barrel) fires regardless -- so when a big fast part is about to
+    -- overlap you, sidestep the root out of its volume first. The jump
+    -- guard stands down during a dodge so the two never fight.
+    DodgeEnabled = true,
+    DodgeMinSize = 10,            -- part size diagonal under which no dodge (rain drops etc.)
+    DodgeCooldown = 0.25,         -- seconds between dodges
+    DodgeClearance = 6,           -- extra studs pushed past the part's bounding surface
+
     -- CFrame/weld displacement guard: position jumps far beyond what your
     -- velocity explains (attacker-welded assemblies replicate CFrame to
     -- you, not velocity). Only fires while armed with a suspect near --
@@ -115,6 +125,7 @@ local stats = {
     lastBlockKind = "none",
     lastBlockVel = Vector3.zero,
     lastWarnAt = 0,
+    dodges = 0,
 }
 
 local cached = {char = nil, hum = nil, root = nil}
@@ -124,6 +135,7 @@ local armedUntil = 0
 local suspectNearUntil = 0 -- a foreign character within DetectRadius (any speed)
 local prevJumpPos, prevJumpAt = nil, nil -- last heartbeat root position/time for the jump guard
 local jumpStreak = 0 -- consecutive unexplained displacement frames under suspicion
+local lastDodgeAt, dodgeUntil = -10, 0 -- dodge cooldown / jump-guard stand-down window
 
 -- ============ PLAYERS-ONLY GHOST ============ --
 -- Collision groups cannot be created from the client (server-only API), so
@@ -339,6 +351,35 @@ local function scanLooseParts(myChar, myRoot)
                     part.CanTouch = false
                 end)
             end
+
+            -- imminent overlap with a big fast part: sidestep out of its
+            -- volume so server-side touch/distance damage has no target
+            if CONFIG.DodgeEnabled and shouldGhost
+                and part.Size.Magnitude >= CONFIG.DodgeMinSize
+                and surfaceDist < CONFIG.LooseImminentDistance
+                and (now - lastDodgeAt) > CONFIG.DodgeCooldown then
+                local away = myPos - part.Position
+                away = Vector3.new(away.X, 0, away.Z)
+                if away.Magnitude < 0.5 then
+                    local lv = myRoot.CFrame.LookVector
+                    away = Vector3.new(-lv.Z, 0, lv.X)
+                end
+                local dir = away.Magnitude > 0.01 and away.Unit or Vector3.new(1, 0, 0)
+                local target = part.Size.Magnitude * 0.5 + CONFIG.DodgeClearance
+                local push = math.max(6, target - away.Magnitude)
+                local dest = myPos + dir * push
+                pcall(function()
+                    myRoot.CFrame = myRoot.CFrame + (dest - myPos)
+                end)
+                lastDodgeAt = now
+                dodgeUntil = now + 0.35
+                stats.dodges = stats.dodges + 1
+                if CONFIG.Verbose and (os.clock() - stats.lastWarnAt) > 1 then
+                    stats.lastWarnAt = os.clock()
+                    warn(string.format("[AntiFling] dodged %s (push=%.0f dodges=%d)",
+                        part.Name, push, stats.dodges))
+                end
+            end
         end
     end
 end
@@ -515,7 +556,8 @@ local function onHeartbeat()
     -- and TWO consecutive jump frames: a lone jump is a legit game/own
     -- teleport and resyncs, a weld drag jumps every frame and rolls back
     -- to the anchor held from before the sequence.
-    local suspectNear = os.clock() <= suspectNearUntil or looseGhostedCount() > 0
+    local suspectNear = (os.clock() <= suspectNearUntil or looseGhostedCount() > 0)
+        and os.clock() > dodgeUntil
     local isJump = false
     if prevJumpPos and prevJumpAt then
         local jdt = os.clock() - prevJumpAt
@@ -664,11 +706,11 @@ local API = {
     end,
     stats = function()
         return string.format(
-            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d",
+            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d dodges=%d",
             tostring(CONFIG.Enabled), stats.blocks, stats.lastBlockKind,
             tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil),
             tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount(),
-            looseMaxSpeed, looseScanParts)
+            looseMaxSpeed, looseScanParts, stats.dodges)
     end,
     -- injects a fake fling spike into your own root; the next heartbeat
     -- should roll it back and bump the block counter
