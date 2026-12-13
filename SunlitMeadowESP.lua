@@ -5,6 +5,13 @@
 -- GUI controls: ESP toggle, min rarity, auto-TP mode, TP + list buttons.
 -- Console: getgenv().SunlitESP.list() / .tpNearest() / .tpBest() / .stats()
 
+-- Sunlit Meadow Stables only (the autoexec loader is place-guarded too;
+-- this is the second lock so a manual loadstring elsewhere exits clean)
+if game.PlaceId ~= 78513108392366 then
+    warn("[SunlitESP] not Sunlit Meadow Stables (place " .. tostring(game.PlaceId) .. ") - refusing to load")
+    return
+end
+
 local CONFIG = {
     Enabled = true,
 
@@ -27,8 +34,8 @@ local CONFIG = {
     AfkExploreDwell = 8,       -- seconds minimum stay per zone before moving on
     AfkExploreMinHopDist = 800, -- minimum studs from your current position to the next explore zone
     AfkExploreCooldown = 60,   -- seconds a visited zone stays out of the pick pool
-    AutoHopEnabled = false,    -- AFK tab: teleport to a fresh server every interval (fresh wild rolls)
-    AutoHopIntervalMin = 10,   -- minutes between server hops
+    AutoHopEnabled = false,    -- AFK tab: hop to a fresh server after a full sweep finds none of your selected rarities here
+    FpsBooster = true,         -- AFK roaming perf: 30fps cap, shadows/effects off, light stream sweep, distant horses de-animated (all restored on toggle-off)
     AfkExploreMinRarities = {Epic = true, Legendary = true, Mythic = true, Divine = true, Secret = true, Luminous = true, Event = true, Exclusive = true, Developer = true}, -- Highest mode: keep exploring until one of these tiers is around (empty = any)
     LassoFollowDist = 14,      -- studs to hold from the horse while it runs (snap range is 28)
     LassoFollowPatDist = 4,    -- studs from the pat prompt point when it stops/winded (prompt actually appears)
@@ -106,7 +113,7 @@ local function saveEspConfig()
             AfkExploreMinHopDist = CONFIG.AfkExploreMinHopDist,
             AfkExploreCooldown = CONFIG.AfkExploreCooldown,
             AutoHopEnabled = CONFIG.AutoHopEnabled,
-            AutoHopIntervalMin = CONFIG.AutoHopIntervalMin,
+            FpsBooster = CONFIG.FpsBooster,
             AfkExploreMinRarities = CONFIG.AfkExploreMinRarities,
         }))
     end)
@@ -163,9 +170,8 @@ local function loadEspConfig()
         CONFIG.AfkExploreCooldown = math.clamp(data.AfkExploreCooldown, 5, 300)
     end
     if type(data.AutoHopEnabled) == "boolean" then CONFIG.AutoHopEnabled = data.AutoHopEnabled end
-    if type(data.AutoHopIntervalMin) == "number" then
-        CONFIG.AutoHopIntervalMin = math.clamp(data.AutoHopIntervalMin, 2, 60)
-    end
+    -- AutoHopIntervalMin removed: hop is conditional (full sweep found nothing), not timed
+    if type(data.FpsBooster) == "boolean" then CONFIG.FpsBooster = data.FpsBooster end
     if type(data.AfkExploreMinRarities) == "table" then
         local set = {}
         for id in pairs(data.AfkExploreMinRarities) do
@@ -1443,33 +1449,49 @@ local function exploreStep(char, root, hum, now)
     end
 end
 
--- Auto server hop: every interval, teleport to a fresh server instance
--- (new wild population rolls -- verified zero MountId overlap across hops).
--- Never mid-catch. Resume is automatic: the Real autoexec loader
--- (place-guarded, in Real's autoexec folder) re-runs this script on join
--- and AFK restarts from the persisted config. Plain Teleport sometimes
--- rejoins the same job -- that just wastes one cycle, next hop retries.
+-- Auto server hop (conditional, not timed): after a FULL explore sweep of
+-- this server found none of your selected rarities (and nothing qualifying
+-- is currently streamed in), teleport to a fresh server instance (new wild
+-- population rolls -- verified zero MountId overlap across hops). Never
+-- mid-catch. Resume is automatic: the Real autoexec loader (place-guarded)
+-- re-runs this script on join and AFK restarts from persisted config.
+-- Plain Teleport sometimes rejoins the same job -- next sweep retries.
 local nextHopAt = 0
+local hopSessionStart = 0
 
 local function maybeAutoHop()
     if not CONFIG.AutoHopEnabled then return end
     if game.PlaceId ~= 78513108392366 then return end
-    if afk.catchId then return end
+    if afk.catchId then return end -- never interrupt a catch in progress
     local now = os.clock()
-    if nextHopAt == 0 then
-        nextHopAt = now + CONFIG.AutoHopIntervalMin * 60
-        return
-    end
+    if hopSessionStart == 0 then hopSessionStart = now end
     if now < nextHopAt then return end
+    if (now - hopSessionStart) < 90 then return end -- minimum stay: let streaming/sweep settle
+    -- Hop only when this server has nothing you selected: a full explore
+    -- sweep visited every zone (or explore is off) AND no qualifying horse
+    -- is currently streamed in under your hunt/explore-min rules. If a
+    -- selected rarity IS around, we stay and farm it.
+    local sweepDone = not CONFIG.AfkExplore
+    if not sweepDone then
+        local zones = getAfkZones()
+        if not zones or #zones == 0 then return end
+        local visited = 0
+        for _ in pairs(afk.exploreVisited) do visited = visited + 1 end
+        sweepDone = visited >= #zones
+    end
+    if not sweepDone then return end
+    local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+    if pickAfkTarget(root) ~= nil then return end
     saveEspConfig()
-    print(string.format("[SunlitESP] Auto-hop: fresh server (every %d min) -- autoexec resumes AFK on join", CONFIG.AutoHopIntervalMin))
+    print("[SunlitESP] Auto-hop: full sweep found none of your selected rarities here - fresh server (autoexec resumes AFK on join)")
     local TS = game:GetService("TeleportService")
     local ok, err = pcall(function() return TS:Teleport(game.PlaceId, player) end)
     if not ok then
         print("[SunlitESP] Auto-hop teleport failed (" .. tostring(err) .. ") - retry in 60s")
         nextHopAt = now + 60
     else
-        nextHopAt = now + CONFIG.AutoHopIntervalMin * 60 + 180
+        nextHopAt = now + 300
     end
 end
 
@@ -1628,6 +1650,7 @@ local function shutdown()
         pcall(function() workspace.StreamingTargetRadius = originalStreamRadius end)
         originalStreamRadius = nil
     end
+    restoreFpsBooster()
     for _, conn in ipairs(Runtime.connections) do pcall(function() conn:Disconnect() end) end
     Runtime.connections = {}
     local models = {}
@@ -1794,6 +1817,17 @@ local function buildGui()
             CONFIG.Enabled = state
             if not state then hideAll() end
             saveEspConfig()
+        end,
+    })
+
+    tab:Toggle({
+        Title = "FPS Booster",
+        Desc = "30fps cap, shadows/effects off, lighter streaming, distant horses de-animated (AFK roaming)",
+        Value = CONFIG.FpsBooster,
+        Callback = function(state)
+            CONFIG.FpsBooster = state
+            saveEspConfig()
+            print("[SunlitESP] FPS booster " .. (state and "ON" or "OFF"))
         end,
     })
 
@@ -2068,24 +2102,14 @@ local function buildGui()
 
     afkTab:Toggle({
         Title = "Auto Server Hop",
-        Desc = "Teleport to a fresh server every interval for new wild rolls (never mid-catch)",
+        Desc = "Hop to a fresh server only after a full sweep finds none of your selected rarities here (never mid-catch)",
         Value = CONFIG.AutoHopEnabled,
         Callback = function(state)
             CONFIG.AutoHopEnabled = state
             nextHopAt = 0
+            hopSessionStart = 0
             saveEspConfig()
             print("[SunlitESP] Auto-hop " .. (state and "ON" or "OFF"))
-        end,
-    })
-
-    afkTab:Slider({
-        Title = "Auto Hop Interval (min)",
-        Desc = "Minutes between fresh-server hops",
-        Value = {Min = 2, Max = 60, Default = CONFIG.AutoHopIntervalMin},
-        Step = 1,
-        Callback = function(value)
-            CONFIG.AutoHopIntervalMin = value
-            saveEspConfig()
         end,
     })
 
@@ -2122,6 +2146,83 @@ end))
 -- can show them from anywhere on the map. Server streaming is the hard
 -- limit: radius raises past ~1024 had no effect in testing, so coverage
 -- comes from cycling request foci across all zones faster than they unload.
+-- ============ FPS BOOSTER (AFK roaming) ============
+-- Roaming the whole map keeps streaming + rendering busy; the booster caps
+-- FPS, kills shadows/post effects, lightens the stream sweep to the nearest
+-- zones (you physically visit the rest anyway), and stops distant horses'
+-- animation tracks. Everything restores on toggle-off/shutdown.
+local boosterApplied = false
+local boosterState = {origShadows = nil, origFpsCap = nil, effects = {}}
+
+local function applyFpsBooster()
+    if boosterApplied then return end
+    boosterApplied = true
+    boosterState.effects = {}
+    if type(setfpscap) == "function" then
+        if type(getfpscap) == "function" then
+            local ok, v = pcall(getfpscap)
+            if ok then boosterState.origFpsCap = v end
+        end
+        pcall(function() return setfpscap(30) end)
+    end
+    local lighting = game:GetService("Lighting")
+    local okS, shadows = pcall(function() return lighting.GlobalShadows end)
+    if okS then boosterState.origShadows = shadows end
+    pcall(function() lighting.GlobalShadows = false end)
+    for _, inst in ipairs(lighting:GetDescendants()) do
+        if inst:IsA("PostEffect") then
+            if inst.Enabled then
+                boosterState.effects[#boosterState.effects + 1] = {inst = inst, kind = "enabled"}
+                pcall(function() inst.Enabled = false end)
+            end
+        elseif inst:IsA("Atmosphere") or inst:IsA("Sky") then
+            boosterState.effects[#boosterState.effects + 1] = {inst = inst, kind = "parent", parent = inst.Parent}
+            pcall(function() inst.Parent = nil end)
+        end
+    end
+end
+
+local function restoreFpsBooster()
+    if not boosterApplied then return end
+    boosterApplied = false
+    if type(setfpscap) == "function" and boosterState.origFpsCap ~= nil then
+        pcall(function() return setfpscap(boosterState.origFpsCap) end)
+    end
+    local lighting = game:GetService("Lighting")
+    if boosterState.origShadows ~= nil then
+        pcall(function() lighting.GlobalShadows = boosterState.origShadows end)
+    end
+    for _, rec in ipairs(boosterState.effects) do
+        if rec.kind == "enabled" then
+            pcall(function() rec.inst.Enabled = true end)
+        elseif rec.kind == "parent" and rec.parent then
+            pcall(function() rec.inst.Parent = rec.parent end)
+        end
+    end
+    boosterState.effects = {}
+    boosterState.origShadows = nil
+    boosterState.origFpsCap = nil
+end
+
+local function stopDistantHorseTracks()
+    if not CONFIG.FpsBooster then return end
+    local char = player.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local wild = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("WildMounts")
+    if not root or not wild then return end
+    for _, m in ipairs(wild:GetChildren()) do
+        if (m:GetPivot().Position - root.Position).Magnitude > 800 then
+            local ctrl = m:FindFirstChildOfClass("AnimationController")
+            if ctrl then
+                local ok, tracks = pcall(function() return ctrl:GetPlayingAnimationTracks() end)
+                if ok and tracks then
+                    for _, t in ipairs(tracks) do pcall(function() t:Stop() end) end
+                end
+            end
+        end
+    end
+end
+
 Runtime.streamThread = task.spawn(function()
     local zones = nil
     while Runtime.alive do
@@ -2145,8 +2246,9 @@ Runtime.streamThread = task.spawn(function()
                         return (a - root.Position).Magnitude < (b - root.Position).Magnitude
                     end)
                 end
-                for _, pos in ipairs(zones) do
+                for zi, pos in ipairs(zones) do
                     if not Runtime.alive or not CONFIG.WholeMapStream then break end
+                    if CONFIG.FpsBooster and zi > 8 then break end
                     local okReq = pcall(function()
                         return player:RequestStreamAroundAsync(pos, CONFIG.StreamRequestTimeout)
                     end)
@@ -2167,7 +2269,17 @@ pcall(function()
 end)
 
 Runtime.scanThread = task.spawn(function()
+    local trackStopAt = 0
     while Runtime.alive do
+        if CONFIG.FpsBooster and not boosterApplied then
+            applyFpsBooster()
+        elseif not CONFIG.FpsBooster and boosterApplied then
+            restoreFpsBooster()
+        end
+        if CONFIG.FpsBooster and os.clock() >= trackStopAt then
+            trackStopAt = os.clock() + 2
+            pcall(stopDistantHorseTracks)
+        end
         pcall(function() rescan(false) end)
         pcall(autoTpStep)
         task.wait(CONFIG.ScanInterval)
