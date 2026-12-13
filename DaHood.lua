@@ -1,12 +1,9 @@
--- Da Hood: silent aim + aimlock + ESP + movement, WindUI mini GUI.
--- Mechanics researched from public Super Ring / aimlock scripts:
---  silent aim = __index hook on Mouse.Hit/Target returning the target
---  part's predicted CFrame; aimlock = camera snap while key held.
--- Toggle GUI: RightShift. Console: getgenv().DaHood.stats() / .shutdown()
+-- Da Hood: silent aim + ESP + fake macro movement + animation packs.
+-- Slim build (4 features only), WindUI GUI. Toggle GUI: RightShift.
+-- Console: getgenv().DaHood.stats() / .applyPack(name) / .playEmote(id) / .shutdown()
 
--- Da Hood family places (orig + customs/modded variants seen in public
--- scripts). Unknown place -> refuse to load (second lock after the
--- autoexec loader guard, same pattern as SunlitMeadowESP).
+-- Da Hood family places (orig + customs/modded variants). Unknown place
+-- -> refuse to load (second lock after the autoexec loader guard).
 local DAHOOD_PLACES = {
     [2788229376] = true,  -- Da Hood (main)
     [9825515356] = true,  -- Hood Customs
@@ -22,27 +19,21 @@ end
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UIS = game:GetService("UserInputService")
-local RS = game:GetService("ReplicatedStorage")
 local HS = game:GetService("HttpService")
 local LP = Players.LocalPlayer
 local Mouse = LP:GetMouse()
-local Camera = workspace.CurrentCamera
 
 local CONFIG = {
-    -- Silent aim
-    SilentAim = false,         -- OFF by default: enable + tune it into your gameplay yourself
+    -- Silent aim (always on while enabled - no keybind needed, just shoot
+    -- with an enemy inside the red FOV circle around your cursor)
+    SilentAim = false,         -- mild default: user tunes it in themselves
     SilentPart = "Head",       -- Head | UpperTorso | HumanoidRootPart | LowerTorso
     SilentFov = 90,            -- px from cursor
     SilentPrediction = 0.10,   -- velocity * prediction
-    SilentHitChance = 60,      -- % (mild default; 100 = every shot redirects)
+    SilentHitChance = 60,      -- %
     SilentWallCheck = false,   -- require line of sight
     TargetRange = 1500,        -- studs
     TeamCheck = true,          -- skip same crew/team
-
-    -- Aimlock (camera)
-    Aimlock = false,
-    AimlockBind = "RightAlt",  -- hold to lock
-    AimlockSmoothing = 0.35,   -- camera lerp 0..1 (1 = snap)
 
     -- ESP
     EspEnabled = true,
@@ -55,30 +46,14 @@ local CONFIG = {
     EspChams = false,
     EspMaxDist = 2000,
 
-    -- Movement
-    SpeedEnabled = false,
-    SpeedValue = 60,
-    MacroSpeedEnabled = false, -- hold bind for a speed burst (like pros' MacroSpeed), release restores
-    MacroBind = "V",
-    MacroSpeedValue = 65,
-    FlyEnabled = false,
-    FlyBind = "X",
-    FlySpeed = 60,
-    InfiniteJump = false,
-    Noclip = false,
-    ClickTpBind = "F",
+    -- Fake macro movement: hold bind -> root velocity pushed along
+    -- MoveDirection at macro speed (velocity-based, bypasses WalkSpeed)
+    MacroSpeedEnabled = false,
+    MacroBind = "Q",
+    MacroSpeedValue = 310,
 
-    -- Combat automation
-    AutoClick = false,         -- hold bind to rapid-fire the equipped tool
-    AutoClickBind = "LeftAlt",
-    AutoClickCps = 10,
-    KillAura = false,          -- auto-fire equipped tool at enemies in radius
-    KillAuraRadius = 40,
-    AutoStomp = false,
-    AntiStomp = false,
-    AutoReload = false,
-    InfiniteStamina = false,
-    CashAura = false,
+    -- Animations
+    CurrentPack = "Default",   -- pack name or "Default"
 }
 
 local ConfigPath = "DaHood/Config.json"
@@ -105,14 +80,8 @@ local function trackConn(c)
     if c then table.insert(Runtime.connections, c) end
     return c
 end
-local stats = {silentRedirects = 0, auraShots = 0, stomps = 0, pins = 0}
-
-local function warnOnce(msg)
-    if (os.clock() - (stats._wAt or 0)) > 2 then
-        stats._wAt = os.clock()
-        warn("[DaHood] " .. msg)
-    end
-end
+local function spawnTask(fn) return task.spawn(fn) end
+local stats = {silentRedirects = 0}
 
 -- ============ CHARACTER HELPERS ============
 local function rootOf(plr)
@@ -139,8 +108,6 @@ local function isEnemy(plr)
         if LP.TeamColor and plr.TeamColor and LP.TeamColor ~= plr.TeamColor then
             return true
         end
-        -- equal team colours (or neutral) fall through: Da Hood is FFA
-        -- by default; crew attribute above is the real check when present
         if LP.TeamColor == plr.TeamColor and LP.TeamColor ~= BrickColor.new("White") then
             return false
         end
@@ -155,17 +122,15 @@ local function aliveCharPart(plr, partName)
     return c:FindFirstChild(partName)
 end
 
--- ============ TARGET SELECTION (shared silent/aimlock/aura) ============
+-- ============ TARGET SELECTION ============
 local currentSilentPart = nil
 local currentTargetPlayer = nil
 
 local function hasLOS(fromPos, toPos, targetChar)
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
-    local excl = {LP.Character, targetChar}
-    params.FilterDescendantsInstances = excl
-    local dir = toPos - fromPos
-    local ok, hit = pcall(function() return workspace:Raycast(fromPos, dir, params) end)
+    params.FilterDescendantsInstances = {LP.Character, targetChar}
+    local ok, hit = pcall(function() return workspace:Raycast(fromPos, toPos - fromPos, params) end)
     if not ok or not hit then return true end
     return (hit.Position - toPos).Magnitude < 4
 end
@@ -175,7 +140,8 @@ local function computeTarget()
     currentTargetPlayer = nil
     if isKO(LP) then return end
     local myRoot = rootOf(LP)
-    if not myRoot or not Camera then return end
+    local camera = workspace.CurrentCamera
+    if not myRoot or not camera then return end
     local mousePos = UIS:GetMouseLocation()
     local best, bestScreen = nil, CONFIG.SilentFov
     for _, plr in ipairs(Players:GetPlayers()) do
@@ -184,13 +150,11 @@ local function computeTarget()
             if part then
                 local dist3d = (part.Position - myRoot.Position).Magnitude
                 if dist3d <= CONFIG.TargetRange then
-                    local okV, sp = pcall(function() return Camera:WorldToViewportPoint(part.Position) end)
+                    local okV, sp = pcall(function() return camera:WorldToViewportPoint(part.Position) end)
                     if okV and sp and sp.Z > 0 then
                         local screenDist = (Vector2.new(sp.X, sp.Y) - mousePos).Magnitude
                         if screenDist < bestScreen then
-                            if CONFIG.SilentWallCheck and not hasLOS(Camera.CFrame.Position, part.Position, plr.Character) then
-                                -- wallblocked: skip
-                            else
+                            if not (CONFIG.SilentWallCheck and not hasLOS(camera.CFrame.Position, part.Position, plr.Character)) then
                                 bestScreen = screenDist
                                 best = {player = plr, part = part}
                             end
@@ -234,23 +198,41 @@ if hookmetamethod then
     end)
     silentHookOn = true
 else
-    warn("[DaHood] hookmetamethod unavailable - silent aim disabled (aimlock/ESP still work)")
+    warn("[DaHood] hookmetamethod unavailable - silent aim disabled")
 end
 
--- ============ AIMLOCK (camera) ============
-local function aimlockStep()
-    computeTarget()
-    if not CONFIG.Aimlock then return end
-    local bindOk, bindKey = pcall(function() return Enum.KeyCode[CONFIG.AimlockBind] end)
-    if not bindOk or not UIS:IsKeyDown(bindKey) then return end
-    local part = currentSilentPart
-    if not part or not Camera then return end
-    local targetPos = aimPoint(part).Position
-    local goal = CFrame.lookAt(Camera.CFrame.Position, targetPos)
-    local smooth = math.clamp(CONFIG.AimlockSmoothing, 0.01, 1)
-    Camera.CFrame = Camera.CFrame:Lerp(goal, smooth)
+-- ============ FAKE MACRO (velocity hold) ============
+local keysDown = {}
+trackConn(UIS.InputBegan:Connect(function(input, gp)
+    if input.UserInputType == Enum.UserInputType.Keyboard then
+        keysDown[input.KeyCode] = true
+    end
+end))
+trackConn(UIS.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Keyboard then
+        keysDown[input.KeyCode] = false
+    end
+end))
+local function keyDown(name)
+    local ok, kc = pcall(function() return Enum.KeyCode[name] end)
+    return ok and keysDown[kc] == true
 end
-trackConn(RunService.RenderStepped:Connect(aimlockStep))
+
+trackConn(RunService.RenderStepped:Connect(function()
+    if not Runtime.alive or not CONFIG.MacroSpeedEnabled then return end
+    if not keyDown(CONFIG.MacroBind) then return end
+    local char = LP.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health <= 0 then return end
+    local md = hum.MoveDirection
+    if md.Magnitude < 0.1 then return end
+    local flat = Vector3.new(md.X, 0, md.Z)
+    if flat.Magnitude < 0.01 then return end
+    local cur = root.AssemblyLinearVelocity
+    local goal = Vector3.new(flat.Unit.X * CONFIG.MacroSpeedValue, cur.Y, flat.Unit.Z * CONFIG.MacroSpeedValue)
+    pcall(function() root.AssemblyLinearVelocity = cur:Lerp(goal, 0.5) end)
+end))
 
 -- ============ ESP ============
 local espSets = setmetatable({}, {__mode = "k"})
@@ -286,13 +268,12 @@ if Drawing and Drawing.new then
     if ok and circ then fovCircle = circ end
 end
 
-local function updateESP()
+trackConn(RunService.RenderStepped:Connect(function()
+    computeTarget()
     if fovCircle then
-        local show = CONFIG.EspEnabled and (CONFIG.SilentAim or CONFIG.Aimlock)
-        if show then
-            local mp = UIS:GetMouseLocation()
+        if CONFIG.EspEnabled and CONFIG.SilentAim then
             fovCircle.Visible = true
-            fovCircle.Position = mp
+            fovCircle.Position = UIS:GetMouseLocation()
             fovCircle.Radius = CONFIG.SilentFov
             fovCircle.Filled = false
             fovCircle.Thickness = 1
@@ -303,8 +284,9 @@ local function updateESP()
         end
     end
     local myRoot = rootOf(LP)
-    if not myRoot or not Camera then return end
-    local vp = Camera.ViewportSize
+    local camera = workspace.CurrentCamera
+    if not myRoot or not camera then return end
+    local vp = camera.ViewportSize
     local seen = {}
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= LP then
@@ -319,8 +301,8 @@ local function updateESP()
                     local head = c:FindFirstChild("Head")
                     local topPos = head and (head.Position + Vector3.new(0, 1.2, 0)) or (root.Position + Vector3.new(0, 3, 0))
                     local botPos = root.Position + Vector3.new(0, -3, 0)
-                    local okT, vt = pcall(function() return Camera:WorldToViewportPoint(topPos) end)
-                    local okB, vb = pcall(function() return Camera:WorldToViewportPoint(botPos) end)
+                    local okT, vt = pcall(function() return camera:WorldToViewportPoint(topPos) end)
+                    local okB, vb = pcall(function() return camera:WorldToViewportPoint(botPos) end)
                     local onScreen = okT and okB and vt.Z > 0 and vb.Z > 0
                         and vt.X > -100 and vt.X < vp.X + 100 and vt.Y > -100 and vt.Y < vp.Y + 100
                     if onScreen then
@@ -427,282 +409,168 @@ local function updateESP()
     for plr in pairs(espSets) do
         if not seen[plr] then removeEsp(plr) end
     end
+end))
+
+-- ============ ANIMATIONS (pack swap + emote player) ============
+-- Pack technique (from public perm-animation scripts): write the pack's
+-- animation IDs straight into the character's Animate folders; the game
+-- controller picks them up with no ownership check on read.
+local PACKS = {
+    Perm = {
+        idle = {782841498, 782841498},
+        walk = {616168032},
+        run = {616163682},
+        jump = {1083218792},
+        climb = {1083439238},
+        fall = {707829716},
+        swim = {616165109},
+        swimidle = {616166655},
+    },
+}
+local SLOT_CHILD_NAMES = {
+    idle = {"Animation1", "Animation2"},
+    walk = {"WalkAnim"}, run = {"RunAnim"}, jump = {"JumpAnim"},
+    climb = {"ClimbAnim"}, fall = {"FallAnim"}, swim = {"Swim"}, swimidle = {"SwimIdle"},
+}
+local EMOTES = {
+    Wave = 507770239, Point = 507770453, Cheer = 507770677, Laugh = 507770818,
+    Dance = 507771019, Dance2 = 507776043, Dance3 = 507777268,
+}
+local originalsByChar = setmetatable({}, {__mode = "k"}) -- char -> {slot = {ids...}}
+local currentEmoteTrack = nil
+
+local function slotFolder(anim, slot)
+    for _, c in ipairs(anim:GetChildren()) do
+        if c.Name:lower() == slot:lower() then return c end
+    end
+    return nil
 end
-trackConn(RunService.RenderStepped:Connect(updateESP))
-
--- ============ MOVEMENT ============
-local origWalkSpeed = nil
-local flyVel = nil
-local flyActive = false
-local macroWasActive = false
-local keysDown = {}
-
-trackConn(UIS.InputBegan:Connect(function(input, gp)
-    if input.UserInputType == Enum.UserInputType.Keyboard then
-        keysDown[input.KeyCode] = true
-        local flyOk, flyKey = pcall(function() return Enum.KeyCode[CONFIG.FlyBind] end)
-        local tpOk, tpKey = pcall(function() return Enum.KeyCode[CONFIG.ClickTpBind] end)
-        if flyOk and input.KeyCode == flyKey then
-            CONFIG.FlyEnabled = not CONFIG.FlyEnabled
-            print("[DaHood] fly " .. (CONFIG.FlyEnabled and "ON" or "OFF"))
-        end
-        if tpOk and input.KeyCode == tpKey then
-            local myRoot = rootOf(LP)
-            local hit = Mouse.Hit
-            if myRoot and hit and typeof(hit.Position) == "Vector3" then
-                local dest = hit.Position + Vector3.new(0, 3, 0)
-                pcall(function() myRoot.CFrame = CFrame.new(dest, dest + myRoot.CFrame.LookVector) end)
-                pcall(function() myRoot.AssemblyLinearVelocity = Vector3.zero end)
-            end
+local function slotAnims(folder)
+    local t = {}
+    if folder then
+        for _, c in ipairs(folder:GetChildren()) do
+            if c:IsA("Animation") then table.insert(t, c) end
         end
     end
-end))
-trackConn(UIS.InputEnded:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.Keyboard then
-        keysDown[input.KeyCode] = false
-    end
-end))
-
-trackConn(UIS.JumpRequest:Connect(function()
-    if CONFIG.InfiniteJump then
-        local hum = humOf(LP)
-        if hum and hum.Health > 0 then
-            pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
-        end
-    end
-end))
-
-local function keyDown(name)
-    local ok, kc = pcall(function() return Enum.KeyCode[name] end)
-    return ok and keysDown[kc] == true
+    return t
 end
-
-trackConn(RunService.Heartbeat:Connect(function()
-    if not Runtime.alive then return end
-    local hum = humOf(LP)
-    local root = rootOf(LP)
-    if not hum or not root or hum.Health <= 0 then return end
-    if origWalkSpeed == nil then origWalkSpeed = hum.WalkSpeed end
-
-    -- speed + macro: macro (hold bind) overrides base speed while held,
-    -- restores once on release (never forces a value otherwise -- that
-    -- would fight the game's own sprint mechanics)
-    if CONFIG.SpeedEnabled then
-        if hum.WalkSpeed ~= CONFIG.SpeedValue then
-            pcall(function() hum.WalkSpeed = CONFIG.SpeedValue end)
-        end
+local function captureOriginals(char, anim)
+    if originalsByChar[char] then return end
+    local single = {}
+    for slot in pairs(PACKS.Perm) do
+        local folder = slotFolder(anim, slot)
+        local ids = {}
+        for _, a in ipairs(slotAnims(folder)) do table.insert(ids, a.AnimationId) end
+        if #ids > 0 then single[slot] = ids end
     end
-    if CONFIG.MacroSpeedEnabled and keyDown(CONFIG.MacroBind) then
-        macroWasActive = true
-        if hum.WalkSpeed ~= CONFIG.MacroSpeedValue then
-            pcall(function() hum.WalkSpeed = CONFIG.MacroSpeedValue end)
+    originalsByChar[char] = single
+end
+local function writeSlotIds(anim, slot, ids)
+    local folder = slotFolder(anim, slot)
+    if not folder then return end
+    local existing = slotAnims(folder)
+    for i, id in ipairs(ids) do
+        local target = existing[i]
+        if not target then
+            target = Instance.new("Animation")
+            local names = SLOT_CHILD_NAMES[slot] or {}
+            target.Name = names[i] or ("Animation" .. i)
+            target.Parent = folder
         end
-    elseif macroWasActive then
-        macroWasActive = false
-        local restoreSpeed = CONFIG.SpeedEnabled and CONFIG.SpeedValue or origWalkSpeed
-        if restoreSpeed ~= nil then
-            pcall(function() hum.WalkSpeed = restoreSpeed end)
-        end
+        pcall(function() target.AnimationId = "rbxassetid://" .. tostring(id) end)
     end
-
-    -- fly
-    if CONFIG.FlyEnabled and not flyActive then
-        flyVel = Instance.new("BodyVelocity")
-        flyVel.MaxForce = Vector3.new(1e5, 1e5, 1e5)
-        flyVel.P = 1250
-        flyVel.Velocity = Vector3.zero
-        flyVel.Parent = root
-        flyActive = true
-        pcall(function() hum.PlatformStand = true end)
-    elseif flyActive then
-        local move = Vector3.zero
-        local cf = root.CFrame
-        if keysDown[Enum.KeyCode.W] then move = move + cf.LookVector end
-        if keysDown[Enum.KeyCode.S] then move = move - cf.LookVector end
-        if keysDown[Enum.KeyCode.A] then move = move - cf.RightVector end
-        if keysDown[Enum.KeyCode.D] then move = move + cf.RightVector end
-        if keysDown[Enum.KeyCode.Space] then move = move + Vector3.new(0, 1, 0) end
-        if keysDown[Enum.KeyCode.LeftControl] then move = move - Vector3.new(0, 1, 0) end
-        if move.Magnitude > 0.01 then move = move.Unit end
-        pcall(function() flyVel.Velocity = move * CONFIG.FlySpeed end)
-        if not CONFIG.FlyEnabled then
-            pcall(function() flyVel:Destroy() end)
-            flyVel = nil
-            flyActive = false
-            pcall(function() hum.PlatformStand = false end)
-        end
-    end
-
-    -- noclip
-    if CONFIG.Noclip then
-        local c = LP.Character
-        if c then
-            for _, d in ipairs(c:GetDescendants()) do
-                if d:IsA("BasePart") and d.CanCollide then
-                    pcall(function() d.CanCollide = false end)
+end
+local function applyPack(packName)
+    local char = LP.Character
+    local anim = char and char:FindFirstChild("Animate")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not anim or not hum then return false end
+    captureOriginals(char, anim)
+    local pack = nil
+    if packName and packName ~= "Default" then pack = PACKS[packName] end
+    local source = pack or originalsByChar[char]
+    if not source then return false end
+    spawnTask(function()
+        if root then pcall(function() root.Anchored = true end) end
+        pcall(function() hum.Jump = false end)
+        for slot, ids in pairs(source) do
+            -- originals are full rbxassetid strings; pack ids are numbers
+            local norm = {}
+            for _, id in ipairs(ids) do
+                if type(id) == "string" then
+                    table.insert(norm, id:match("id=(%d+)") or id)
+                else
+                    table.insert(norm, id)
                 end
             end
+            writeSlotIds(anim, slot, norm)
         end
-    end
-
-    -- anti-stomp: while KO'd, keep jumping state so stomps miss
-    if CONFIG.AntiStomp and isKO(LP) then
-        pcall(function() hum.Sit = false end)
-        pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
-    end
-end))
-
--- ============ COMBAT AUTOMATION ============
-local lastAuraAt, lastAutoClickAt, lastReloadAt = 0, 0, 0
-local stompCooldowns = {}
-
-local function firePromptLocal(prompt)
-    if not prompt then return false end
-    if fireproximityprompt then
-        local ok = pcall(function() fireproximityprompt(prompt) end)
-        if ok then return true end
-    end
-    local ok = pcall(function()
-        prompt:InputHoldBegin()
-        task.wait((tonumber(prompt.HoldDuration) or 0) + 0.15)
-        prompt:InputHoldEnd()
+        -- stop loaded tracks so the controller reloads with new ids
+        local animator = hum:FindFirstChildOfClass("Animator")
+        if animator then
+            local ok, tracks = pcall(function() return animator:GetPlayingAnimationTracks() end)
+            if ok and tracks then
+                for _, t in ipairs(tracks) do pcall(function() t:Stop() end) end
+            end
+        end
+        task.wait(1)
+        if root then pcall(function() root.Anchored = false end) end
     end)
-    return ok
+    CONFIG.CurrentPack = packName or "Default"
+    saveConfig()
+    print("[DaHood] animation pack: " .. CONFIG.CurrentPack)
+    return true
 end
-
-local function equippedTool()
-    local c = LP.Character
-    return c and c:FindFirstChildOfClass("Tool")
-end
-
-trackConn(RunService.Heartbeat:Connect(function()
-    if not Runtime.alive then return end
-    local now = os.clock()
-    local tool = equippedTool()
-
-    -- auto-click macro (hold bind, fire equipped tool at CPS)
-    if CONFIG.AutoClick and tool and keyDown(CONFIG.AutoClickBind)
-        and (now - lastAutoClickAt) >= (1 / math.max(CONFIG.AutoClickCps, 1)) then
-        lastAutoClickAt = now
-        if mouse1click then
-            pcall(mouse1click)
-        else
-            pcall(function() tool:Activate() end)
-        end
+local function playEmote(idOrName)
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return false end
+    local id = EMOTES[idOrName] or tonumber(idOrName)
+    if not id then return false end
+    if currentEmoteTrack then pcall(function() currentEmoteTrack:Stop() end) currentEmoteTrack = nil end
+    local animator = hum:FindFirstChildOfClass("Animator") or hum
+    local animObj = Instance.new("Animation")
+    animObj.AnimationId = "rbxassetid://" .. tostring(id)
+    local ok, track = pcall(function() return animator:LoadAnimation(animObj) end)
+    if not ok or not track then
+        warn("[DaHood] emote load failed for id " .. tostring(id) .. " (asset may be restricted)")
+        pcall(function() animObj:Destroy() end)
+        return false
     end
-
-    -- kill aura / auto-fire: equipped tool at nearest enemy in radius
-    if CONFIG.KillAura and tool and (now - lastAuraAt) >= 0.15 and currentTargetPlayer then
-        local tp = currentTargetPlayer
-        local tr = rootOf(tp)
-        local mr = rootOf(LP)
-        if tr and mr and (tr.Position - mr.Position).Magnitude <= CONFIG.KillAuraRadius then
-            lastAuraAt = now
-            stats.auraShots = stats.auraShots + 1
-            pcall(function() tool:Activate() end)
-        end
-    end
-
-    -- auto reload when the equipped tool reports empty ammo
-    if CONFIG.AutoReload and tool and (now - lastReloadAt) >= 1 then
-        local ammo = tool:FindFirstChild("Ammo", true)
-        if ammo and typeof(ammo.Value) == "number" and ammo.Value <= 0 then
-            local prompt = nil
-            for _, d in ipairs(tool:GetDescendants()) do
-                if d:IsA("ProximityPrompt") then
-                    local hay = (d.Name .. " " .. (d.ActionText or "") .. " " .. (d.ObjectText or "")):lower()
-                    if hay:find("reload", 1, true) then prompt = d break end
-                end
-            end
-            if prompt then
-                lastReloadAt = now
-                firePromptLocal(prompt)
-            end
-        end
-    end
-
-    -- infinite stamina: feature-detect a stamina value on the character
-    if CONFIG.InfiniteStamina then
-        local c = LP.Character
-        local st = c and (c:FindFirstChild("Stamina", true) or (c:FindFirstChild("BodyEffects") and c.BodyEffects:FindFirstChild("Stamina")))
-        if st and typeof(st.Value) == "number" then
-            local mx = st.Parent and st.Parent:FindFirstChild("MaxStamina")
-            pcall(function() st.Value = mx and mx.Value or 100 end)
-        end
-    end
-end))
-
--- auto-stomp KO'd players nearby (separate slower cadence)
-trackConn(RunService.Heartbeat:Connect(function()
-    if not Runtime.alive or not CONFIG.AutoStomp then return end
-    local mr = rootOf(LP)
-    if not mr then return end
-    local now = os.clock()
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LP and isKO(plr) then
-            local r = rootOf(plr)
-            if r and (r.Position - mr.Position).Magnitude < 12 and (now - (stompCooldowns[plr] or 0)) > 1 then
-                local prompt = nil
-                for _, d in ipairs(plr.Character:GetDescendants()) do
-                    if d:IsA("ProximityPrompt") and d.Enabled then
-                        local hay = (d.Name .. " " .. (d.ActionText or "") .. " " .. (d.ObjectText or "")):lower()
-                        if hay:find("stomp", 1, true) then prompt = d break end
-                    end
-                end
-                if prompt then
-                    stompCooldowns[plr] = now
-                    stats.stomps = stats.stomps + 1
-                    firePromptLocal(prompt)
-                end
-            end
-        end
-    end
-end))
-
--- cash aura: glide to nearby cash/money drops
-trackConn(RunService.Heartbeat:Connect(function()
-    if not Runtime.alive or not CONFIG.CashAura then return end
-    local mr = rootOf(LP)
-    if not mr then return end
-    local params = OverlapParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances = {LP.Character}
-    params.MaxParts = 256
-    local ok, parts = pcall(function()
-        return workspace:GetPartBoundsInBox(mr.CFrame, Vector3.new(240, 80, 240), params)
+    pcall(function() track:Play() end)
+    currentEmoteTrack = track
+    track.Destroyed:Connect(function()
+        if currentEmoteTrack == track then currentEmoteTrack = nil end
     end)
-    if not ok or not parts then return end
-    local best, bestD = nil, 120
-    for _, p in ipairs(parts) do
-        local nm = p.Name:lower()
-        if nm:find("cash", 1, true) or nm:find("money", 1, true) then
-            local d = (p.Position - mr.Position).Magnitude
-            if d < bestD then bestD, best = d, p end
-        end
+    return true
+end
+local function stopEmote()
+    if currentEmoteTrack then
+        pcall(function() currentEmoteTrack:Stop() end)
+        currentEmoteTrack = nil
     end
-    if best then
-        local dest = best.Position + Vector3.new(0, 3, 0)
-        pcall(function()
-            mr.CFrame = CFrame.new(dest, dest + mr.CFrame.LookVector)
-        end)
-    end
-end))
+    return true
+end
 
 -- ============ SHUTDOWN / API ============
 local guiWindow = nil
-local toggleGuiWindow
 local guiVisible = true
+local toggleGuiWindow
 
 local function shutdown()
     if not Runtime.alive then return end
     Runtime.alive = false
     CONFIG.SilentAim = false
-    if flyVel then pcall(function() flyVel:Destroy() end) flyVel = nil end
-    flyActive = false
-    local hum = humOf(LP)
-    if hum then
-        if origWalkSpeed ~= nil then pcall(function() hum.WalkSpeed = origWalkSpeed end) end
-        pcall(function() hum.PlatformStand = false end)
+    stopEmote()
+    -- restore stock animations if a pack is applied
+    local char = LP.Character
+    local anim = char and char:FindFirstChild("Animate")
+    local orig = char and originalsByChar[char]
+    if anim and orig and CONFIG.CurrentPack ~= "Default" then
+        for slot, ids in pairs(orig) do
+            writeSlotIds(anim, slot, ids)
+        end
     end
     if guiWindow then pcall(function() guiWindow:Destroy() end) guiWindow = nil end
     for plr in pairs(espSets) do removeEsp(plr) end
@@ -717,12 +585,16 @@ local API = {
     config = CONFIG,
     shutdown = shutdown,
     stats = function()
-        return string.format("silent=%s redirects=%d | aura shots=%d | stomps=%d | target=%s hook=%s",
-            tostring(CONFIG.SilentAim), stats.silentRedirects, stats.auraShots, stats.stomps,
-            tostring(currentTargetPlayer and currentTargetPlayer.Name), tostring(silentHookOn))
+        return string.format("silent=%s redirects=%d | target=%s hook=%s pack=%s",
+            tostring(CONFIG.SilentAim), stats.silentRedirects,
+            tostring(currentTargetPlayer and currentTargetPlayer.Name), tostring(silentHookOn),
+            tostring(CONFIG.CurrentPack))
     end,
     setSilent = function(on) CONFIG.SilentAim = on and true or false saveConfig() return CONFIG.SilentAim end,
     toggleGui = function() return toggleGuiWindow and toggleGuiWindow() end,
+    applyPack = function(name) return applyPack(name) end,
+    playEmote = function(id) return playEmote(id) end,
+    stopEmote = function() return stopEmote() end,
 }
 G.__DaHoodShutdown = shutdown
 G.DaHood = API
@@ -764,7 +636,7 @@ local function buildGui()
 
     local combat = window:Tab({Title = "Combat", Icon = "crosshair"})
     combat:Toggle({
-        Title = "Silent Aim", Desc = "Always on while enabled - no key needed: just shoot with an enemy inside the red FOV circle (Mouse.Hit hook)",
+        Title = "Silent Aim", Desc = "Always on while enabled - no key needed: just shoot with an enemy inside the red FOV circle",
         Value = CONFIG.SilentAim,
         Callback = function(s) CONFIG.SilentAim = s saveConfig() end,
     })
@@ -795,102 +667,22 @@ local function buildGui()
         Value = CONFIG.TeamCheck,
         Callback = function(s) CONFIG.TeamCheck = s saveConfig() end,
     })
-    combat:Toggle({
-        Title = "Aimlock (camera)", Desc = "Hold bind to snap camera to target",
-        Value = CONFIG.Aimlock,
-        Callback = function(s) CONFIG.Aimlock = s saveConfig() end,
-    })
-    combat:Dropdown({
-        Title = "Aimlock Bind", Values = {"RightAlt", "LeftAlt", "E", "Q", "F"},
-        Value = CONFIG.AimlockBind,
-        Callback = function(v) CONFIG.AimlockBind = v saveConfig() end,
-    })
-    combat:Slider({
-        Title = "Aimlock Smoothness", Value = {Min = 0.05, Max = 1, Default = CONFIG.AimlockSmoothing}, Step = 0.05,
-        Callback = function(v) CONFIG.AimlockSmoothing = v saveConfig() end,
-    })
-    combat:Toggle({
-        Title = "Kill Aura (auto-fire in radius)", Value = CONFIG.KillAura,
-        Callback = function(s) CONFIG.KillAura = s saveConfig() end,
-    })
-    combat:Slider({
-        Title = "Kill Aura Radius", Value = {Min = 5, Max = 120, Default = CONFIG.KillAuraRadius}, Step = 5,
-        Callback = function(v) CONFIG.KillAuraRadius = v saveConfig() end,
-    })
 
     local move = window:Tab({Title = "Movement", Icon = "wind"})
     move:Toggle({
-        Title = "Speed", Desc = "Over ~150 risks kicks in Da Hood",
-        Value = CONFIG.SpeedEnabled,
-        Callback = function(s)
-            CONFIG.SpeedEnabled = s
-            saveConfig()
-            local hum = humOf(LP)
-            if hum then
-                if s then pcall(function() hum.WalkSpeed = CONFIG.SpeedValue end)
-                elseif origWalkSpeed ~= nil then pcall(function() hum.WalkSpeed = origWalkSpeed end) end
-            end
-        end,
-    })
-    move:Slider({
-        Title = "Walk Speed", Value = {Min = 16, Max = 300, Default = CONFIG.SpeedValue}, Step = 2,
-        Callback = function(v)
-            CONFIG.SpeedValue = v
-            saveConfig()
-            local hum = humOf(LP)
-            if hum and CONFIG.SpeedEnabled then pcall(function() hum.WalkSpeed = v end) end
-        end,
-    })
-    move:Toggle({
-        Title = "Speed Macro (hold bind = burst)", Desc = "Hold the bind for macro speed (like pros' MacroSpeed), release restores",
+        Title = "Fake Macro (hold bind = velocity speed)",
+        Desc = "Velocity burst along move direction (bypasses WalkSpeed caps); high values risk kicks",
         Value = CONFIG.MacroSpeedEnabled,
         Callback = function(s) CONFIG.MacroSpeedEnabled = s saveConfig() end,
     })
     move:Dropdown({
-        Title = "Macro Bind", Values = {"V", "Q", "E", "X", "Z", "C", "LeftAlt"},
+        Title = "Macro Bind", Values = {"Q", "V", "E", "X", "Z", "C", "LeftAlt"},
         Value = CONFIG.MacroBind,
         Callback = function(v) CONFIG.MacroBind = v saveConfig() end,
     })
     move:Slider({
-        Title = "Macro Speed", Value = {Min = 20, Max = 200, Default = CONFIG.MacroSpeedValue}, Step = 1,
+        Title = "Macro Speed", Value = {Min = 20, Max = 400, Default = CONFIG.MacroSpeedValue}, Step = 1,
         Callback = function(v) CONFIG.MacroSpeedValue = v saveConfig() end,
-    })
-    move:Toggle({
-        Title = "Fly (press bind to toggle in-game)", Value = CONFIG.FlyEnabled,
-        Callback = function(s) CONFIG.FlyEnabled = s saveConfig() end,
-    })
-    move:Dropdown({
-        Title = "Fly Bind", Values = {"X", "Z", "C", "F", "E", "Q"},
-        Value = CONFIG.FlyBind,
-        Callback = function(v) CONFIG.FlyBind = v saveConfig() end,
-    })
-    move:Slider({
-        Title = "Fly Speed", Value = {Min = 10, Max = 250, Default = CONFIG.FlySpeed}, Step = 5,
-        Callback = function(v) CONFIG.FlySpeed = v saveConfig() end,
-    })
-    move:Toggle({
-        Title = "Infinite Jump", Value = CONFIG.InfiniteJump,
-        Callback = function(s) CONFIG.InfiniteJump = s saveConfig() end,
-    })
-    move:Toggle({
-        Title = "Noclip", Value = CONFIG.Noclip,
-        Callback = function(s)
-            CONFIG.Noclip = s
-            saveConfig()
-            if not s then
-                local c = LP.Character
-                if c then
-                    for _, d in ipairs(c:GetDescendants()) do
-                        if d:IsA("BasePart") then pcall(function() d.CanCollide = true end) end
-                    end
-                end
-            end
-        end,
-    })
-    move:Dropdown({
-        Title = "Click TP Bind (teleport to mouse point)", Values = {"F", "C", "X", "Z", "E", "Q"},
-        Value = CONFIG.ClickTpBind,
-        Callback = function(v) CONFIG.ClickTpBind = v saveConfig() end,
     })
 
     local vis = window:Tab({Title = "Visuals", Icon = "eye"})
@@ -915,24 +707,41 @@ local function buildGui()
         Callback = function(v) CONFIG.EspMaxDist = v saveConfig() end,
     })
 
-    local misc = window:Tab({Title = "Misc", Icon = "settings"})
-    misc:Toggle({Title = "Auto-Click Macro (hold bind = rapid fire)", Value = CONFIG.AutoClick,
-        Callback = function(s) CONFIG.AutoClick = s saveConfig() end})
-    misc:Dropdown({Title = "AutoClick Bind", Values = {"LeftAlt", "RightAlt", "E", "Q", "F"},
-        Value = CONFIG.AutoClickBind,
-        Callback = function(v) CONFIG.AutoClickBind = v saveConfig() end})
-    misc:Slider({Title = "AutoClick CPS", Value = {Min = 1, Max = 30, Default = CONFIG.AutoClickCps}, Step = 1,
-        Callback = function(v) CONFIG.AutoClickCps = v saveConfig() end})
-    misc:Toggle({Title = "Auto Stomp (KO'd nearby)", Value = CONFIG.AutoStomp,
-        Callback = function(s) CONFIG.AutoStomp = s saveConfig() end})
-    misc:Toggle({Title = "Anti-Stomp (jump while KO'd)", Value = CONFIG.AntiStomp,
-        Callback = function(s) CONFIG.AntiStomp = s saveConfig() end})
-    misc:Toggle({Title = "Auto Reload (empty mag)", Value = CONFIG.AutoReload,
-        Callback = function(s) CONFIG.AutoReload = s saveConfig() end})
-    misc:Toggle({Title = "Infinite Stamina (if value found)", Value = CONFIG.InfiniteStamina,
-        Callback = function(s) CONFIG.InfiniteStamina = s saveConfig() end})
-    misc:Toggle({Title = "Cash Aura (glide to nearby cash)", Value = CONFIG.CashAura,
-        Callback = function(s) CONFIG.CashAura = s saveConfig() end})
+    local anims = window:Tab({Title = "Animations", Icon = "sparkles"})
+    anims:Dropdown({
+        Title = "Animation Pack", Desc = "Gamepass pack animations without owning the pass (applies instantly)",
+        Values = {"Default", "Perm"},
+        Value = CONFIG.CurrentPack,
+        Callback = function(v) applyPack(v) end,
+    })
+    anims:Button({
+        Title = "Reapply Pack",
+        Callback = function() applyPack(CONFIG.CurrentPack) end,
+    })
+    local emoteSel = "Dance"
+    anims:Dropdown({
+        Title = "Emote", Values = {"Wave", "Point", "Cheer", "Laugh", "Dance", "Dance2", "Dance3"},
+        Value = emoteSel,
+        Callback = function(v) emoteSel = v end,
+    })
+    anims:Button({
+        Title = "Play Emote",
+        Callback = function() playEmote(emoteSel) end,
+    })
+    anims:Button({
+        Title = "Stop Emote",
+        Callback = function() stopEmote() end,
+    })
+    local customId = ""
+    anims:TextBox({
+        Title = "Custom Animation Asset ID",
+        Value = "",
+        Callback = function(v) customId = v end,
+    })
+    anims:Button({
+        Title = "Play Custom ID",
+        Callback = function() playEmote(customId) end,
+    })
 end
 
 task.spawn(function()
@@ -940,10 +749,8 @@ task.spawn(function()
     if not ok then warn("[DaHood] GUI build failed: " .. tostring(err)) end
 end)
 
--- RightShift show/hide (own handler; WindUI ToggleKey unreliable).
--- Uses Window:Toggle() with Close/Open fallbacks (SetVisibility does not
--- exist on WindUI windows -- that was the stuck-hidden bug), and rebuilds
--- the GUI if the window was closed/destroyed.
+-- RightShift show/hide (Window:Toggle primary, Close/Open fallbacks,
+-- rebuild if destroyed -- the pattern proven in SunlitMeadowESP)
 local lastGuiToggleAt = 0
 toggleGuiWindow = function()
     if not guiWindow then
@@ -973,10 +780,18 @@ trackConn(UIS.InputBegan:Connect(function(input, gp)
     end
 end))
 
-trackConn(LP.CharacterAdded:Connect(function()
-    origWalkSpeed = nil
-    flyActive = false
-    if flyVel then pcall(function() flyVel:Destroy() end) flyVel = nil end
+trackConn(LP.CharacterAdded:Connect(function(char)
+    currentEmoteTrack = nil
+    -- fresh Animate: capture originals, then re-apply the saved pack
+    task.wait(0.6)
+    if not Runtime.alive then return end
+    local anim = char:FindFirstChild("Animate")
+    if anim then
+        captureOriginals(char, anim)
+        if CONFIG.CurrentPack and CONFIG.CurrentPack ~= "Default" then
+            applyPack(CONFIG.CurrentPack)
+        end
+    end
 end))
 
-print("[DaHood] loaded - silent=" .. tostring(silentHookOn) .. " | getgenv().DaHood.stats()")
+print("[DaHood] loaded (slim) - silent hook=" .. tostring(silentHookOn) .. " | getgenv().DaHood.stats()")
