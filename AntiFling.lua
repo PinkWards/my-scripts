@@ -81,6 +81,8 @@ local CONFIG = {
     FreezeMaxHold = 3,            -- seconds before a pinned part is checked for far-release
     FreezeScanInterval = 0.15,    -- seconds between wide freeze scans
     FreezeMaxParts = 800,         -- registry cap: stop pinning new parts past this
+    FreezeMaxAssemblyParts = 12,  -- assemblies bigger than this are map machinery (carousels, rides) -- never pinned
+    FreezeMaxAssemblySpan = 90,   -- assembly bounding span over which pinning is skipped
 
     -- CFrame/weld displacement guard: position jumps far beyond what your
     -- velocity explains (attacker-welded assemblies replicate CFrame to
@@ -501,27 +503,48 @@ local function freezeScan(myChar, myRoot)
             if nearPlayer then
                 local toPin = {part}
                 local okConn, connected = pcall(function() return part:GetConnectedParts(true) end)
+                local assemblyTooBig = false
                 if okConn and connected then
-                    for _, cp in ipairs(connected) do
-                        if cp ~= part and cp.Parent and not cp.Anchored and not frozenParts[cp]
-                            and not ghosted[cp] and not isCharPart(cp) then
-                            table.insert(toPin, cp)
+                    -- legit map machinery (carousels, rides, big moving
+                    -- structures) is one large assembly: pinning it would
+                    -- freeze it on our screen while everyone else's copy
+                    -- keeps moving. Controlled debris/hazard parts are
+                    -- single parts or small assemblies -- skip the big ones.
+                    if #connected > CONFIG.FreezeMaxAssemblyParts then
+                        assemblyTooBig = true
+                    else
+                        local mn, mx = part.Position, part.Position
+                        for _, cp in ipairs(connected) do
+                            mn = Vector3.new(math.min(mn.X, cp.Position.X), math.min(mn.Y, cp.Position.Y), math.min(mn.Z, cp.Position.Z))
+                            mx = Vector3.new(math.max(mx.X, cp.Position.X), math.max(mx.Y, cp.Position.Y), math.max(mx.Z, cp.Position.Z))
+                        end
+                        if (mx - mn).Magnitude > CONFIG.FreezeMaxAssemblySpan then
+                            assemblyTooBig = true
                         end
                     end
                 end
-                for _, cp in ipairs(toPin) do
-                    frozenParts[cp] = {cf = cp.CFrame, at = now, origAnchored = cp.Anchored}
-                    frozenCount = frozenCount + 1
-                    pcall(function()
-                        cp.Anchored = true
-                        cp.AssemblyLinearVelocity = Vector3.zero
-                        cp.AssemblyAngularVelocity = Vector3.zero
-                    end)
-                end
-                stats.freezes = stats.freezes + 1
-                if CONFIG.Verbose and (os.clock() - stats.lastWarnAt) > 1 then
-                    stats.lastWarnAt = os.clock()
-                    warn(string.format("[AntiFling] froze %s freezes=%d", part.Name, stats.freezes))
+                if not assemblyTooBig then
+                    if okConn and connected then
+                        for _, cp in ipairs(connected) do
+                            if cp ~= part then table.insert(toPin, cp) end
+                        end
+                    end
+                    for _, cp in ipairs(toPin) do
+                        if cp.Parent and not frozenParts[cp] and not ghosted[cp] and not isCharPart(cp) then
+                            frozenParts[cp] = {cf = cp.CFrame, at = now, origAnchored = cp.Anchored}
+                            frozenCount = frozenCount + 1
+                            pcall(function()
+                                cp.Anchored = true
+                                cp.AssemblyLinearVelocity = Vector3.zero
+                                cp.AssemblyAngularVelocity = Vector3.zero
+                            end)
+                        end
+                    end
+                    stats.freezes = stats.freezes + 1
+                    if CONFIG.Verbose and (os.clock() - stats.lastWarnAt) > 1 then
+                        stats.lastWarnAt = os.clock()
+                        warn(string.format("[AntiFling] froze %s freezes=%d", part.Name, stats.freezes))
+                    end
                 end
             end
         end
