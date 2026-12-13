@@ -135,6 +135,20 @@ local function hasLOS(fromPos, toPos, targetChar)
     return (hit.Position - toPos).Magnitude < 4
 end
 
+-- Equipped gun's own Range value: shots past it are discarded by the server,
+-- so locking onto someone beyond it is a wasted redirect.
+local function heldGunRange()
+    local ch = LP.Character
+    if not ch then return nil end
+    for _, t in ipairs(ch:GetChildren()) do
+        if t:IsA("Tool") then
+            local rv = t:FindFirstChild("Range")
+            if rv and rv:IsA("ValueBase") and typeof(rv.Value) == "number" then return rv.Value end
+        end
+    end
+    return nil
+end
+
 local function computeTarget()
     currentSilentPart = nil
     currentTargetPlayer = nil
@@ -143,26 +157,36 @@ local function computeTarget()
     local camera = workspace.CurrentCamera
     if not myRoot or not camera then return end
     local mousePos = UIS:GetMouseLocation()
+    local maxRange = CONFIG.TargetRange
+    local gunRange = heldGunRange()
+    -- Preferred pass: inside the equipped gun's Range (server discards past it).
+    -- Fallback pass: inside TargetRange, so a lock is still offered when the
+    -- only enemy in the circle is further than the gun reaches.
+    local passes = gunRange and {gunRange, maxRange} or {maxRange}
+    if gunRange and gunRange >= maxRange then passes = {maxRange} end
     local best, bestScreen = nil, CONFIG.SilentFov
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LP and isEnemy(plr) and not isKO(plr) then
-            local part = aliveCharPart(plr, CONFIG.SilentPart) or aliveCharPart(plr, "HumanoidRootPart")
-            if part then
-                local dist3d = (part.Position - myRoot.Position).Magnitude
-                if dist3d <= CONFIG.TargetRange then
-                    local okV, sp = pcall(function() return camera:WorldToViewportPoint(part.Position) end)
-                    if okV and sp and sp.Z > 0 then
-                        local screenDist = (Vector2.new(sp.X, sp.Y) - mousePos).Magnitude
-                        if screenDist < bestScreen then
-                            if not (CONFIG.SilentWallCheck and not hasLOS(camera.CFrame.Position, part.Position, plr.Character)) then
-                                bestScreen = screenDist
-                                best = {player = plr, part = part}
+    for _, maxRange in ipairs(passes) do
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LP and isEnemy(plr) and not isKO(plr) then
+                local part = aliveCharPart(plr, CONFIG.SilentPart) or aliveCharPart(plr, "HumanoidRootPart")
+                if part then
+                    local dist3d = (part.Position - myRoot.Position).Magnitude
+                    if dist3d <= maxRange then
+                        local okV, sp = pcall(function() return camera:WorldToViewportPoint(part.Position) end)
+                        if okV and sp and sp.Z > 0 then
+                            local screenDist = (Vector2.new(sp.X, sp.Y) - mousePos).Magnitude
+                            if screenDist < bestScreen then
+                                if not (CONFIG.SilentWallCheck and not hasLOS(camera.CFrame.Position, part.Position, plr.Character)) then
+                                    bestScreen = screenDist
+                                    best = {player = plr, part = part, inRange = dist3d <= maxRange}
+                                end
                             end
                         end
                     end
                 end
             end
         end
+        if best then break end
     end
     if best then
         currentTargetPlayer = best.player
@@ -585,10 +609,20 @@ local API = {
     config = CONFIG,
     shutdown = shutdown,
     stats = function()
-        return string.format("silent=%s redirects=%d | target=%s hook=%s pack=%s",
-            tostring(CONFIG.SilentAim), stats.silentRedirects,
-            tostring(currentTargetPlayer and currentTargetPlayer.Name), tostring(silentHookOn),
-            tostring(CONFIG.CurrentPack))
+        local tgt = "nil"
+        if currentTargetPlayer and currentTargetPlayer.Parent then
+            local myRoot = rootOf(LP)
+            local part = currentSilentPart
+            if myRoot and part and part.Parent then
+                tgt = string.format("%s@%.0fst", currentTargetPlayer.Name,
+                    (part.Position - myRoot.Position).Magnitude)
+            else
+                tgt = currentTargetPlayer.Name
+            end
+        end
+        return string.format("silent=%s redirects=%d | target=%s | fov=%d wall=%s | hook=%s pack=%s",
+            tostring(CONFIG.SilentAim), stats.silentRedirects, tgt, CONFIG.SilentFov,
+            tostring(CONFIG.SilentWallCheck), tostring(silentHookOn), tostring(CONFIG.CurrentPack))
     end,
     setSilent = function(on) CONFIG.SilentAim = on and true or false saveConfig() return CONFIG.SilentAim end,
     toggleGui = function() return toggleGuiWindow and toggleGuiWindow() end,
