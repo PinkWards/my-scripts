@@ -502,9 +502,27 @@ local function scanLooseParts(myChar, myRoot)
             -- freeze-pin fast path: unanchored parts near YOU pin at loose
             -- scan cadence (0.03s) -- at 200 stud/s the wide 0.15s scan lets
             -- them travel 30 studs first. freezeScan covers friends at range.
-            if CONFIG.FreezeEnabled and not part.Anchored and not frozenParts[part]
-                and offset.Magnitude < CONFIG.FreezeRadius then
-                tryPinPart(part, now, charSet)
+            -- Tornado-class speeds (1000) cross even the freeze radius
+            -- between scans, so fast parts headed at you pin predictively
+            -- at box edge (closest-approach check on their velocity path).
+            if CONFIG.FreezeEnabled and not part.Anchored and not frozenParts[part] then
+                if offset.Magnitude < CONFIG.FreezeRadius then
+                    tryPinPart(part, now, charSet)
+                elseif speed > 300 then
+                    local pv = dispLinVel.Magnitude > linVel.Magnitude and dispLinVel or linVel
+                    local pvH = Vector3.new(pv.X, 0, pv.Z)
+                    if pvH.Magnitude > 300 then
+                        local toMe = Vector3.new(myPos.X - part.Position.X, 0, myPos.Z - part.Position.Z)
+                        local tCA = math.clamp(toMe:Dot(pvH) / pvH:Dot(pvH), 0, 0.5)
+                        local closest = part.Position + pv * tCA
+                        local missH = (Vector3.new(closest.X, 0, closest.Z) - Vector3.new(myPos.X, 0, myPos.Z)).Magnitude
+                        local missV = math.abs(closest.Y - myPos.Y)
+                        if missH < part.Size.Magnitude * 0.5 + 8
+                            and missV < part.Size.Magnitude * 0.5 + 12 then
+                            tryPinPart(part, now, charSet)
+                        end
+                    end
+                end
             end
         end
     end
