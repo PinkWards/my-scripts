@@ -65,6 +65,23 @@ local CONFIG = {
     LooseCloseGhostSpeed = 50,   -- contact speed that ghosts when the part surface is within CloseGhostDistance
     LooseCloseGhostDistance = 8, -- studs from your root to the part surface (approx)
     LooseGhostExpire = 1.5,      -- seconds after last fast sighting to restore it
+    LooseBigPartSize = 24,       -- part size diagonal over which the close ghost speed drops
+    LooseBigCloseGhostSpeed = 30, -- close ghost speed for big disaster parts (snowballs, boxes, debris)
+
+    -- CFrame/weld displacement guard: position jumps far beyond what your
+    -- velocity explains (attacker-welded assemblies replicate CFrame to
+    -- you, not velocity). Only fires while armed with a suspect near --
+    -- an unarmed jump is a legit game/script teleport and resyncs as before.
+    JumpMinDelta = 8,             -- studs moved in one heartbeat before it counts
+    JumpUnexplainedRate = 200,    -- jump rate minus your velocity over this = external forcing
+
+    -- seated caps (tier-1 only, higher than standing): vehicles stay legit
+    -- under these, a spun-up chair/vehicle fling still rolls back
+    SeatedMaxHorizontalSpeed = 350,
+    SeatedMaxUpSpeed = 350,
+    SeatedMaxDownSpeed = 600,
+    SeatedMaxAngularSpeed = 60,
+    SeatedHardSpikeDelta = 400,
 
     Verbose = true,
 }
@@ -101,6 +118,8 @@ local cached = {char = nil, hum = nil, root = nil}
 local lastSafe = nil -- {cframe, vel, ang} from the last non-spike frame
 local prevVel = nil
 local armedUntil = 0
+local contactNearUntil = 0 -- a foreign character within ContactRadius (any speed)
+local prevJumpPos, prevJumpAt = nil, nil -- last heartbeat root position/time for the jump guard
 
 -- ============ PLAYERS-ONLY GHOST ============ --
 -- Collision groups cannot be created from the client (server-only API), so
@@ -289,8 +308,15 @@ local function scanLooseParts(myChar, myRoot)
             if speed > CONFIG.LooseArmSpeed then
                 armedUntil = math.max(armedUntil, now + CONFIG.ArmedDuration)
             end
+            -- big disaster parts (snowballs, volcano boxes, debris slabs)
+            -- damage on contact well below the normal ghost speed, so their
+            -- close threshold drops: ghost before the surface ever touches
+            local closeSpeed = CONFIG.LooseCloseGhostSpeed
+            if part.Size.Magnitude > CONFIG.LooseBigPartSize then
+                closeSpeed = CONFIG.LooseBigCloseGhostSpeed
+            end
             local shouldGhost = speed > CONFIG.LooseGhostSpeed
-                or (speed > CONFIG.LooseCloseGhostSpeed
+                or (speed > closeSpeed
                     and surfaceDist < CONFIG.LooseCloseGhostDistance)
             if shouldGhost then
                 local rec = looseGhosted[part]
@@ -317,6 +343,8 @@ local function getLocal()
         lastSafe = nil
         prevVel = nil
         armedUntil = 0
+        contactNearUntil = 0
+        prevJumpPos, prevJumpAt = nil, nil
     end
     if not cached.root and char then
         cached.hum = char:FindFirstChildOfClass("Humanoid")
@@ -338,6 +366,9 @@ local function updateArmed(myRoot)
             local oRoot = other.Character:FindFirstChild("HumanoidRootPart")
             if oRoot and oRoot.Parent then
                 local dist = (oRoot.Position - myPos).Magnitude
+                if dist < CONFIG.ContactRadius then
+                    contactNearUntil = math.max(contactNearUntil, os.clock() + 0.5)
+                end
                 if dist < CONFIG.DetectRadius then
                     local surf = surfaceSpeed(oRoot)
                     local arms = surf > CONFIG.ForeignSpeedThreshold
@@ -395,9 +426,47 @@ local function onHeartbeat()
         return
     end
     if hum.Sit then
-        -- seated physics (vehicles etc.) is legitimately fast; just resync
-        lastSafe = {cframe = root.CFrame, vel = root.AssemblyLinearVelocity, ang = root.AssemblyAngularVelocity}
-        prevVel = root.AssemblyLinearVelocity
+        -- seated physics (vehicles etc.) is legitimately fast, so only the
+        -- extreme tier applies here, at higher caps: a seated fling (grabbed
+        -- chair/vehicle spun up) still rolls back, legit seated speed under
+        -- the caps keeps resyncing the anchor every frame as before
+        local sVel = root.AssemblyLinearVelocity
+        local sAng = root.AssemblyAngularVelocity
+        local sGain = prevVel and (sVel.Magnitude - prevVel.Magnitude) or 0
+        local sKind = nil
+        if Vector3.new(sVel.X, 0, sVel.Z).Magnitude > CONFIG.SeatedMaxHorizontalSpeed then
+            sKind = "seated-horizontal"
+        elseif sVel.Y > CONFIG.SeatedMaxUpSpeed then
+            sKind = "seated-up"
+        elseif sVel.Y < -CONFIG.SeatedMaxDownSpeed then
+            sKind = "seated-down"
+        elseif sAng.Magnitude > CONFIG.SeatedMaxAngularSpeed then
+            sKind = "seated-spin"
+        elseif sGain > CONFIG.SeatedHardSpikeDelta then
+            sKind = "seated-delta"
+        end
+        if sKind and lastSafe then
+            stats.blocks = stats.blocks + 1
+            stats.lastBlockAt = os.clock()
+            stats.lastBlockKind = sKind
+            stats.lastBlockVel = sVel
+            if CONFIG.Verbose and (os.clock() - stats.lastWarnAt) > 1 then
+                stats.lastWarnAt = os.clock()
+                warn(string.format("[AntiFling] blocked %s spike vel=%s blocks=%d",
+                    sKind, tostring(sVel), stats.blocks))
+            end
+            local safeVel = clampVelocity(lastSafe.vel,
+                CONFIG.SeatedMaxHorizontalSpeed, CONFIG.SeatedMaxUpSpeed, CONFIG.SeatedMaxDownSpeed)
+            root.AssemblyLinearVelocity = safeVel
+            root.AssemblyAngularVelocity = clampAngular(lastSafe.ang, CONFIG.SeatedMaxAngularSpeed)
+            root.CFrame = lastSafe.cframe
+            prevVel = safeVel
+            prevJumpPos, prevJumpAt = root.Position, os.clock()
+            return
+        end
+        lastSafe = {cframe = root.CFrame, vel = sVel, ang = sAng}
+        prevVel = sVel
+        prevJumpPos, prevJumpAt = root.Position, os.clock()
         return
     end
 
@@ -427,6 +496,33 @@ local function onHeartbeat()
                 kind, tostring(vel), tostring(armed), stats.blocks))
         end
     end
+
+    -- CFrame/weld displacement guard: your position jumped far more than
+    -- your velocity explains. Attacker-welded assemblies replicate CFrame
+    -- to you without velocity, so the velocity tiers never see it. Fires
+    -- only while armed with a suspect near (ghosted loose part or a
+    -- foreign character touching you); an unarmed jump is a legit
+    -- game/script teleport and falls through to the anchor resync below.
+    local jumpArmed = armed and (looseGhostedCount() > 0 or os.clock() <= contactNearUntil)
+    if prevJumpPos and prevJumpAt and jumpArmed and lastSafe then
+        local jdt = os.clock() - prevJumpAt
+        if jdt > 0.001 and jdt < 0.25 then
+            local jumpDelta = (root.Position - prevJumpPos).Magnitude
+            local unexplained = jumpDelta / jdt - vel.Magnitude
+            if jumpDelta > CONFIG.JumpMinDelta and unexplained > CONFIG.JumpUnexplainedRate then
+                noteBlock("jump")
+                local safeVel = clampVelocity(lastSafe.vel,
+                    CONFIG.MaxHorizontalSpeed, CONFIG.MaxUpSpeed, CONFIG.MaxDownSpeed)
+                root.AssemblyLinearVelocity = safeVel
+                root.AssemblyAngularVelocity = clampAngular(lastSafe.ang, CONFIG.MaxAngularSpeed)
+                root.CFrame = lastSafe.cframe
+                prevVel = safeVel
+                prevJumpPos, prevJumpAt = root.Position, os.clock()
+                return
+            end
+        end
+    end
+    prevJumpPos, prevJumpAt = root.Position, os.clock()
 
     -- tier 1 (extreme): a real fling is already teleporting you this frame,
     -- so take the position back. One impulse = one rollback, then the anchor
