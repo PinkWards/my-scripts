@@ -47,7 +47,7 @@ local CONFIG = {
     -- Slow world/disaster/debris parts are never modified, so your own physics
     -- against the map stays completely normal.
     GhostPlayers = true,
-    GhostSweepInterval = 0.25,   -- seconds between re-applying to new spawns/accessories
+    GhostSweepInterval = 0.5,    -- seconds between re-applying to new spawns/accessories
 
     -- loose-part guard (ring/orbit flings): fast parts near you
     -- (exploiter-controlled map parts, spawned fling parts) arm protection,
@@ -79,8 +79,9 @@ local CONFIG = {
     FreezeMinSize = 10,           -- part size diagonal under which no freeze (rain drops etc.)
     FreezeRadius = 30,            -- center distance to ANY player (you or friends) that pins
     FreezeMaxHold = 3,            -- seconds before a pinned part is checked for far-release
-    FreezeScanInterval = 0.15,    -- seconds between wide freeze scans
-    FreezeMaxParts = 800,         -- registry cap: stop pinning new parts past this
+    FreezeScanInterval = 0.25,    -- seconds between wide freeze scans
+    FreezeMaxParts = 400,         -- registry cap: stop pinning new parts past this
+    SimClaimRadius = 200,         -- SimulationRadius for the ownership claim (100000 sims EVERYTHING = lag in debris fields; 200 covers pin/friend range)
     FreezeMaxAssemblyParts = 12,  -- assemblies bigger than this are map machinery (carousels, rides) -- never pinned
     FreezeMaxAssemblySpan = 90,   -- assembly bounding span over which pinning is skipped
 
@@ -204,6 +205,7 @@ local frozenCountNum = 0 -- registry size mirror for the FreezeMaxParts cap
 local machinerySkip = setmetatable({}, {__mode = "k"}) -- part -> skip-pin-until (big assemblies)
 local lastLooseScan = 0
 local lastFreezeScan = 0
+local lastHoldAt = 0
 local simClaimed = false
 local origSimRadius = nil
 
@@ -224,7 +226,7 @@ local function applySimClaim(root)
     end
     -- reasserted every heartbeat: the effective radius decays/clamps on
     -- its own (the tornado script does the same), a one-time set fades
-    pcall(function() return sethiddenproperty(player, "SimulationRadius", 100000) end)
+    pcall(function() return sethiddenproperty(player, "SimulationRadius", CONFIG.SimClaimRadius) end)
     local okFocus = pcall(function() return player.ReplicationFocus end)
     if not okFocus or player.ReplicationFocus ~= root then
         pcall(function() player.ReplicationFocus = root end)
@@ -448,13 +450,15 @@ local function scanLooseParts(myChar, myRoot)
                 if deltaPos.Magnitude <= 120 then
                     linDispVel = deltaPos / dt
                     local angDispVel = Vector3.zero
-                    local okRot, axis, angle = pcall(function()
-                        local rel = (curCF - curCF.Position)
-                            * ((prev.cf - prev.cf.Position):Inverse())
-                        return rel:ToAxisAngle()
-                    end)
-                    if okRot and axis and angle then
-                        angDispVel = axis * (angle / dt)
+                    if curCF.Rotation ~= prev.cf.Rotation then
+                        local okRot, axis, angle = pcall(function()
+                            local rel = (curCF - curCF.Position)
+                                * ((prev.cf - prev.cf.Position):Inverse())
+                            return rel:ToAxisAngle()
+                        end)
+                        if okRot and axis and angle then
+                            angDispVel = axis * (angle / dt)
+                        end
                     end
                     local dispAtVictim = (linDispVel + angDispVel:Cross(offset)).Magnitude
                     local dispSpin = linDispVel.Magnitude + angDispVel.Magnitude * lever
@@ -553,12 +557,10 @@ local function holdFrozenParts(myRoot)
         if not part.Parent then
             table.insert(expired, part)
         else
-            local okD, drifted = pcall(function()
-                return (part.Position - rec.cf.Position).Magnitude > 1
-                    or not part.CFrame:FuzzyEq(rec.cf, 0.5)
-            end)
+            local drifted = (part.Position - rec.cf.Position).Magnitude > 1
+                or not part.CFrame:FuzzyEq(rec.cf, 0.5)
             local far = false
-            if okD and drifted and #roots > 0 then
+            if drifted and #roots > 0 then
                 far = true
                 for _, rp in ipairs(roots) do
                     if (part.Position - rp).Magnitude < CONFIG.FreezeRadius + 12 then
@@ -576,7 +578,7 @@ local function holdFrozenParts(myRoot)
                     part.Anchored = true
                     part.CFrame = rec.cf
                 end)
-            elseif (okD and drifted) or not part.Anchored then
+            elseif drifted or not part.Anchored then
                 pcall(function()
                     part.Anchored = true
                     part.CFrame = rec.cf
@@ -693,11 +695,13 @@ local function updateArmed(myRoot)
                         local fLin = (fCF.Position - fPrev.cf.Position).Magnitude / fdt
                         if fLin <= 3000 then
                             local fAng = 0
-                            local okFR, fAxis, fAngle = pcall(function()
-                                local rel = (fCF - fCF.Position) * ((fPrev.cf - fPrev.cf.Position):Inverse())
-                                return rel:ToAxisAngle()
-                            end)
-                            if okFR and fAngle then fAng = fAngle / fdt end
+                            if fCF.Rotation ~= fPrev.cf.Rotation then
+                                local okFR, fAxis, fAngle = pcall(function()
+                                    local rel = (fCF - fCF.Position) * ((fPrev.cf - fPrev.cf.Position):Inverse())
+                                    return rel:ToAxisAngle()
+                                end)
+                                if okFR and fAngle then fAng = fAngle / fdt end
+                            end
                             surf = math.max(surf, fLin + fAng * CONFIG.AngularRadiusFactor)
                         end
                     end
@@ -772,7 +776,10 @@ local function onHeartbeat()
             lastFreezeScan = os.clock()
             freezeScan(myChar, root)
         end
-        holdFrozenParts(root)
+        if (os.clock() - lastHoldAt) >= 0.1 then
+            lastHoldAt = os.clock()
+            holdFrozenParts(root)
+        end
     end
     local armed = os.clock() <= armedUntil
 
