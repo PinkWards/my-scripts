@@ -305,6 +305,7 @@ local function scanLooseParts(myChar, myRoot)
             -- the rotation delta, so CFrame-spun parts (static position,
             -- velocity properties reading ~0) still register their rim speed
             local dispSpeed = 0
+            local dispLinVel = Vector3.zero
             local curCF = part.CFrame
             local prev = lastPartCF[part]
             if prev and dt > 0 then
@@ -313,7 +314,7 @@ local function scanLooseParts(myChar, myRoot)
                 -- teleport, not physical travel: resync with no reading
                 -- (network-owned parts rubber-band like this routinely)
                 if deltaPos.Magnitude <= 120 then
-                    local linDispVel = deltaPos / dt
+                    linDispVel = deltaPos / dt
                     local angDispVel = Vector3.zero
                     local okRot, axis, angle = pcall(function()
                         local rel = (curCF - curCF.Position)
@@ -370,29 +371,62 @@ local function scanLooseParts(myChar, myRoot)
                 and part.Size.Magnitude >= CONFIG.DodgeMinSize
                 and surfaceDist < CONFIG.LooseImminentDistance
                 and (now - lastDodgeAt) > CONFIG.DodgeCooldown then
-                local away = myPos - part.Position
-                away = Vector3.new(away.X, 0, away.Z)
-                if away.Magnitude < 0.5 then
-                    local lv = myRoot.CFrame.LookVector
-                    away = Vector3.new(-lv.Z, 0, lv.X)
-                end
-                local dir = away.Magnitude > 0.01 and away.Unit or Vector3.new(1, 0, 0)
+                -- direction: a rolling/chasing part must be sidestepped
+                -- PERPENDICULAR to its travel -- radial-away just runs ahead
+                -- of it at dodge-push speed vs its roll speed and it catches
+                -- you inside the cooldown. A static/teleported-on-top part
+                -- still gets the radial exit. Velocity from whichever reads
+                -- (replicated property or measured displacement).
+                local rel = myPos - part.Position
+                rel = Vector3.new(rel.X, 0, rel.Z)
                 local target = part.Size.Magnitude * 0.5 + CONFIG.DodgeClearance
-                local push = math.max(6, target - away.Magnitude)
+                local propH = Vector3.new(linVel.X, 0, linVel.Z)
+                local dispH = Vector3.new(dispLinVel.X, 0, dispLinVel.Z)
+                local velH = dispH.Magnitude > propH.Magnitude and dispH or propH
+                local candidates = {}
+                local function addCand(dir, pushDist)
+                    candidates[#candidates + 1] = {
+                        dir = dir,
+                        push = math.min(math.max(pushDist, 6), 40),
+                    }
+                end
+                if velH.Magnitude > 15 and rel.Magnitude > 0.5 then
+                    local vDir = velH.Unit
+                    local along = rel:Dot(vDir)
+                    if along > 0 then
+                        -- part bearing down on us: exit its swept path sideways
+                        local lat = rel - vDir * along
+                        local perp = Vector3.new(-vDir.Z, 0, vDir.X)
+                        local latDist = lat.Magnitude
+                        local latSign = lat:Dot(perp) >= 0 and 1 or -1
+                        addCand(perp * latSign, target - latDist)
+                        addCand(perp * -latSign, target + latDist)
+                    end
+                end
+                if rel.Magnitude > 0.5 then
+                    addCand(rel.Unit, target - rel.Magnitude)
+                else
+                    local lv = myRoot.CFrame.LookVector
+                    addCand(Vector3.new(-lv.Z, 0, lv.X), target)
+                    addCand(Vector3.new(lv.Z, 0, -lv.X), target)
+                end
+                if #candidates == 0 then addCand(Vector3.new(1, 0, 0), target) end
                 -- never dodge into the void (tower edges): first candidate
-                -- direction with ground under the landing spot wins
-                local dest = nil
-                local baseAng = math.atan2(dir.Z, dir.X)
+                -- with ground under the landing spot wins
+                local dest, push = nil, 0
                 local rayParams = RaycastParams.new()
                 rayParams.FilterType = Enum.RaycastFilterType.Exclude
                 rayParams.FilterDescendantsInstances = {myChar}
-                for _, turn in ipairs({0, math.pi / 2, -math.pi / 2, math.pi}) do
-                    local a2 = baseAng + turn
-                    local cand = myPos + Vector3.new(math.cos(a2), 0, math.sin(a2)) * push
+                for _, cand0 in ipairs(candidates) do
+                    local candPos = myPos + cand0.dir * cand0.push
                     local okHit, hit = pcall(function()
-                        return workspace:Raycast(Vector3.new(cand.X, cand.Y + 10, cand.Z), Vector3.new(0, -60, 0), rayParams)
+                        return workspace:Raycast(Vector3.new(candPos.X, candPos.Y + 10, candPos.Z), Vector3.new(0, -60, 0), rayParams)
                     end)
-                    if okHit and hit then dest = cand break end
+                    if okHit and hit then
+                        dest = candPos
+                        push = cand0.push
+                        break
+                    end
                 end
                 if dest then
                     pcall(function()
