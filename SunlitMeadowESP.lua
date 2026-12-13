@@ -1425,6 +1425,12 @@ local function exploreStep(char, root, hum, now)
         local minHop = CONFIG.AfkExploreMinHopDist or 800
         local bestIdx, bestDist = chooseFarthestZone(zones, refPos, afk.exploreVisited, afk.exploreCooldownUntil, now, minHop)
         if not bestIdx then
+            -- sweep exhausted (every zone visited, or all remaining inside
+            -- the min-hop radius): record completion for the auto-hop gate
+            -- BEFORE resetting -- visited count alone never reaches #zones
+            -- because the farthest-first sweep ends with nearby zones that
+            -- the min-hop floor then makes unpickable
+            afk.lastSweepDoneAt = now
             afk.exploreVisited = {}
             bestIdx, bestDist = chooseFarthestZone(zones, refPos, afk.exploreVisited, afk.exploreCooldownUntil, now, minHop)
         end
@@ -1505,11 +1511,16 @@ local function maybeAutoHop()
     -- visited) with nothing qualifying found earns a hop. No bypass --
     -- with explore roaming off it never hops. If a selected rarity IS
     -- streamed in, we stay and farm it instead.
-    local zones = getAfkZones()
-    if not zones or #zones == 0 then return end
-    local visited = 0
-    for _ in pairs(afk.exploreVisited) do visited = visited + 1 end
-    if visited < #zones then return end
+    local sweepDone = afk.lastSweepDoneAt ~= nil and (now - afk.lastSweepDoneAt) < 30
+    if not sweepDone then
+        local zones = getAfkZones()
+        if zones and #zones > 0 then
+            local visited = 0
+            for _ in pairs(afk.exploreVisited) do visited = visited + 1 end
+            sweepDone = visited >= #zones
+        end
+    end
+    if not sweepDone then return end
     local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
     if not root then return end
     if pickAfkTarget(root) ~= nil then return end
