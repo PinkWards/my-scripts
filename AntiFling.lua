@@ -204,6 +204,42 @@ local frozenCountNum = 0 -- registry size mirror for the FreezeMaxParts cap
 local machinerySkip = setmetatable({}, {__mode = "k"}) -- part -> skip-pin-until (big assemblies)
 local lastLooseScan = 0
 local lastFreezeScan = 0
+local simClaimed = false
+local origSimRadius = nil
+
+-- Ownership claim (the tornado script's own trick, mirrored): a huge
+-- SimulationRadius + ReplicationFocus on our rootpart makes the server
+-- assign auto-owned assemblies near us to OUR client. Then freeze-pin
+-- replicates (everyone sees frozen parts), and the attacker's velocity
+-- sets stop applying to parts near us. SetNetworkOwner itself is
+-- server-only from clients (tested) -- this is the legitimate-grant path.
+local function applySimClaim(root)
+    if not root or type(sethiddenproperty) ~= "function" then return end
+    if not simClaimed then
+        if type(gethiddenproperty) == "function" then
+            local ok, v = pcall(function() return gethiddenproperty(player, "SimulationRadius") end)
+            if ok then origSimRadius = v end
+        end
+        simClaimed = true
+    end
+    -- reasserted every heartbeat: the effective radius decays/clamps on
+    -- its own (the tornado script does the same), a one-time set fades
+    pcall(function() return sethiddenproperty(player, "SimulationRadius", 100000) end)
+    local okFocus = pcall(function() return player.ReplicationFocus end)
+    if not okFocus or player.ReplicationFocus ~= root then
+        pcall(function() player.ReplicationFocus = root end)
+    end
+end
+
+local function releaseSimClaim()
+    if not simClaimed then return end
+    simClaimed = false
+    pcall(function() player.ReplicationFocus = nil end)
+    if type(sethiddenproperty) == "function" and origSimRadius ~= nil then
+        pcall(function() return sethiddenproperty(player, "SimulationRadius", origSimRadius) end)
+    end
+    origSimRadius = nil
+end
 local looseParams, looseParamsChar = nil, nil
 local looseMaxSpeed, looseScanParts = 0, 0
 -- last scanned CFrame per part: linear + rotation displacement between
@@ -707,6 +743,9 @@ local function onHeartbeat()
     -- seated handling lives below the scan/jump guard now, so ghosting,
     -- dodging, and weld-displacement protection apply while seated too
 
+    if CONFIG.FreezeEnabled then
+        applySimClaim(root)
+    end
     updateArmed(root)
     if CONFIG.LoosePartGuard and (os.clock() - lastLooseScan) >= CONFIG.LooseScanInterval then
         lastLooseScan = os.clock()
@@ -912,6 +951,7 @@ end
 local function shutdown()
     if not Runtime.alive then return end
     Runtime.alive = false
+    releaseSimClaim()
     restoreGhosted()
     restoreLooseGhosted()
     for _, conn in ipairs(Runtime.connections) do
@@ -939,6 +979,7 @@ local API = {
         lastSafe = nil
         prevVel = nil
         if not CONFIG.Enabled then
+            releaseSimClaim()
             restoreGhosted()
             restoreLooseGhosted()
         end
