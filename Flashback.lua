@@ -25,8 +25,12 @@ local Humanoid = nil
 local flashback = {
     lastinput = false, 
     canrevert = true, 
-    active = false,
+    active = false, 
 }
+
+-- AntiFling reads this to stand its velocity/jump guards down during a
+-- rewind (playback CFrame steps look exactly like weld displacement)
+getgenv().__FlashbackActive = false
 
 local function UpdateCharacter()
     Character = LP.Character
@@ -130,12 +134,14 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
     if gameProcessed then return end
     if input.KeyCode == FLASHBACK_KEY then
         flashback.active = true
+        getgenv().__FlashbackActive = true
     end
 end)
 
 UserInputService.InputEnded:Connect(function(input)
     if input.KeyCode == FLASHBACK_KEY then
         flashback.active = false
+        getgenv().__FlashbackActive = false
     end
 end)
 
@@ -168,6 +174,7 @@ LP.CharacterAdded:Connect(function(char)
     
     flashback.canrevert = true
     flashback.active = false
+    getgenv().__FlashbackActive = false
     flashback.lastinput = false
     
     Character = char
@@ -177,6 +184,7 @@ LP.CharacterAdded:Connect(function(char)
     if Humanoid then
         Humanoid.Died:Connect(function()
             flashback.active = false
+            getgenv().__FlashbackActive = false
             flashback.canrevert = false
         end)
     end
@@ -188,6 +196,7 @@ if LP.Character then
     if Humanoid then
         Humanoid.Died:Connect(function()
             flashback.active = false
+            getgenv().__FlashbackActive = false
             flashback.canrevert = false
         end)
     end

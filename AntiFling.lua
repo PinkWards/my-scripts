@@ -77,8 +77,10 @@ local CONFIG = {
     -- your client before contact while your character stays put.
     FreezeEnabled = true,
     FreezeMinSize = 10,           -- part size diagonal under which no freeze (rain drops etc.)
-    FreezeRadius = 26,            -- center distance within which unanchored parts get pinned
-    FreezeMaxHold = 3,            -- seconds a part stays pinned before release
+    FreezeRadius = 30,            -- center distance to ANY player (you or friends) that pins
+    FreezeMaxHold = 3,            -- seconds before a pinned part is checked for far-release
+    FreezeScanInterval = 0.15,    -- seconds between wide freeze scans
+    FreezeMaxParts = 800,         -- registry cap: stop pinning new parts past this
 
     -- CFrame/weld displacement guard: position jumps far beyond what your
     -- velocity explains (attacker-welded assemblies replicate CFrame to
@@ -197,6 +199,7 @@ end
 local looseGhosted = setmetatable({}, {__mode = "k"}) -- part -> {collide=, touch=, lastSeen=}
 local frozenParts = setmetatable({}, {__mode = "k"}) -- part -> {cf=, at=, origAnchored=} freeze-pin registry
 local lastLooseScan = 0
+local lastFreezeScan = 0
 local looseParams, looseParamsChar = nil, nil
 local looseMaxSpeed, looseScanParts = 0, 0
 -- last scanned CFrame per part: linear + rotation displacement between
@@ -383,58 +386,142 @@ local function scanLooseParts(myChar, myRoot)
                 end)
             end
 
-            -- freeze-pin: EVERY unanchored part this close to you gets
-            -- anchored locally with its pose held against replication
-            -- drift, released after FreezeMaxHold (then re-pinned at the
-            -- fresh pose if still near+unanchored). Anchored map geometry
-            -- is never touched; your character never moves, so movement
-            -- scripts (Flashback) see zero interference from this layer.
-            if CONFIG.FreezeEnabled then
-                local fRec = frozenParts[part]
-                local justReleased = false
-                if fRec then
-                    if (now - fRec.at) > CONFIG.FreezeMaxHold then
-                        pcall(function() part.Anchored = fRec.origAnchored end)
-                        frozenParts[part] = nil
-                        fRec = nil
-                        justReleased = true
-                    else
-                        local okDrift, drifted = pcall(function()
-                            return (part.Position - fRec.cf.Position).Magnitude > 1
-                                or not part.CFrame:FuzzyEq(fRec.cf, 0.5)
-                        end)
-                        if (okDrift and drifted) or not part.Anchored then
-                            pcall(function()
-                                part.Anchored = true
-                                part.CFrame = fRec.cf
-                            end)
+            -- (freeze-pin lives in freezeScan/holdFrozenParts below: every
+            -- unanchored part near any player, characters excluded)
+        end
+    end
+end
+
+-- ============ FREEZE-PIN (separate wide scan) ============
+-- Every unanchored part within FreezeRadius of ANY player (you or friends
+-- near you) is anchored locally and its pose held every heartbeat against
+-- replication drift. Character parts are NEVER pinned (verified bug: new
+-- spawns were caught before the ghost sweep and frozen locally). Anchored
+-- map geometry is never touched. Release: owner moves the part far away
+-- for real (drifted pose far from every player past FreezeMaxHold), or
+-- toggle-off/shutdown. Local-only by necessity: only a part's network
+-- owner can replicate a freeze other players can see.
+local freezeParams = nil
+
+local function holdFrozenParts(myRoot)
+    if not CONFIG.FreezeEnabled or not next(frozenParts) then return end
+    local now = os.clock()
+    local roots = {}
+    if myRoot then table.insert(roots, myRoot.Position) end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player and p.Character then
+            local r = p.Character:FindFirstChild("HumanoidRootPart")
+            if r then table.insert(roots, r.Position) end
+        end
+    end
+    local expired = {}
+    for part, rec in pairs(frozenParts) do
+        if not part.Parent then
+            table.insert(expired, part)
+        else
+            local okD, drifted = pcall(function()
+                return (part.Position - rec.cf.Position).Magnitude > 1
+                    or not part.CFrame:FuzzyEq(rec.cf, 0.5)
+            end)
+            local far = false
+            if okD and drifted and #roots > 0 then
+                far = true
+                for _, rp in ipairs(roots) do
+                    if (part.Position - rp).Magnitude < CONFIG.FreezeRadius + 12 then
+                        far = false
+                        break
+                    end
+                end
+            end
+            if (now - rec.at) > CONFIG.FreezeMaxHold and far then
+                pcall(function() part.Anchored = rec.origAnchored end)
+                table.insert(expired, part)
+            elseif (now - rec.at) > CONFIG.FreezeMaxHold then
+                rec.at = now -- still pinned near someone: extend the hold
+                pcall(function()
+                    part.Anchored = true
+                    part.CFrame = rec.cf
+                end)
+            elseif (okD and drifted) or not part.Anchored then
+                pcall(function()
+                    part.Anchored = true
+                    part.CFrame = rec.cf
+                end)
+            end
+        end
+    end
+    for _, part in ipairs(expired) do frozenParts[part] = nil end
+end
+
+local function freezeScan(myChar, myRoot)
+    if not CONFIG.Enabled or not CONFIG.FreezeEnabled then return end
+    local now = os.clock()
+    if not freezeParams then
+        freezeParams = OverlapParams.new()
+        freezeParams.FilterType = Enum.RaycastFilterType.Exclude
+        freezeParams.MaxParts = 2048
+    end
+    freezeParams.FilterDescendantsInstances = {myChar}
+    local ok, parts = pcall(function()
+        return workspace:GetPartBoundsInBox(myRoot.CFrame, Vector3.new(110, 70, 110), freezeParams)
+    end)
+    if not ok or type(parts) ~= "table" then return end
+
+    local charSet, roots = {}, {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        local c = p.Character
+        if c then
+            charSet[c] = true
+            local r = c:FindFirstChild("HumanoidRootPart")
+            if r then table.insert(roots, r.Position) end
+        end
+    end
+    local function isCharPart(part)
+        local anc = part.Parent
+        while anc do
+            if charSet[anc] then return true end
+            anc = anc.Parent
+        end
+        return false
+    end
+
+    local frozenCount = 0
+    for _ in pairs(frozenParts) do frozenCount = frozenCount + 1 end
+
+    for _, part in ipairs(parts) do
+        if part.Parent and not part.Anchored and not frozenParts[part] and not ghosted[part]
+            and frozenCount < CONFIG.FreezeMaxParts and not isCharPart(part) then
+            local nearPlayer = false
+            for _, rp in ipairs(roots) do
+                if (part.Position - rp).Magnitude < CONFIG.FreezeRadius then
+                    nearPlayer = true
+                    break
+                end
+            end
+            if nearPlayer then
+                local toPin = {part}
+                local okConn, connected = pcall(function() return part:GetConnectedParts(true) end)
+                if okConn and connected then
+                    for _, cp in ipairs(connected) do
+                        if cp ~= part and cp.Parent and not cp.Anchored and not frozenParts[cp]
+                            and not ghosted[cp] and not isCharPart(cp) then
+                            table.insert(toPin, cp)
                         end
                     end
                 end
-                if not fRec and not justReleased and not part.Anchored
-                    and offset.Magnitude < CONFIG.FreezeRadius then
-                    local toPin = {part}
-                    local okConn, connected = pcall(function() return part:GetConnectedParts(true) end)
-                    if okConn and connected then
-                        for _, cp in ipairs(connected) do
-                            if cp ~= part and cp.Parent and not ghosted[cp] and not frozenParts[cp] then
-                                table.insert(toPin, cp)
-                            end
-                        end
-                    end
-                    for _, cp in ipairs(toPin) do
-                        frozenParts[cp] = {cf = cp.CFrame, at = now, origAnchored = cp.Anchored}
-                        pcall(function()
-                            cp.Anchored = true
-                            cp.AssemblyLinearVelocity = Vector3.zero
-                            cp.AssemblyAngularVelocity = Vector3.zero
-                        end)
-                    end
-                    stats.freezes = stats.freezes + 1
-                    if CONFIG.Verbose and (os.clock() - stats.lastWarnAt) > 1 then
-                        stats.lastWarnAt = os.clock()
-                        warn(string.format("[AntiFling] froze %s freezes=%d", part.Name, stats.freezes))
-                    end
+                for _, cp in ipairs(toPin) do
+                    frozenParts[cp] = {cf = cp.CFrame, at = now, origAnchored = cp.Anchored}
+                    frozenCount = frozenCount + 1
+                    pcall(function()
+                        cp.Anchored = true
+                        cp.AssemblyLinearVelocity = Vector3.zero
+                        cp.AssemblyAngularVelocity = Vector3.zero
+                    end)
+                end
+                stats.freezes = stats.freezes + 1
+                if CONFIG.Verbose and (os.clock() - stats.lastWarnAt) > 1 then
+                    stats.lastWarnAt = os.clock()
+                    warn(string.format("[AntiFling] froze %s freezes=%d", part.Name, stats.freezes))
                 end
             end
         end
@@ -564,6 +651,13 @@ local function onHeartbeat()
         lastLooseScan = os.clock()
         scanLooseParts(myChar, root)
     end
+    if CONFIG.FreezeEnabled then
+        if (os.clock() - lastFreezeScan) >= CONFIG.FreezeScanInterval then
+            lastFreezeScan = os.clock()
+            freezeScan(myChar, root)
+        end
+        holdFrozenParts(root)
+    end
     local armed = os.clock() <= armedUntil
 
     local vel = root.AssemblyLinearVelocity
@@ -596,6 +690,12 @@ local function onHeartbeat()
         end
     end
 
+    -- Flashback rewind in progress: its CFrame playback (and velocity
+    -- kicks) look exactly like weld displacement / spikes -- stand the
+    -- velocity tiers and jump guard down while C is held. Ghosting and
+    -- freeze-pin stay on; they never move the player.
+    local flashbackOn = getgenv().__FlashbackActive == true
+
     local function noteBlock(kind)
         stats.blocks = stats.blocks + 1
         stats.lastBlockAt = os.clock()
@@ -616,7 +716,7 @@ local function onHeartbeat()
     -- and TWO consecutive jump frames: a lone jump is a legit game/own
     -- teleport and resyncs, a weld drag jumps every frame and rolls back
     -- to the anchor held from before the sequence.
-    local suspectNear = os.clock() <= suspectNearUntil or looseGhostedCount() > 0
+    local suspectNear = (os.clock() <= suspectNearUntil or looseGhostedCount() > 0) and not flashbackOn
     local isJump = false
     if prevJumpPos and prevJumpAt then
         local jdt = os.clock() - prevJumpAt
@@ -669,7 +769,7 @@ local function onHeartbeat()
         elseif speedGain > CONFIG.SeatedHardSpikeDelta then
             sKind = "seated-delta"
         end
-        if sKind and lastSafe and os.clock() > selfMoveUntil then
+        if sKind and lastSafe and os.clock() > selfMoveUntil and not flashbackOn then
             noteBlock(sKind)
             local safeVel = clampVelocity(lastSafe.vel,
                 CONFIG.SeatedMaxHorizontalSpeed, CONFIG.SeatedMaxUpSpeed, CONFIG.SeatedMaxDownSpeed)
@@ -701,7 +801,7 @@ local function onHeartbeat()
         extremeKind = "delta"
     end
 
-    if extremeKind and lastSafe and os.clock() > selfMoveUntil then
+    if extremeKind and lastSafe and os.clock() > selfMoveUntil and not flashbackOn then
         noteBlock(extremeKind)
         local safeVel = clampVelocity(lastSafe.vel,
             CONFIG.MaxHorizontalSpeed, CONFIG.MaxUpSpeed, CONFIG.MaxDownSpeed)
@@ -715,7 +815,7 @@ local function onHeartbeat()
     -- tier 2 (armed): suspicious while a fast player is near. Clamp in place
     -- and resync the anchor to the current position, so you keep moving at
     -- capped speed instead of being pinned to the pre-spike frame.
-    if armed and os.clock() > selfMoveUntil then
+    if armed and os.clock() > selfMoveUntil and not flashbackOn then
         local armedKind = nil
         if horizSpeed > CONFIG.ArmedHorizontalSpeed then
             armedKind = "armed-horizontal"
