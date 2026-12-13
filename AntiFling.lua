@@ -71,15 +71,14 @@ local CONFIG = {
     LooseImminentGhostSpeed = 35, -- any part this slow still ghosts at imminent-contact distance
     LooseImminentDistance = 2,    -- surface distance (approx) that counts as imminent
 
-    -- dodge: ghosting stops local physics, but server-side touch/distance
-    -- damage from a controlled hazard part (volcano box, avalanche snow,
-    -- acid barrel) fires regardless -- so when a big fast part is about to
-    -- overlap you, sidestep the root out of its volume first. The jump
-    -- guard stands down during a dodge so the two never fight.
-    DodgeEnabled = true,
-    DodgeMinSize = 10,            -- part size diagonal under which no dodge (rain drops etc.)
-    DodgeCooldown = 0.25,         -- seconds between dodges
-    DodgeClearance = 6,           -- extra studs pushed past the part's bounding surface
+    -- freeze-pin (replaces dodging, which fought movement scripts like
+    -- Flashback): a big fast part about to reach you is anchored locally
+    -- and its pose held against replication drift, so it stops dead on
+    -- your client before contact while your character stays put.
+    FreezeEnabled = true,
+    FreezeMinSize = 10,           -- part size diagonal under which no freeze (rain drops etc.)
+    FreezeRadius = 26,            -- center distance within which unanchored parts get pinned
+    FreezeMaxHold = 3,            -- seconds a part stays pinned before release
 
     -- CFrame/weld displacement guard: position jumps far beyond what your
     -- velocity explains (attacker-welded assemblies replicate CFrame to
@@ -95,6 +94,11 @@ local CONFIG = {
     SeatedMaxDownSpeed = 600,
     SeatedMaxAngularSpeed = 60,
     SeatedHardSpikeDelta = 400,
+
+    -- sustained-self-speed exemption: velocity over the caps held STEADY
+    -- this long is your own movement script (Flashback fly), not a fling
+    -- impulse -- spikes still block instantly, sustained speed is left alone
+    SelfSpeedExemptAfter = 0.5,
 
     Verbose = true,
 }
@@ -125,7 +129,7 @@ local stats = {
     lastBlockKind = "none",
     lastBlockVel = Vector3.zero,
     lastWarnAt = 0,
-    dodges = 0,
+    freezes = 0,
 }
 
 local cached = {char = nil, hum = nil, root = nil}
@@ -136,7 +140,8 @@ local suspectNearUntil = 0 -- a foreign character within DetectRadius (any speed
 local lastForeignRootCF = setmetatable({}, {__mode = "k"}) -- player -> {cf=, at=} for displacement arming
 local prevJumpPos, prevJumpAt = nil, nil -- last heartbeat root position/time for the jump guard
 local jumpStreak = 0 -- consecutive unexplained displacement frames under suspicion
-local lastDodgeAt, dodgeUntil = -10, 0 -- dodge cooldown / jump-guard stand-down window
+local extremeSince, lastExtremeAt, selfMoveUntil = 0, 0, 0 -- sustained-over-caps tracking for the Flashback exemption
+-- (freeze-pin has no player-side state: the pin lives on the looseGhosted record)
 
 -- ============ PLAYERS-ONLY GHOST ============ --
 -- Collision groups cannot be created from the client (server-only API), so
@@ -190,6 +195,7 @@ end
 
 -- ============ LOOSE-PART GUARD ============ --
 local looseGhosted = setmetatable({}, {__mode = "k"}) -- part -> {collide=, touch=, lastSeen=}
+local frozenParts = setmetatable({}, {__mode = "k"}) -- part -> {cf=, at=, origAnchored=} freeze-pin registry
 local lastLooseScan = 0
 local looseParams, looseParamsChar = nil, nil
 local looseMaxSpeed, looseScanParts = 0, 0
@@ -212,6 +218,18 @@ local function restoreLooseGhosted()
                     part.CanCollide = rec.collide
                     part.CanTouch = rec.touch
                 end
+            end)
+        end
+    end
+    -- unfreeze everything the pin registry is holding
+    local frozen = {}
+    for part in pairs(frozenParts) do table.insert(frozen, part) end
+    for _, part in ipairs(frozen) do
+        local rec = frozenParts[part]
+        frozenParts[part] = nil
+        if rec then
+            pcall(function()
+                if part.Parent then part.Anchored = rec.origAnchored end
             end)
         end
     end
@@ -365,80 +383,57 @@ local function scanLooseParts(myChar, myRoot)
                 end)
             end
 
-            -- imminent overlap with a big fast part: sidestep out of its
-            -- volume so server-side touch/distance damage has no target
-            if CONFIG.DodgeEnabled and shouldGhost
-                and part.Size.Magnitude >= CONFIG.DodgeMinSize
-                and surfaceDist < CONFIG.LooseImminentDistance
-                and (now - lastDodgeAt) > CONFIG.DodgeCooldown then
-                -- direction: a rolling/chasing part must be sidestepped
-                -- PERPENDICULAR to its travel -- radial-away just runs ahead
-                -- of it at dodge-push speed vs its roll speed and it catches
-                -- you inside the cooldown. A static/teleported-on-top part
-                -- still gets the radial exit. Velocity from whichever reads
-                -- (replicated property or measured displacement).
-                local rel = myPos - part.Position
-                rel = Vector3.new(rel.X, 0, rel.Z)
-                local target = part.Size.Magnitude * 0.5 + CONFIG.DodgeClearance
-                local propH = Vector3.new(linVel.X, 0, linVel.Z)
-                local dispH = Vector3.new(dispLinVel.X, 0, dispLinVel.Z)
-                local velH = dispH.Magnitude > propH.Magnitude and dispH or propH
-                local candidates = {}
-                local function addCand(dir, pushDist)
-                    candidates[#candidates + 1] = {
-                        dir = dir,
-                        push = math.min(math.max(pushDist, 6), 40),
-                    }
-                end
-                if velH.Magnitude > 15 and rel.Magnitude > 0.5 then
-                    local vDir = velH.Unit
-                    local along = rel:Dot(vDir)
-                    if along > 0 then
-                        -- part bearing down on us: exit its swept path sideways
-                        local lat = rel - vDir * along
-                        local perp = Vector3.new(-vDir.Z, 0, vDir.X)
-                        local latDist = lat.Magnitude
-                        local latSign = lat:Dot(perp) >= 0 and 1 or -1
-                        addCand(perp * latSign, target - latDist)
-                        addCand(perp * -latSign, target + latDist)
+            -- freeze-pin: EVERY unanchored part this close to you gets
+            -- anchored locally with its pose held against replication
+            -- drift, released after FreezeMaxHold (then re-pinned at the
+            -- fresh pose if still near+unanchored). Anchored map geometry
+            -- is never touched; your character never moves, so movement
+            -- scripts (Flashback) see zero interference from this layer.
+            if CONFIG.FreezeEnabled then
+                local fRec = frozenParts[part]
+                local justReleased = false
+                if fRec then
+                    if (now - fRec.at) > CONFIG.FreezeMaxHold then
+                        pcall(function() part.Anchored = fRec.origAnchored end)
+                        frozenParts[part] = nil
+                        fRec = nil
+                        justReleased = true
+                    else
+                        local okDrift, drifted = pcall(function()
+                            return (part.Position - fRec.cf.Position).Magnitude > 1
+                                or not part.CFrame:FuzzyEq(fRec.cf, 0.5)
+                        end)
+                        if (okDrift and drifted) or not part.Anchored then
+                            pcall(function()
+                                part.Anchored = true
+                                part.CFrame = fRec.cf
+                            end)
+                        end
                     end
                 end
-                if rel.Magnitude > 0.5 then
-                    addCand(rel.Unit, target - rel.Magnitude)
-                else
-                    local lv = myRoot.CFrame.LookVector
-                    addCand(Vector3.new(-lv.Z, 0, lv.X), target)
-                    addCand(Vector3.new(lv.Z, 0, -lv.X), target)
-                end
-                if #candidates == 0 then addCand(Vector3.new(1, 0, 0), target) end
-                -- never dodge into the void (tower edges): first candidate
-                -- with ground under the landing spot wins
-                local dest, push = nil, 0
-                local rayParams = RaycastParams.new()
-                rayParams.FilterType = Enum.RaycastFilterType.Exclude
-                rayParams.FilterDescendantsInstances = {myChar}
-                for _, cand0 in ipairs(candidates) do
-                    local candPos = myPos + cand0.dir * cand0.push
-                    local okHit, hit = pcall(function()
-                        return workspace:Raycast(Vector3.new(candPos.X, candPos.Y + 10, candPos.Z), Vector3.new(0, -60, 0), rayParams)
-                    end)
-                    if okHit and hit then
-                        dest = candPos
-                        push = cand0.push
-                        break
+                if not fRec and not justReleased and not part.Anchored
+                    and offset.Magnitude < CONFIG.FreezeRadius then
+                    local toPin = {part}
+                    local okConn, connected = pcall(function() return part:GetConnectedParts(true) end)
+                    if okConn and connected then
+                        for _, cp in ipairs(connected) do
+                            if cp ~= part and cp.Parent and not ghosted[cp] and not frozenParts[cp] then
+                                table.insert(toPin, cp)
+                            end
+                        end
                     end
-                end
-                if dest then
-                    pcall(function()
-                        myRoot.CFrame = myRoot.CFrame + (dest - myPos)
-                    end)
-                    lastDodgeAt = now
-                    dodgeUntil = now + 0.35
-                    stats.dodges = stats.dodges + 1
+                    for _, cp in ipairs(toPin) do
+                        frozenParts[cp] = {cf = cp.CFrame, at = now, origAnchored = cp.Anchored}
+                        pcall(function()
+                            cp.Anchored = true
+                            cp.AssemblyLinearVelocity = Vector3.zero
+                            cp.AssemblyAngularVelocity = Vector3.zero
+                        end)
+                    end
+                    stats.freezes = stats.freezes + 1
                     if CONFIG.Verbose and (os.clock() - stats.lastWarnAt) > 1 then
                         stats.lastWarnAt = os.clock()
-                        warn(string.format("[AntiFling] dodged %s (push=%.0f dodges=%d)",
-                            part.Name, push, stats.dodges))
+                        warn(string.format("[AntiFling] froze %s freezes=%d", part.Name, stats.freezes))
                     end
                 end
             end
@@ -458,6 +453,9 @@ local function getLocal()
         suspectNearUntil = 0
         prevJumpPos, prevJumpAt = nil, nil
         jumpStreak = 0
+        extremeSince = 0
+        lastExtremeAt = 0
+        selfMoveUntil = 0
     end
     if not cached.root and char then
         cached.hum = char:FindFirstChildOfClass("Humanoid")
@@ -576,6 +574,28 @@ local function onHeartbeat()
     -- drop in one frame and must never read as a fling spike
     local speedGain = prevVel and (vel.Magnitude - prevVel.Magnitude) or 0
 
+    -- sustained-self-speed exemption (Flashback coexistence): velocity
+    -- over the caps held steady past SelfSpeedExemptAfter is your own
+    -- movement script, not a fling impulse. Spikes block instantly; the
+    -- exemption falls away the moment velocity drops under the caps.
+    do
+        local capH = hum.Sit and CONFIG.SeatedMaxHorizontalSpeed or CONFIG.MaxHorizontalSpeed
+        local capU = hum.Sit and CONFIG.SeatedMaxUpSpeed or CONFIG.MaxUpSpeed
+        local capD = hum.Sit and CONFIG.SeatedMaxDownSpeed or CONFIG.MaxDownSpeed
+        if horizSpeed > capH or vel.Y > capU or vel.Y < -capD then
+            local nowX = os.clock()
+            if extremeSince == 0 then extremeSince = nowX end
+            lastExtremeAt = nowX
+            if (nowX - extremeSince) > CONFIG.SelfSpeedExemptAfter then
+                selfMoveUntil = nowX + CONFIG.SelfSpeedExemptAfter
+            end
+        elseif (os.clock() - lastExtremeAt) > 0.15 then
+            -- span gaps from our own rollbacks zeroing velocity between
+            -- movement-script injections; only a real quiet spell resets
+            extremeSince = 0
+        end
+    end
+
     local function noteBlock(kind)
         stats.blocks = stats.blocks + 1
         stats.lastBlockAt = os.clock()
@@ -596,8 +616,7 @@ local function onHeartbeat()
     -- and TWO consecutive jump frames: a lone jump is a legit game/own
     -- teleport and resyncs, a weld drag jumps every frame and rolls back
     -- to the anchor held from before the sequence.
-    local suspectNear = (os.clock() <= suspectNearUntil or looseGhostedCount() > 0)
-        and os.clock() > dodgeUntil
+    local suspectNear = os.clock() <= suspectNearUntil or looseGhostedCount() > 0
     local isJump = false
     if prevJumpPos and prevJumpAt then
         local jdt = os.clock() - prevJumpAt
@@ -650,7 +669,7 @@ local function onHeartbeat()
         elseif speedGain > CONFIG.SeatedHardSpikeDelta then
             sKind = "seated-delta"
         end
-        if sKind and lastSafe then
+        if sKind and lastSafe and os.clock() > selfMoveUntil then
             noteBlock(sKind)
             local safeVel = clampVelocity(lastSafe.vel,
                 CONFIG.SeatedMaxHorizontalSpeed, CONFIG.SeatedMaxUpSpeed, CONFIG.SeatedMaxDownSpeed)
@@ -682,7 +701,7 @@ local function onHeartbeat()
         extremeKind = "delta"
     end
 
-    if extremeKind and lastSafe then
+    if extremeKind and lastSafe and os.clock() > selfMoveUntil then
         noteBlock(extremeKind)
         local safeVel = clampVelocity(lastSafe.vel,
             CONFIG.MaxHorizontalSpeed, CONFIG.MaxUpSpeed, CONFIG.MaxDownSpeed)
@@ -696,7 +715,7 @@ local function onHeartbeat()
     -- tier 2 (armed): suspicious while a fast player is near. Clamp in place
     -- and resync the anchor to the current position, so you keep moving at
     -- capped speed instead of being pinned to the pre-spike frame.
-    if armed then
+    if armed and os.clock() > selfMoveUntil then
         local armedKind = nil
         if horizSpeed > CONFIG.ArmedHorizontalSpeed then
             armedKind = "armed-horizontal"
@@ -777,11 +796,11 @@ local API = {
     end,
     stats = function()
         return string.format(
-            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d dodges=%d",
+            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d",
             tostring(CONFIG.Enabled), stats.blocks, stats.lastBlockKind,
             tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil),
             tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount(),
-            looseMaxSpeed, looseScanParts, stats.dodges)
+            looseMaxSpeed, looseScanParts, stats.freezes)
     end,
     -- injects a fake fling spike into your own root; the next heartbeat
     -- should roll it back and bump the block counter
