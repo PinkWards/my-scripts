@@ -41,7 +41,7 @@ local CONFIG = {
     ContactSpeedThreshold = 50,  -- within ContactRadius, speed that arms
     ForeignLimbSpeedThreshold = 120,
     AngularRadiusFactor = 4,     -- approx limb offset (studs) for surface-speed estimate
-    ArmedDuration = 0.8,         -- seconds protection stays armed after last sighting
+    ArmedDuration = 1.2,         -- seconds protection stays armed after last sighting
 
     -- players-only ghost: you and other players pass through each other.
     -- Slow world/disaster/debris parts are never modified, so your own physics
@@ -133,6 +133,7 @@ local lastSafe = nil -- {cframe, vel, ang} from the last non-spike frame
 local prevVel = nil
 local armedUntil = 0
 local suspectNearUntil = 0 -- a foreign character within DetectRadius (any speed)
+local lastForeignRootCF = setmetatable({}, {__mode = "k"}) -- player -> {cf=, at=} for displacement arming
 local prevJumpPos, prevJumpAt = nil, nil -- last heartbeat root position/time for the jump guard
 local jumpStreak = 0 -- consecutive unexplained displacement frames under suspicion
 local lastDodgeAt, dodgeUntil = -10, 0 -- dodge cooldown / jump-guard stand-down window
@@ -229,8 +230,19 @@ local function scanLooseParts(myChar, myRoot)
     -- restore parts that stopped being fast (or were destroyed) a while ago
     local expired = {}
     for part, rec in pairs(looseGhosted) do
-        if not part.Parent or (now - rec.lastSeen) > CONFIG.LooseGhostExpire then
+        if not part.Parent then
             table.insert(expired, part)
+        elseif (now - rec.lastSeen) > CONFIG.LooseGhostExpire then
+            -- a part parked slow right against you is the setup for a yank
+            -- the moment it restores: keep it ghosted while it stays close
+            local okSd, sd = pcall(function()
+                return (part.Position - myRoot.Position).Magnitude - part.Size.Magnitude * 0.5
+            end)
+            if okSd and sd < 6 then
+                rec.lastSeen = now
+            else
+                table.insert(expired, part)
+            end
         end
     end
     for _, part in ipairs(expired) do
@@ -251,7 +263,7 @@ local function scanLooseParts(myChar, myRoot)
         looseParams = OverlapParams.new()
         looseParams.FilterType = Enum.RaycastFilterType.Exclude
         looseParams.FilterDescendantsInstances = {myChar}
-        looseParams.MaxParts = 1024
+        looseParams.MaxParts = 2048
     end
 
     local ok, parts = pcall(function()
@@ -287,7 +299,7 @@ local function scanLooseParts(myChar, myRoot)
             -- spin lever: a ring centred on you has offset ~0, but its rim
             -- still sweeps through you, so the lever never drops below a
             -- quarter of the part's diagonal
-            local lever = math.max(offset.Magnitude, part.Size.Magnitude * 0.25)
+            local lever = math.max(offset.Magnitude, part.Size.Magnitude * 0.35)
             local propSpinSpeed = linVel.Magnitude + angVel.Magnitude * lever
             -- displacement speed from the previous scan: linear travel plus
             -- the rotation delta, so CFrame-spun parts (static position,
@@ -367,17 +379,33 @@ local function scanLooseParts(myChar, myRoot)
                 local dir = away.Magnitude > 0.01 and away.Unit or Vector3.new(1, 0, 0)
                 local target = part.Size.Magnitude * 0.5 + CONFIG.DodgeClearance
                 local push = math.max(6, target - away.Magnitude)
-                local dest = myPos + dir * push
-                pcall(function()
-                    myRoot.CFrame = myRoot.CFrame + (dest - myPos)
-                end)
-                lastDodgeAt = now
-                dodgeUntil = now + 0.35
-                stats.dodges = stats.dodges + 1
-                if CONFIG.Verbose and (os.clock() - stats.lastWarnAt) > 1 then
-                    stats.lastWarnAt = os.clock()
-                    warn(string.format("[AntiFling] dodged %s (push=%.0f dodges=%d)",
-                        part.Name, push, stats.dodges))
+                -- never dodge into the void (tower edges): first candidate
+                -- direction with ground under the landing spot wins
+                local dest = nil
+                local baseAng = math.atan2(dir.Z, dir.X)
+                local rayParams = RaycastParams.new()
+                rayParams.FilterType = Enum.RaycastFilterType.Exclude
+                rayParams.FilterDescendantsInstances = {myChar}
+                for _, turn in ipairs({0, math.pi / 2, -math.pi / 2, math.pi}) do
+                    local a2 = baseAng + turn
+                    local cand = myPos + Vector3.new(math.cos(a2), 0, math.sin(a2)) * push
+                    local okHit, hit = pcall(function()
+                        return workspace:Raycast(Vector3.new(cand.X, cand.Y + 10, cand.Z), Vector3.new(0, -60, 0), rayParams)
+                    end)
+                    if okHit and hit then dest = cand break end
+                end
+                if dest then
+                    pcall(function()
+                        myRoot.CFrame = myRoot.CFrame + (dest - myPos)
+                    end)
+                    lastDodgeAt = now
+                    dodgeUntil = now + 0.35
+                    stats.dodges = stats.dodges + 1
+                    if CONFIG.Verbose and (os.clock() - stats.lastWarnAt) > 1 then
+                        stats.lastWarnAt = os.clock()
+                        warn(string.format("[AntiFling] dodged %s (push=%.0f dodges=%d)",
+                            part.Name, push, stats.dodges))
+                    end
                 end
             end
         end
@@ -421,7 +449,27 @@ local function updateArmed(myRoot)
                     suspectNearUntil = math.max(suspectNearUntil, os.clock() + 0.5)
                 end
                 if dist < CONFIG.DetectRadius then
+                    -- CFrame-driven characters read ~0 velocity on your
+                    -- client (network ownership): root displacement between
+                    -- heartbeats is the ground truth, same as loose parts
                     local surf = surfaceSpeed(oRoot)
+                    local fNow = os.clock()
+                    local fPrev = lastForeignRootCF[other]
+                    local fCF = oRoot.CFrame
+                    if fPrev and (fNow - fPrev.at) > 0.001 and (fNow - fPrev.at) < 0.5 then
+                        local fdt = fNow - fPrev.at
+                        local fLin = (fCF.Position - fPrev.cf.Position).Magnitude / fdt
+                        if fLin <= 3000 then
+                            local fAng = 0
+                            local okFR, fAxis, fAngle = pcall(function()
+                                local rel = (fCF - fCF.Position) * ((fPrev.cf - fPrev.cf.Position):Inverse())
+                                return rel:ToAxisAngle()
+                            end)
+                            if okFR and fAngle then fAng = fAngle / fdt end
+                            surf = math.max(surf, fLin + fAng * CONFIG.AngularRadiusFactor)
+                        end
+                    end
+                    lastForeignRootCF[other] = {cf = fCF, at = fNow}
                     local arms = surf > CONFIG.ForeignSpeedThreshold
                         or (dist < CONFIG.ContactRadius and surf > CONFIG.ContactSpeedThreshold)
                     if arms then
@@ -476,50 +524,8 @@ local function onHeartbeat()
         armedUntil = 0
         return
     end
-    if hum.Sit then
-        -- seated physics (vehicles etc.) is legitimately fast, so only the
-        -- extreme tier applies here, at higher caps: a seated fling (grabbed
-        -- chair/vehicle spun up) still rolls back, legit seated speed under
-        -- the caps keeps resyncing the anchor every frame as before
-        local sVel = root.AssemblyLinearVelocity
-        local sAng = root.AssemblyAngularVelocity
-        local sGain = prevVel and (sVel.Magnitude - prevVel.Magnitude) or 0
-        local sKind = nil
-        if Vector3.new(sVel.X, 0, sVel.Z).Magnitude > CONFIG.SeatedMaxHorizontalSpeed then
-            sKind = "seated-horizontal"
-        elseif sVel.Y > CONFIG.SeatedMaxUpSpeed then
-            sKind = "seated-up"
-        elseif sVel.Y < -CONFIG.SeatedMaxDownSpeed then
-            sKind = "seated-down"
-        elseif sAng.Magnitude > CONFIG.SeatedMaxAngularSpeed then
-            sKind = "seated-spin"
-        elseif sGain > CONFIG.SeatedHardSpikeDelta then
-            sKind = "seated-delta"
-        end
-        if sKind and lastSafe then
-            stats.blocks = stats.blocks + 1
-            stats.lastBlockAt = os.clock()
-            stats.lastBlockKind = sKind
-            stats.lastBlockVel = sVel
-            if CONFIG.Verbose and (os.clock() - stats.lastWarnAt) > 1 then
-                stats.lastWarnAt = os.clock()
-                warn(string.format("[AntiFling] blocked %s spike vel=%s blocks=%d",
-                    sKind, tostring(sVel), stats.blocks))
-            end
-            local safeVel = clampVelocity(lastSafe.vel,
-                CONFIG.SeatedMaxHorizontalSpeed, CONFIG.SeatedMaxUpSpeed, CONFIG.SeatedMaxDownSpeed)
-            root.AssemblyLinearVelocity = safeVel
-            root.AssemblyAngularVelocity = clampAngular(lastSafe.ang, CONFIG.SeatedMaxAngularSpeed)
-            root.CFrame = lastSafe.cframe
-            prevVel = safeVel
-            prevJumpPos, prevJumpAt = root.Position, os.clock()
-            return
-        end
-        lastSafe = {cframe = root.CFrame, vel = sVel, ang = sAng}
-        prevVel = sVel
-        prevJumpPos, prevJumpAt = root.Position, os.clock()
-        return
-    end
+    -- seated handling lives below the scan/jump guard now, so ghosting,
+    -- dodging, and weld-displacement protection apply while seated too
 
     updateArmed(root)
     if CONFIG.LoosePartGuard and (os.clock() - lastLooseScan) >= CONFIG.LooseScanInterval then
@@ -594,6 +600,37 @@ local function onHeartbeat()
         jumpStreak = 0
     end
     prevJumpPos, prevJumpAt = root.Position, os.clock()
+
+    if hum.Sit then
+        -- seated: velocity tiers use the higher seated caps (vehicles are
+        -- legitimately fast), everything else already ran above this frame
+        local sKind = nil
+        if horizSpeed > CONFIG.SeatedMaxHorizontalSpeed then
+            sKind = "seated-horizontal"
+        elseif vel.Y > CONFIG.SeatedMaxUpSpeed then
+            sKind = "seated-up"
+        elseif vel.Y < -CONFIG.SeatedMaxDownSpeed then
+            sKind = "seated-down"
+        elseif angSpeed > CONFIG.SeatedMaxAngularSpeed then
+            sKind = "seated-spin"
+        elseif speedGain > CONFIG.SeatedHardSpikeDelta then
+            sKind = "seated-delta"
+        end
+        if sKind and lastSafe then
+            noteBlock(sKind)
+            local safeVel = clampVelocity(lastSafe.vel,
+                CONFIG.SeatedMaxHorizontalSpeed, CONFIG.SeatedMaxUpSpeed, CONFIG.SeatedMaxDownSpeed)
+            root.AssemblyLinearVelocity = safeVel
+            root.AssemblyAngularVelocity = clampAngular(lastSafe.ang, CONFIG.SeatedMaxAngularSpeed)
+            root.CFrame = lastSafe.cframe
+            prevVel = safeVel
+            prevJumpPos, prevJumpAt = root.Position, os.clock()
+            return
+        end
+        lastSafe = {cframe = root.CFrame, vel = vel, ang = ang}
+        prevVel = vel
+        return
+    end
 
     -- tier 1 (extreme): a real fling is already teleporting you this frame,
     -- so take the position back. One impulse = one rollback, then the anchor
