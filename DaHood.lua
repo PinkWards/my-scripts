@@ -28,7 +28,7 @@ local CONFIG = {
     -- with an enemy inside the red FOV circle around your cursor)
     SilentAim = false,         -- mild default: user tunes it in themselves
     SilentPart = "Head",       -- Head | UpperTorso | HumanoidRootPart | LowerTorso
-    SilentFov = 90,            -- px from cursor
+    SilentFov = 320,            -- px from cursor (subtract from 768-wide screens: 160 is tiny)
     SilentPrediction = 0.10,   -- velocity * prediction
     SilentHitChance = 60,      -- %
     SilentWallCheck = false,   -- require line of sight
@@ -733,9 +733,10 @@ local function buildGui()
         Callback = function() stopEmote() end,
     })
     local customId = ""
-    anims:TextBox({
+    anims:Input({
         Title = "Custom Animation Asset ID",
         Value = "",
+        Placeholder = "rbxassetid or digits",
         Callback = function(v) customId = v end,
     })
     anims:Button({
