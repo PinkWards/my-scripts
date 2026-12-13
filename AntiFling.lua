@@ -59,7 +59,7 @@ local CONFIG = {
     -- catches rings spun in place by CFrame, whose position never moves
     -- and whose velocity properties read ~0.
     LoosePartGuard = true,
-    LooseScanInterval = 0.05,    -- seconds between spatial part scans
+    LooseScanInterval = 0.03,    -- seconds between spatial part scans
     LooseArmSpeed = 60,          -- contact speed at your position that arms protection
     LooseGhostSpeed = 100,       -- contact speed that ghosts the part locally
     LooseCloseGhostSpeed = 50,   -- contact speed that ghosts when the part surface is within CloseGhostDistance
@@ -67,6 +67,9 @@ local CONFIG = {
     LooseGhostExpire = 1.5,      -- seconds after last fast sighting to restore it
     LooseBigPartSize = 24,       -- part size diagonal over which the close ghost speed drops
     LooseBigCloseGhostSpeed = 30, -- close ghost speed for big disaster parts (snowballs, boxes, debris)
+    LooseBigCloseDistance = 14,   -- surface distance big parts ghost at (earlier = pre-contact margin)
+    LooseImminentGhostSpeed = 35, -- any part this slow still ghosts at imminent-contact distance
+    LooseImminentDistance = 2,    -- surface distance (approx) that counts as imminent
 
     -- CFrame/weld displacement guard: position jumps far beyond what your
     -- velocity explains (attacker-welded assemblies replicate CFrame to
@@ -118,8 +121,9 @@ local cached = {char = nil, hum = nil, root = nil}
 local lastSafe = nil -- {cframe, vel, ang} from the last non-spike frame
 local prevVel = nil
 local armedUntil = 0
-local contactNearUntil = 0 -- a foreign character within ContactRadius (any speed)
+local suspectNearUntil = 0 -- a foreign character within DetectRadius (any speed)
 local prevJumpPos, prevJumpAt = nil, nil -- last heartbeat root position/time for the jump guard
+local jumpStreak = 0 -- consecutive unexplained displacement frames under suspicion
 
 -- ============ PLAYERS-ONLY GHOST ============ --
 -- Collision groups cannot be created from the client (server-only API), so
@@ -312,12 +316,17 @@ local function scanLooseParts(myChar, myRoot)
             -- damage on contact well below the normal ghost speed, so their
             -- close threshold drops: ghost before the surface ever touches
             local closeSpeed = CONFIG.LooseCloseGhostSpeed
+            local closeDist = CONFIG.LooseCloseGhostDistance
             if part.Size.Magnitude > CONFIG.LooseBigPartSize then
                 closeSpeed = CONFIG.LooseBigCloseGhostSpeed
+                closeDist = CONFIG.LooseBigCloseDistance
+            end
+            if surfaceDist < CONFIG.LooseImminentDistance then
+                closeSpeed = math.min(closeSpeed, CONFIG.LooseImminentGhostSpeed)
             end
             local shouldGhost = speed > CONFIG.LooseGhostSpeed
                 or (speed > closeSpeed
-                    and surfaceDist < CONFIG.LooseCloseGhostDistance)
+                    and surfaceDist < closeDist)
             if shouldGhost then
                 local rec = looseGhosted[part]
                 if not rec then
@@ -343,8 +352,9 @@ local function getLocal()
         lastSafe = nil
         prevVel = nil
         armedUntil = 0
-        contactNearUntil = 0
+        suspectNearUntil = 0
         prevJumpPos, prevJumpAt = nil, nil
+        jumpStreak = 0
     end
     if not cached.root and char then
         cached.hum = char:FindFirstChildOfClass("Humanoid")
@@ -366,8 +376,8 @@ local function updateArmed(myRoot)
             local oRoot = other.Character:FindFirstChild("HumanoidRootPart")
             if oRoot and oRoot.Parent then
                 local dist = (oRoot.Position - myPos).Magnitude
-                if dist < CONFIG.ContactRadius then
-                    contactNearUntil = math.max(contactNearUntil, os.clock() + 0.5)
+                if dist < CONFIG.DetectRadius then
+                    suspectNearUntil = math.max(suspectNearUntil, os.clock() + 0.5)
                 end
                 if dist < CONFIG.DetectRadius then
                     local surf = surfaceSpeed(oRoot)
@@ -499,28 +509,47 @@ local function onHeartbeat()
 
     -- CFrame/weld displacement guard: your position jumped far more than
     -- your velocity explains. Attacker-welded assemblies replicate CFrame
-    -- to you without velocity, so the velocity tiers never see it. Fires
-    -- only while armed with a suspect near (ghosted loose part or a
-    -- foreign character touching you); an unarmed jump is a legit
-    -- game/script teleport and falls through to the anchor resync below.
-    local jumpArmed = armed and (looseGhostedCount() > 0 or os.clock() <= contactNearUntil)
-    if prevJumpPos and prevJumpAt and jumpArmed and lastSafe then
+    -- to you without velocity, so the velocity tiers never see it. Needs a
+    -- suspect near (foreign character within DetectRadius at any speed --
+    -- a stationary orbit attacker arms nothing -- or a ghosted loose part)
+    -- and TWO consecutive jump frames: a lone jump is a legit game/own
+    -- teleport and resyncs, a weld drag jumps every frame and rolls back
+    -- to the anchor held from before the sequence.
+    local suspectNear = os.clock() <= suspectNearUntil or looseGhostedCount() > 0
+    local isJump = false
+    if prevJumpPos and prevJumpAt then
         local jdt = os.clock() - prevJumpAt
         if jdt > 0.001 and jdt < 0.25 then
             local jumpDelta = (root.Position - prevJumpPos).Magnitude
-            local unexplained = jumpDelta / jdt - vel.Magnitude
-            if jumpDelta > CONFIG.JumpMinDelta and unexplained > CONFIG.JumpUnexplainedRate then
-                noteBlock("jump")
-                local safeVel = clampVelocity(lastSafe.vel,
-                    CONFIG.MaxHorizontalSpeed, CONFIG.MaxUpSpeed, CONFIG.MaxDownSpeed)
-                root.AssemblyLinearVelocity = safeVel
-                root.AssemblyAngularVelocity = clampAngular(lastSafe.ang, CONFIG.MaxAngularSpeed)
-                root.CFrame = lastSafe.cframe
-                prevVel = safeVel
-                prevJumpPos, prevJumpAt = root.Position, os.clock()
-                return
+            if jumpDelta > CONFIG.JumpMinDelta
+                and (jumpDelta / jdt - vel.Magnitude) > CONFIG.JumpUnexplainedRate then
+                isJump = true
             end
         end
+    end
+    if isJump and suspectNear then
+        jumpStreak = jumpStreak + 1
+        if jumpStreak >= 2 and lastSafe then
+            noteBlock("jump")
+            local safeVel = clampVelocity(lastSafe.vel,
+                CONFIG.MaxHorizontalSpeed, CONFIG.MaxUpSpeed, CONFIG.MaxDownSpeed)
+            root.AssemblyLinearVelocity = safeVel
+            root.AssemblyAngularVelocity = clampAngular(lastSafe.ang, CONFIG.MaxAngularSpeed)
+            root.CFrame = lastSafe.cframe
+            prevVel = safeVel
+            jumpStreak = 0
+            prevJumpPos, prevJumpAt = root.Position, os.clock()
+            return
+        end
+        if jumpStreak < 3 or lastSafe then
+            -- hold the pre-sequence anchor (skip resync) for the next frame
+            prevJumpPos, prevJumpAt = root.Position, os.clock()
+            prevVel = vel
+            return
+        end
+        jumpStreak = 0 -- no anchor to hold (fresh spawn): fall through and resync
+    else
+        jumpStreak = 0
     end
     prevJumpPos, prevJumpAt = root.Position, os.clock()
 
