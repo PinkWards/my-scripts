@@ -346,11 +346,9 @@ local function tryPinPart(part, now, charSet)
         end
     end
     if pinned > 0 then
+        -- counted in stats(), deliberately not logged: pin/release cycles
+        -- on ambient debris spam the console (user report)
         stats.freezes = stats.freezes + 1
-        if CONFIG.Verbose and (os.clock() - stats.lastWarnAt) > 1 then
-            stats.lastWarnAt = os.clock()
-            warn(string.format("[AntiFling] froze %s freezes=%d", part.Name, stats.freezes))
-        end
         return true
     end
     return false
