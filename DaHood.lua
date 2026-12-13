@@ -58,6 +58,9 @@ local CONFIG = {
     -- Movement
     SpeedEnabled = false,
     SpeedValue = 60,
+    MacroSpeedEnabled = false, -- hold bind for a speed burst (like pros' MacroSpeed), release restores
+    MacroBind = "V",
+    MacroSpeedValue = 65,
     FlyEnabled = false,
     FlyBind = "X",
     FlySpeed = 60,
@@ -431,6 +434,7 @@ trackConn(RunService.RenderStepped:Connect(updateESP))
 local origWalkSpeed = nil
 local flyVel = nil
 local flyActive = false
+local macroWasActive = false
 local keysDown = {}
 
 trackConn(UIS.InputBegan:Connect(function(input, gp)
@@ -480,15 +484,25 @@ trackConn(RunService.Heartbeat:Connect(function()
     if not hum or not root or hum.Health <= 0 then return end
     if origWalkSpeed == nil then origWalkSpeed = hum.WalkSpeed end
 
-    -- speed
+    -- speed + macro: macro (hold bind) overrides base speed while held,
+    -- restores once on release (never forces a value otherwise -- that
+    -- would fight the game's own sprint mechanics)
     if CONFIG.SpeedEnabled then
         if hum.WalkSpeed ~= CONFIG.SpeedValue then
             pcall(function() hum.WalkSpeed = CONFIG.SpeedValue end)
         end
-    elseif origWalkSpeed ~= nil and hum.WalkSpeed ~= origWalkSpeed and not flyActive then
-        -- only restore if nobody else (game sprint etc.) owns the value:
-        -- reasserting every frame would fight legit sprint mechanics, so
-        -- restore once on the transition tick via the toggle callback path
+    end
+    if CONFIG.MacroSpeedEnabled and keyDown(CONFIG.MacroBind) then
+        macroWasActive = true
+        if hum.WalkSpeed ~= CONFIG.MacroSpeedValue then
+            pcall(function() hum.WalkSpeed = CONFIG.MacroSpeedValue end)
+        end
+    elseif macroWasActive then
+        macroWasActive = false
+        local restoreSpeed = CONFIG.SpeedEnabled and CONFIG.SpeedValue or origWalkSpeed
+        if restoreSpeed ~= nil then
+            pcall(function() hum.WalkSpeed = restoreSpeed end)
+        end
     end
 
     -- fly
@@ -750,7 +764,7 @@ local function buildGui()
 
     local combat = window:Tab({Title = "Combat", Icon = "crosshair"})
     combat:Toggle({
-        Title = "Silent Aim", Desc = "Shots redirect to target (Mouse.Hit hook)",
+        Title = "Silent Aim", Desc = "Always on while enabled - no key needed: just shoot with an enemy inside the red FOV circle (Mouse.Hit hook)",
         Value = CONFIG.SilentAim,
         Callback = function(s) CONFIG.SilentAim = s saveConfig() end,
     })
@@ -826,6 +840,20 @@ local function buildGui()
             local hum = humOf(LP)
             if hum and CONFIG.SpeedEnabled then pcall(function() hum.WalkSpeed = v end) end
         end,
+    })
+    move:Toggle({
+        Title = "Speed Macro (hold bind = burst)", Desc = "Hold the bind for macro speed (like pros' MacroSpeed), release restores",
+        Value = CONFIG.MacroSpeedEnabled,
+        Callback = function(s) CONFIG.MacroSpeedEnabled = s saveConfig() end,
+    })
+    move:Dropdown({
+        Title = "Macro Bind", Values = {"V", "Q", "E", "X", "Z", "C", "LeftAlt"},
+        Value = CONFIG.MacroBind,
+        Callback = function(v) CONFIG.MacroBind = v saveConfig() end,
+    })
+    move:Slider({
+        Title = "Macro Speed", Value = {Min = 20, Max = 200, Default = CONFIG.MacroSpeedValue}, Step = 1,
+        Callback = function(v) CONFIG.MacroSpeedValue = v saveConfig() end,
     })
     move:Toggle({
         Title = "Fly (press bind to toggle in-game)", Value = CONFIG.FlyEnabled,
