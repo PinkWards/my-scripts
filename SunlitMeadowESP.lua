@@ -636,7 +636,7 @@ local function pickEntry(bestMode)
     local best, bestDist = nil, math.huge
     for _, e in ipairs(entries) do
         local pos = entryPosition(e)
-        if pos then
+        if pos and not horseClaimedByOther(e.model) then
             local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
             local dist = root and (pos - root.Position).Magnitude or math.huge
             e._dist = dist
@@ -1042,6 +1042,23 @@ local function turnAutoTpOff()
     end
 end
 
+-- A horse another player is already after: game marks it with a
+-- ChaseTarget highlight while lassoed/chased, and the player stands at it
+-- during pat/bond (highlight gone by then). Never target those -- server
+-- rejects the lasso ("Someone else is already after that one").
+local function horseClaimedByOther(model)
+    if not model or not model.Parent then return false end
+    if model:FindFirstChild("ChaseTarget", true) then return true end
+    local hp = model:GetPivot().Position
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player and p.Character then
+            local r = p.Character:FindFirstChild("HumanoidRootPart")
+            if r and (r.Position - hp).Magnitude < 12 then return true end
+        end
+    end
+    return false
+end
+
 local function autoTpStep()
     if CONFIG.AfkEnabled then return end
     local mode = CONFIG.AutoTpMode
@@ -1055,7 +1072,7 @@ local function autoTpStep()
     local best, bestDist = nil, math.huge
     for _, e in ipairs(entries) do
         local pos = entryPosition(e)
-        if pos then
+        if pos and not horseClaimedByOther(e.model) then
             local dist = (pos - root.Position).Magnitude
             e._dist = dist
             if mode == "best" then
@@ -1256,6 +1273,7 @@ local function pickAfkTargetRaw(root)
     local function consider(e)
         if e.kind ~= "wild" or not e.model or not e.model.Parent or not e.mountId then return end
         if (afkBlacklist[e.mountId] or 0) > now then return end
+        if horseClaimedByOther(e.model) then return end
         local pos = entryPosition(e)
         if not pos then return end
         local dist = (pos - root.Position).Magnitude
