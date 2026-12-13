@@ -200,6 +200,8 @@ end
 -- ============ LOOSE-PART GUARD ============ --
 local looseGhosted = setmetatable({}, {__mode = "k"}) -- part -> {collide=, touch=, lastSeen=}
 local frozenParts = setmetatable({}, {__mode = "k"}) -- part -> {cf=, at=, origAnchored=} freeze-pin registry
+local frozenCountNum = 0 -- registry size mirror for the FreezeMaxParts cap
+local machinerySkip = setmetatable({}, {__mode = "k"}) -- part -> skip-pin-until (big assemblies)
 local lastLooseScan = 0
 local lastFreezeScan = 0
 local looseParams, looseParamsChar = nil, nil
@@ -238,12 +240,84 @@ local function restoreLooseGhosted()
             end)
         end
     end
+    frozenCountNum = 0
 end
 
 local function looseGhostedCount()
     local n = 0
     for _ in pairs(looseGhosted) do n = n + 1 end
     return n
+end
+
+local function buildCharSet()
+    local charSet = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p.Character then charSet[p.Character] = true end
+    end
+    return charSet
+end
+
+local function isCharDescendant(part, charSet)
+    local anc = part.Parent
+    while anc do
+        if charSet[anc] then return true end
+        anc = anc.Parent
+    end
+    return false
+end
+
+-- Pin one unanchored part (and its small assembly) locally. Shared by the
+-- fast loose scan (near you, 0.03s cadence) and the wide freeze scan
+-- (near any player). Characters and big machinery assemblies are skipped.
+local function tryPinPart(part, now, charSet)
+    if not CONFIG.FreezeEnabled or not part.Parent or part.Anchored then return false end
+    if frozenParts[part] or ghosted[part] then return false end
+    if frozenCountNum >= CONFIG.FreezeMaxParts then return false end
+    if isCharDescendant(part, charSet) then return false end
+    local skipUntil = machinerySkip[part]
+    if skipUntil and now < skipUntil then return false end
+
+    local toPin = {part}
+    local okConn, connected = pcall(function() return part:GetConnectedParts(true) end)
+    if okConn and connected then
+        if #connected > CONFIG.FreezeMaxAssemblyParts then
+            machinerySkip[part] = now + 2
+            return false
+        end
+        local mn, mx = part.Position, part.Position
+        for _, cp in ipairs(connected) do
+            mn = Vector3.new(math.min(mn.X, cp.Position.X), math.min(mn.Y, cp.Position.Y), math.min(mn.Z, cp.Position.Z))
+            mx = Vector3.new(math.max(mx.X, cp.Position.X), math.max(mx.Y, cp.Position.Y), math.max(mx.Z, cp.Position.Z))
+            if cp ~= part then table.insert(toPin, cp) end
+        end
+        if (mx - mn).Magnitude > CONFIG.FreezeMaxAssemblySpan then
+            machinerySkip[part] = now + 2
+            return false
+        end
+    end
+
+    local pinned = 0
+    for _, cp in ipairs(toPin) do
+        if cp.Parent and not frozenParts[cp] and not ghosted[cp] and not isCharDescendant(cp, charSet) then
+            frozenParts[cp] = {cf = cp.CFrame, at = now, origAnchored = cp.Anchored}
+            frozenCountNum = frozenCountNum + 1
+            pinned = pinned + 1
+            pcall(function()
+                cp.Anchored = true
+                cp.AssemblyLinearVelocity = Vector3.zero
+                cp.AssemblyAngularVelocity = Vector3.zero
+            end)
+        end
+    end
+    if pinned > 0 then
+        stats.freezes = stats.freezes + 1
+        if CONFIG.Verbose and (os.clock() - stats.lastWarnAt) > 1 then
+            stats.lastWarnAt = os.clock()
+            warn(string.format("[AntiFling] froze %s freezes=%d", part.Name, stats.freezes))
+        end
+        return true
+    end
+    return false
 end
 
 local function scanLooseParts(myChar, myRoot)
@@ -308,6 +382,7 @@ local function scanLooseParts(myChar, myRoot)
     for _, part in ipairs(stale) do lastPartCF[part] = nil end
 
     local myPos = myRoot.Position
+    local charSet = buildCharSet()
     for _, part in ipairs(parts) do
         if part.Parent and not ghosted[part] then
             -- contact velocity at your position: linear part velocity plus the
@@ -388,8 +463,13 @@ local function scanLooseParts(myChar, myRoot)
                 end)
             end
 
-            -- (freeze-pin lives in freezeScan/holdFrozenParts below: every
-            -- unanchored part near any player, characters excluded)
+            -- freeze-pin fast path: unanchored parts near YOU pin at loose
+            -- scan cadence (0.03s) -- at 200 stud/s the wide 0.15s scan lets
+            -- them travel 30 studs first. freezeScan covers friends at range.
+            if CONFIG.FreezeEnabled and not part.Anchored and not frozenParts[part]
+                and offset.Magnitude < CONFIG.FreezeRadius then
+                tryPinPart(part, now, charSet)
+            end
         end
     end
 end
@@ -453,6 +533,7 @@ local function holdFrozenParts(myRoot)
         end
     end
     for _, part in ipairs(expired) do frozenParts[part] = nil end
+    frozenCountNum = math.max(0, frozenCountNum - #expired)
 end
 
 local function freezeScan(myChar, myRoot)
@@ -487,8 +568,7 @@ local function freezeScan(myChar, myRoot)
         return false
     end
 
-    local frozenCount = 0
-    for _ in pairs(frozenParts) do frozenCount = frozenCount + 1 end
+    local frozenCount = frozenCountNum
 
     for _, part in ipairs(parts) do
         if part.Parent and not part.Anchored and not frozenParts[part] and not ghosted[part]
@@ -501,50 +581,8 @@ local function freezeScan(myChar, myRoot)
                 end
             end
             if nearPlayer then
-                local toPin = {part}
-                local okConn, connected = pcall(function() return part:GetConnectedParts(true) end)
-                local assemblyTooBig = false
-                if okConn and connected then
-                    -- legit map machinery (carousels, rides, big moving
-                    -- structures) is one large assembly: pinning it would
-                    -- freeze it on our screen while everyone else's copy
-                    -- keeps moving. Controlled debris/hazard parts are
-                    -- single parts or small assemblies -- skip the big ones.
-                    if #connected > CONFIG.FreezeMaxAssemblyParts then
-                        assemblyTooBig = true
-                    else
-                        local mn, mx = part.Position, part.Position
-                        for _, cp in ipairs(connected) do
-                            mn = Vector3.new(math.min(mn.X, cp.Position.X), math.min(mn.Y, cp.Position.Y), math.min(mn.Z, cp.Position.Z))
-                            mx = Vector3.new(math.max(mx.X, cp.Position.X), math.max(mx.Y, cp.Position.Y), math.max(mx.Z, cp.Position.Z))
-                        end
-                        if (mx - mn).Magnitude > CONFIG.FreezeMaxAssemblySpan then
-                            assemblyTooBig = true
-                        end
-                    end
-                end
-                if not assemblyTooBig then
-                    if okConn and connected then
-                        for _, cp in ipairs(connected) do
-                            if cp ~= part then table.insert(toPin, cp) end
-                        end
-                    end
-                    for _, cp in ipairs(toPin) do
-                        if cp.Parent and not frozenParts[cp] and not ghosted[cp] and not isCharPart(cp) then
-                            frozenParts[cp] = {cf = cp.CFrame, at = now, origAnchored = cp.Anchored}
-                            frozenCount = frozenCount + 1
-                            pcall(function()
-                                cp.Anchored = true
-                                cp.AssemblyLinearVelocity = Vector3.zero
-                                cp.AssemblyAngularVelocity = Vector3.zero
-                            end)
-                        end
-                    end
-                    stats.freezes = stats.freezes + 1
-                    if CONFIG.Verbose and (os.clock() - stats.lastWarnAt) > 1 then
-                        stats.lastWarnAt = os.clock()
-                        warn(string.format("[AntiFling] froze %s freezes=%d", part.Name, stats.freezes))
-                    end
+                if tryPinPart(part, now, charSet) then
+                    frozenCount = frozenCountNum
                 end
             end
         end
