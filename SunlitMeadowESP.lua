@@ -35,6 +35,13 @@ local CONFIG = {
     AfkExploreMinHopDist = 800, -- minimum studs from your current position to the next explore zone
     AfkExploreCooldown = 60,   -- seconds a visited zone stays out of the pick pool
     AutoHopEnabled = false,    -- AFK tab: hop to a fresh server after a full sweep finds none of your selected rarities here
+    RouteMode = "x",           -- "x" = the two corner diagonals + double bottom pass | "sweep" = serpentine
+    RouteFill = true,          -- after the X legs, serpentine any zone the cross missed
+    StreamSettle = 1.5,        -- seconds without a new wild before a stop counts as fully streamed
+    DwellMin = 3,              -- seconds to hold at a stop even if nothing is streaming
+    HopMinStay = 60,           -- seconds in a server before a dry sweep is allowed to hop
+    HopSweepFresh = 90,        -- a sweep older than this is stale evidence: roam again first
+    SecretOnly = false,        -- hunt profile: Secret horses only, roam + hop forced on
     FpsBooster = true,         -- AFK roaming perf: 30fps cap, shadows/effects off, light stream sweep, distant horses de-animated (all restored on toggle-off)
     AfkExploreMinRarities = {Epic = true, Legendary = true, Mythic = true, Divine = true, Secret = true, Luminous = true, Event = true, Exclusive = true, Developer = true}, -- Highest mode: keep exploring until one of these tiers is around (empty = any)
     LassoFollowDist = 14,      -- studs to hold from the horse while it runs (snap range is 28)
@@ -115,6 +122,12 @@ local function saveEspConfig()
             AutoHopEnabled = CONFIG.AutoHopEnabled,
             FpsBooster = CONFIG.FpsBooster,
             AfkExploreMinRarities = CONFIG.AfkExploreMinRarities,
+            RouteMode = CONFIG.RouteMode,
+            RouteFill = CONFIG.RouteFill,
+            StreamSettle = CONFIG.StreamSettle,
+            DwellMin = CONFIG.DwellMin,
+            HopMinStay = CONFIG.HopMinStay,
+            SecretOnly = CONFIG.SecretOnly,
         }))
     end)
 end
@@ -187,6 +200,18 @@ local function loadEspConfig()
         end
         CONFIG.AfkExploreMinRarities = set
     end
+    if data.RouteMode == "x" or data.RouteMode == "sweep" then CONFIG.RouteMode = data.RouteMode end
+    if type(data.RouteFill) == "boolean" then CONFIG.RouteFill = data.RouteFill end
+    if type(data.StreamSettle) == "number" then
+        CONFIG.StreamSettle = math.clamp(data.StreamSettle, 0.5, 5)
+    end
+    if type(data.DwellMin) == "number" then
+        CONFIG.DwellMin = math.clamp(data.DwellMin, 1, 15)
+    end
+    if type(data.HopMinStay) == "number" then
+        CONFIG.HopMinStay = math.clamp(data.HopMinStay, 15, 600)
+    end
+    if type(data.SecretOnly) == "boolean" then CONFIG.SecretOnly = data.SecretOnly end
 end
 
 loadEspConfig()
@@ -1122,6 +1147,11 @@ end))
 local lastAutoTpAt = -10
 local autoTpTargetId = nil
 local autoTpDropdown = nil
+-- Hoisted so the Secret profile can re-point the dropdowns at its own
+-- selection; they are built inside buildGui, which runs after this.
+local rarityDropdown = nil
+local huntDropdown = nil
+local exploreDropdown = nil
 
 local function turnAutoTpOff()
     CONFIG.AutoTpMode = "off"
@@ -1219,7 +1249,7 @@ local afk = {
     targetEntry = nil, targetSince = 0, lastTpAt = 0, lastLassoAt = 0,
     lassoAttempts = 0, lassoEquipped = false, lastPatAt = 0, catchStartedAt = 0,
     lastResult = nil, exploreIdx = 0, exploreArrivedAt = 0, exploreRetryAt = 0,
-    exploreVisited = {}, exploreLastPos = nil, exploreCooldownUntil = {},
+    routeCursor = 0, sweepDoneAt = nil, exploreWild = 0, exploreGrowAt = 0,
 }
 local afkBlacklist = {}
 
@@ -1457,14 +1487,15 @@ local function tryAutoClaim()
     claimFrame, claimSeenAt = nil, 0
 end
 
--- ============ AFK EXPLORE ============ --
--- Streaming only replicates horses near you, so when no qualifying horse is
--- loaded the AFK loop physically roams the whole map: stepped-move to the
--- farthest unvisited zone from the last explored one (minimap zones plus any
--- uncovered World areas), dwell at least AfkExploreDwell seconds while the
--- area streams in (pickAfkTarget re-validates every tick, so a qualifying
--- spawn mid-dwell is caught immediately), then move on. Once every zone has
--- been visited the sweep resets and starts a fresh pass.
+-- ============ AFK ROAM (route) ============ --
+-- Streaming only replicates horses near you, so the AFK loop physically walks
+-- a route over the map's own minimap markers, holding at each one until the
+-- area stops gaining wilds, then scanning. Two shapes:
+--   "x"     the drawn hunting pattern: NW->SE diagonal, SW->NE diagonal, then
+--           the southern band there and back
+--   "sweep" serpentine over the whole marker set
+-- Every waypoint is a real zone marker, never an invented coordinate, so no
+-- leg of the route can land in unloaded terrain.
 local afkZones = nil
 
 local function getAfkZones()
@@ -1486,97 +1517,207 @@ local function getAfkZones()
     return afkZones
 end
 
--- Farthest unvisited zone from refPos (the last explored zone, or the
--- character when no sweep has run yet) so roaming crosses the whole map
--- instead of hopping between neighbouring zones.
-local function chooseFarthestZone(zones, refPos, visited, cooldowns, now, minDist)
-    local bestIdx, bestDist = nil, -1
+-- Roblox puts north on -Z, so +Z is the bottom of the drawn map: the southern
+-- band is the high-Z end. Reported once at route build so it can be eyeballed.
+local function routeBounds(zones)
+    local minX, maxX, minZ, maxZ = math.huge, -math.huge, math.huge, -math.huge
+    for _, z in ipairs(zones) do
+        if z.pos.X < minX then minX = z.pos.X end
+        if z.pos.X > maxX then maxX = z.pos.X end
+        if z.pos.Z < minZ then minZ = z.pos.Z end
+        if z.pos.Z > maxZ then maxZ = z.pos.Z end
+    end
+    return minX, maxX, minZ, maxZ
+end
+
+local function indexSorted(zones, cmp)
+    local idx = {}
+    for i = 1, #zones do idx[i] = i end
+    table.sort(idx, function(a, b) return cmp(zones[a], zones[b]) end)
+    return idx
+end
+
+local function buildCrossLegs(zones)
+    local minX, maxX, minZ, maxZ = routeBounds(zones)
+    local legs = {}
+    -- arm one: NW corner -> SE corner (x and z rising together)
+    legs[#legs + 1] = indexSorted(zones, function(a, b)
+        local sa = (a.pos.X - minX) + (a.pos.Z - minZ)
+        local sb = (b.pos.X - minX) + (b.pos.Z - minZ)
+        if sa ~= sb then return sa < sb end
+        return a.pos.X < b.pos.X
+    end)
+    -- arm two: SW corner -> NE corner (x rising as z falls)
+    legs[#legs + 1] = indexSorted(zones, function(a, b)
+        local sa = (a.pos.X - minX) - (a.pos.Z - minZ)
+        local sb = (b.pos.X - minX) - (b.pos.Z - minZ)
+        if sa ~= sb then return sa < sb end
+        return a.pos.X < b.pos.X
+    end)
+    -- southern band, left to right then back, like the two bottom passes
+    local bandFrom = minZ + (maxZ - minZ) * 0.62
+    local band = {}
     for i, z in ipairs(zones) do
-        local cooling = cooldowns and cooldowns[i] and cooldowns[i] > now
-        if not visited[i] and not cooling then
-            local d = (z.pos - refPos).Magnitude
-            if d >= (minDist or 0) and d > bestDist then
-                bestIdx, bestDist = i, d
-            end
+        if z.pos.Z >= bandFrom then band[#band + 1] = i end
+    end
+    table.sort(band, function(a, b) return zones[a].pos.X < zones[b].pos.X end)
+    if #band > 1 then
+        legs[#legs + 1] = band
+        local back = {}
+        for i = #band, 1, -1 do back[#back + 1] = band[i] end
+        legs[#legs + 1] = back
+    end
+    return legs
+end
+
+local function buildSerpentine(zones)
+    local minX, maxX, minZ, maxZ = routeBounds(zones)
+    local spanZ = math.max(maxZ - minZ, 1)
+    local rows = math.max(2, math.min(6, math.floor(math.sqrt(#zones))))
+    return indexSorted(zones, function(a, b)
+        local ra = math.floor((a.pos.Z - minZ) / spanZ * rows)
+        local rb = math.floor((b.pos.Z - minZ) / spanZ * rows)
+        if ra ~= rb then return ra < rb end
+        -- alternate direction per row: long parallel legs, no backtracking
+        if ra % 2 == 0 then return a.pos.X < b.pos.X end
+        return a.pos.X > b.pos.X
+    end)
+end
+
+local route, routeModeBuilt = nil, nil
+
+local function buildRoute()
+    local zones = getAfkZones()
+    if #zones == 0 then return nil end
+    if route and routeModeBuilt == CONFIG.RouteMode then return route end
+    local flat = {}
+    local legs = (CONFIG.RouteMode == "x") and buildCrossLegs(zones) or {buildSerpentine(zones)}
+    for _, leg in ipairs(legs) do
+        for _, i in ipairs(leg) do flat[#flat + 1] = i end
+    end
+    if CONFIG.RouteFill and CONFIG.RouteMode == "x" then
+        -- the cross leaves wedges unvisited between its arms; finish with a
+        -- serpentine so a full sweep really means the whole marker set
+        local seen = {}
+        for _, i in ipairs(flat) do seen[i] = true end
+        for _, i in ipairs(buildSerpentine(zones)) do
+            if not seen[i] then flat[#flat + 1] = i end
         end
     end
-    return bestIdx, bestDist
+    route, routeModeBuilt = flat, CONFIG.RouteMode
+    local minX, maxX, minZ, maxZ = routeBounds(zones)
+    local function nearestName(px, pz)
+        local best, bestD = "?", math.huge
+        for _, z in ipairs(zones) do
+            local d = (z.pos.X - px) ^ 2 + (z.pos.Z - pz) ^ 2
+            if d < bestD then bestD, best = d, z.name end
+        end
+        return best
+    end
+    print(string.format("[SunlitESP] route %s: %d legs, %d stops, map %.0f x %.0f studs",
+        CONFIG.RouteMode, #legs, #route, maxX - minX, maxZ - minZ))
+    -- Which marker anchors each arm. If these read wrong for the drawn map the
+    -- whole pattern is mirrored, and the fix is the level of the Z compare in
+    -- routeBounds, not the route logic.
+    print(string.format("[SunlitESP] corners NW=%s NE=%s SW=%s SE=%s",
+        nearestName(minX, minZ), nearestName(maxX, minZ),
+        nearestName(minX, maxZ), nearestName(maxX, maxZ)))
+    return route
+end
+
+local function wildCount()
+    local wild = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("WildMounts")
+    if not wild then return 0 end
+    return #wild:GetChildren()
+end
+
+-- One line per stop once it has settled: what was actually standing there.
+-- The tier comes from the same classifier the ESP uses, so a Secret showing
+-- in this log is the same Secret the ESP painted.
+local function reportStop(zname, wilds, held)
+    local bestIdx, bestName, seen = 0, "none", 0
+    for _, e in ipairs(collectEntries(true)) do
+        if e.kind == "wild" then
+            seen = seen + 1
+            if e.info.index > bestIdx then bestIdx, bestName = e.info.index, e.info.id end
+        end
+    end
+    print(string.format("[SunlitESP] stop %s: %d wilds streamed, best=%s, held %.1fs",
+        zname, seen, bestName, held))
+    if bestName == "Secret" or bestName == "Chimera" then
+        print("[SunlitESP] SECRET at " .. zname)
+    end
+end
+
+local function nextRouteStop(now)
+    local idxs = buildRoute()
+    if not idxs or #idxs == 0 then return nil end
+    afk.routeCursor = (afk.routeCursor or 0) + 1
+    if afk.routeCursor > #idxs then
+        afk.routeCursor = 1
+        afk.sweepDoneAt = now
+        print("[SunlitESP] route complete - full sweep of every marker")
+    end
+    return idxs[afk.routeCursor], #idxs
 end
 
 local function exploreStep(char, root, hum, now)
     if not CONFIG.AfkExplore then return end
     local zones = getAfkZones()
     if #zones == 0 then return end
+
     if afk.exploreIdx == 0 then
-        -- farthest unvisited zone from where you are NOW (not the last
-        -- explored zone), at least AfkExploreMinHopDist away, so every hop
-        -- crosses the map; when the sweep is exhausted, reset and go again
         if afk.exploreRetryAt and now < afk.exploreRetryAt then return end
-        local refPos = root.Position
-        local minHop = CONFIG.AfkExploreMinHopDist or 800
-        local bestIdx, bestDist = chooseFarthestZone(zones, refPos, afk.exploreVisited, afk.exploreCooldownUntil, now, minHop)
-        if not bestIdx then
-            -- Exhaustive finish: the farthest-first sweep strands the last
-            -- nearby zones under the min-hop floor -- visit those too (no
-            -- floor) so a sweep really covers the WHOLE map (every zone,
-            -- including satellite islets) before it counts as done
-            bestIdx, bestDist = chooseFarthestZone(zones, refPos, afk.exploreVisited, afk.exploreCooldownUntil, now, 0)
-        end
-        if not bestIdx then
-            local visitedCount = 0
-            for _ in pairs(afk.exploreVisited) do visitedCount = visitedCount + 1 end
-            if visitedCount >= #zones then
-                afk.lastSweepDoneAt = now
-            end
-            afk.exploreVisited = {}
-            bestIdx, bestDist = chooseFarthestZone(zones, refPos, afk.exploreVisited, afk.exploreCooldownUntil, now, minHop)
-        end
-        if not bestIdx then
-            -- every far zone is cooling down: wait briefly instead of
-            -- instantly re-picking the same farthest zone in a tight loop
+        local idx, total = nextRouteStop(now)
+        if not idx then
             afk.exploreRetryAt = now + 5
             return
         end
-        afk.exploreIdx = bestIdx
-        local z = zones[bestIdx]
-        print(string.format("[SunlitESP] AFK exploring -> %s (%.0f studs)", z.name, bestDist))
-        -- destination height from a ground raycast when terrain is already
-        -- streamed in; far zones have NO geometry loaded yet (that's the
-        -- point of travelling there), so a miss just means "not streamed",
-        -- not void -- fall back to marker height and let the terrain-aware
-        -- hops + void rescue handle the approach
+        local z = zones[idx]
         local destY = z.pos.Y + 4
         local okRay, hit = pcall(function()
             return workspace:Raycast(Vector3.new(z.pos.X, z.pos.Y + 120, z.pos.Z), Vector3.new(0, -240, 0))
         end)
         if okRay and hit then destY = hit.Position.Y + 3.5 end
-        local dest = Vector3.new(z.pos.X, destY, z.pos.Z)
-        if steppedMoveTo(char, root, hum, dest, z.pos) then
-            afk.exploreVisited[bestIdx] = true
-            afk.exploreCooldownUntil[bestIdx] = os.clock() + CONFIG.AfkExploreCooldown
-            afk.exploreLastPos = z.pos
+        -- far zones have no geometry streamed yet, so a raycast miss means
+        -- "not loaded", not "void" -- fall back to marker height and let the
+        -- terrain-aware hops plus the void rescue handle the approach
+        local dist = (z.pos - root.Position).Magnitude
+        print(string.format("[SunlitESP] roam %d/%d -> %s (%.0f studs)",
+            afk.routeCursor or 0, total or 0, z.name, dist))
+        if steppedMoveTo(char, root, hum, Vector3.new(z.pos.X, destY, z.pos.Z), z.pos) then
+            afk.exploreIdx = idx
             afk.exploreArrivedAt = os.clock()
+            afk.exploreWild = wildCount()
+            afk.exploreGrowAt = os.clock()
         else
-            -- failed hop (death/respawn/interrupt): don't retry this zone
-            -- in a loop, mark it visited + cooled and move on next tick
-            afk.exploreVisited[bestIdx] = true
-            afk.exploreCooldownUntil[bestIdx] = os.clock() + 120
+            -- died or respawned mid-hop: do not sit on this stop
             afk.exploreIdx = 0
+            afk.exploreRetryAt = os.clock() + 2
         end
         return
     end
-    if (now - afk.exploreArrivedAt) >= CONFIG.AfkExploreDwell then
+
+    -- standing at a stop: hold until the area stops gaining horses, then move
+    local wc = wildCount()
+    if wc ~= afk.exploreWild then
+        afk.exploreWild = wc
+        afk.exploreGrowAt = now
+    end
+    local held = now - afk.exploreArrivedAt
+    local settled = (now - afk.exploreGrowAt) >= CONFIG.StreamSettle
+    if (held >= CONFIG.DwellMin and settled) or held >= CONFIG.AfkExploreDwell then
+        local here = zones[afk.exploreIdx]
+        if here then reportStop(here.name, wc, held) end
         afk.exploreIdx = 0
     end
 end
 
--- Auto server hop (conditional, not timed): after a FULL explore sweep of
--- this server found none of your selected rarities (and nothing qualifying
--- is currently streamed in), teleport to a fresh server instance (new wild
--- population rolls -- verified zero MountId overlap across hops). Never
--- mid-catch. Resume is automatic: the Real autoexec loader (place-guarded)
--- re-runs this script on join and AFK restarts from persisted config.
--- Plain Teleport sometimes rejoins the same job -- next sweep retries.
+-- Auto server hop: after a COMPLETED route with nothing qualifying streamed
+-- in, leave for a server that has not already been picked over. Plain
+-- Teleport() is free to land you back in the same job, so the job id comes
+-- from Roblox's own public server list and is chosen by free slots -- an
+-- emptier server means a wild population nobody has hunted yet.
 local nextHopAt = 0
 local hopSessionStart = 0
 
@@ -1596,6 +1737,69 @@ local function wildHuntIncoming()
     return false
 end
 
+local function freshServerJobId()
+    if type(game.HttpGet) ~= "function" then return nil end
+    local url = string.format(
+        "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100", game.PlaceId)
+    local ok, body = pcall(function() return game:HttpGet(url) end)
+    if not ok or type(body) ~= "string" or #body < 16 then return nil end
+    local okDecode, data = pcall(function() return HttpService:JSONDecode(body) end)
+    if not okDecode or type(data) ~= "table" or type(data.data) ~= "table" then return nil end
+    local best, bestScore = nil, -math.huge
+    for _, s in ipairs(data.data) do
+        if type(s) == "table" and type(s.id) == "string" and s.id ~= game.JobId then
+            local playing = tonumber(s.playing) or 0
+            local maxP = tonumber(s.maxPlayers) or 0
+            if maxP > playing then
+                local score = (maxP - playing) * 100 - playing
+                if score > bestScore then bestScore, best = score, s.id end
+            end
+        end
+    end
+    return best
+end
+
+-- The script has to come back on its own after the hop. queue_on_teleport is
+-- the executor hook for that; without it the autoexec loader is the fallback.
+local function queueRerunOnJoin()
+    local loader = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/PinkWards/my-scripts/main/SunlitMeadowESP.lua", true))()'
+    -- appended, never a literal with possible nils: a hole in the first
+    -- position stops ipairs before it ever reaches a real function
+    local candidates = {}
+    if type(queue_on_teleport) == "function" then table.insert(candidates, queue_on_teleport) end
+    if type(queueonteleport) == "function" then table.insert(candidates, queueonteleport) end
+    if type(syn) == "table" and type(syn.queue_on_teleport) == "function" then
+        table.insert(candidates, syn.queue_on_teleport)
+    end
+    for _, fn in ipairs(candidates) do
+        if pcall(function() fn(loader) end) then return true end
+    end
+    return false
+end
+
+local function hopServer(reason)
+    saveEspConfig()
+    local job = freshServerJobId()
+    local queued = queueRerunOnJoin()
+    print(string.format("[SunlitESP] %s -> %s%s",
+        reason or "hop",
+        job and ("job " .. job:sub(1, 8)) or "random server (no server list)",
+        queued and " (re-run queued)" or " (autoexec loader resumes on join)"))
+    local TS = game:GetService("TeleportService")
+    local ok, err = false, nil
+    if job then
+        ok, err = pcall(function() return TS:TeleportToPlaceInstance(game.PlaceId, job, player) end)
+    end
+    if not ok then
+        ok, err = pcall(function() return TS:Teleport(game.PlaceId, player) end)
+    end
+    if not ok then
+        print("[SunlitESP] hop failed: " .. tostring(err))
+        return false
+    end
+    return true
+end
+
 local function maybeAutoHop()
     if not CONFIG.AutoHopEnabled then return end
     if game.PlaceId ~= 78513108392366 then return end
@@ -1603,34 +1807,23 @@ local function maybeAutoHop()
     local now = os.clock()
     if hopSessionStart == 0 then hopSessionStart = now end
     if now < nextHopAt then return end
-    if (now - hopSessionStart) < 120 then return end -- minimum stay 2 min: let streaming/sweep settle
-    -- Roam first, hop second: only a COMPLETED full-map sweep (every zone
-    -- visited) with nothing qualifying found earns a hop. No bypass --
-    -- with explore roaming off it never hops. If a selected rarity IS
-    -- streamed in, we stay and farm it instead.
-    local sweepDone = afk.lastSweepDoneAt ~= nil and (now - afk.lastSweepDoneAt) < 30
-    if not sweepDone then
-        local zones = getAfkZones()
-        if zones and #zones > 0 then
-            local visited = 0
-            for _ in pairs(afk.exploreVisited) do visited = visited + 1 end
-            sweepDone = visited >= #zones
-        end
+    local target = CONFIG.SecretOnly and "Secret" or raritySetString()
+    if (now - hopSessionStart) < CONFIG.HopMinStay then return end
+    -- Roam first, hop second: only a COMPLETED route with nothing qualifying
+    -- found earns a hop, and only while that result is still fresh.
+    if not afk.sweepDoneAt then return end
+    if (now - afk.sweepDoneAt) > CONFIG.HopSweepFresh then
+        -- stale evidence: force a fresh pass rather than hopping on old news
+        afk.sweepDoneAt = nil
+        afk.routeCursor = 0
+        return
     end
-    if not sweepDone then return end
     local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
     if not root then return end
     if pickAfkTarget(root) ~= nil then return end
     if wildHuntIncoming() then return end -- Wild Hunt imminent/active: stay for it
-    saveEspConfig()
-    print("[SunlitESP] Auto-hop: full sweep found none of your selected rarities here - fresh server (autoexec resumes AFK on join)")
-    local TS = game:GetService("TeleportService")
-    local ok, err = pcall(function() return TS:Teleport(game.PlaceId, player) end)
-    if not ok then
-        print("[SunlitESP] Auto-hop teleport failed (" .. tostring(err) .. ") - retry in 60s")
+    if not hopServer("full sweep, no " .. tostring(target) .. " here") then
         nextHopAt = now + 60
-    else
-        nextHopAt = now + 300
     end
 end
 
@@ -1791,6 +1984,78 @@ local function toggleGuiWindow()
     return guiVisible
 end
 
+-- ============ SECRET PROFILE ============ --
+-- One switch for the only thing that matters here: Secret horses, a lot of
+-- them. Ticks Secret everywhere (ESP, hunt, explore floor), forces roaming on
+-- so the map actually gets walked, and forces hopping on so a dry server is
+-- left instead of farmed. The previous selection is kept so it can be undone.
+local savedProfile = nil
+
+local function applySecretProfile(on)
+    if on then
+        if not savedProfile then
+            savedProfile = {
+                Rarities = CONFIG.Rarities,
+                AfkHuntRarities = CONFIG.AfkHuntRarities,
+                AfkExploreMinRarities = CONFIG.AfkExploreMinRarities,
+                AfkExplore = CONFIG.AfkExplore,
+                AutoHopEnabled = CONFIG.AutoHopEnabled,
+            }
+        end
+        CONFIG.Rarities = {Secret = true}
+        CONFIG.AfkHuntRarities = {Secret = true}
+        CONFIG.AfkExploreMinRarities = {Secret = true}
+        CONFIG.AfkTargetMode = "highest"
+        CONFIG.AfkExplore = true
+        CONFIG.AutoHopEnabled = true
+        CONFIG.SecretOnly = true
+    else
+        CONFIG.SecretOnly = false
+        if savedProfile then
+            CONFIG.Rarities = savedProfile.Rarities or CONFIG.Rarities
+            CONFIG.AfkHuntRarities = savedProfile.AfkHuntRarities or {}
+            CONFIG.AfkExploreMinRarities = savedProfile.AfkExploreMinRarities or {}
+            CONFIG.AfkExplore = savedProfile.AfkExplore
+            CONFIG.AutoHopEnabled = savedProfile.AutoHopEnabled
+            savedProfile = nil
+        end
+    end
+    route = nil
+    afk.targetEntry = nil
+    afk.routeCursor = 0
+    afk.sweepDoneAt = nil
+    saveEspConfig()
+    rescan(false)
+    -- the dropdowns are only pointers at CONFIG; re-point them at what changed
+    local function reSelect(dropdown, set)
+        if not dropdown then return end
+        local list = {}
+        for _, id in ipairs(RARITY_ORDER) do
+            if set and set[id] then list[#list + 1] = id end
+        end
+        pcall(function() dropdown:Select(list) end)
+    end
+    reSelect(rarityDropdown, CONFIG.Rarities)
+    reSelect(huntDropdown, CONFIG.AfkHuntRarities)
+    reSelect(exploreDropdown, CONFIG.AfkExploreMinRarities)
+    print(string.format("[SunlitESP] secret profile %s - hunt=%s roam=%s hop=%s",
+        on and "ON" or "OFF", huntSetString(),
+        tostring(CONFIG.AfkExplore), tostring(CONFIG.AutoHopEnabled)))
+    return true
+end
+
+local function setRouteMode(mode)
+    if mode ~= "x" and mode ~= "sweep" then return false end
+    CONFIG.RouteMode = mode
+    route = nil
+    afkZones = nil
+    afk.routeCursor = 0
+    afk.sweepDoneAt = nil
+    saveEspConfig()
+    print("[SunlitESP] route mode " .. mode .. " (next stop rebuilds the path)")
+    return true
+end
+
 -- ============ SHUTDOWN / API ============ --
 -- Forward declaration: the booster lives further down (it has to, it is
 -- defined next to its apply path), but shutdown needs to call it. Without
@@ -1915,6 +2180,16 @@ local API = {
         print("[SunlitESP] AFK explore min rarities: " .. exploreMinString())
         return true
     end,
+    secretFarm = function(on) return applySecretProfile(on ~= false) end,
+    setRouteMode = function(mode) return setRouteMode(mode) end,
+    hopNow = function() return hopServer("manual hop") end,
+    routeInfo = function()
+        local idxs = buildRoute()
+        return string.format("mode=%s fill=%s stops=%d cursor=%d swept=%s",
+            tostring(CONFIG.RouteMode), tostring(CONFIG.RouteFill),
+            idxs and #idxs or 0, afk.routeCursor or 0,
+            tostring(afk.sweepDoneAt ~= nil))
+    end,
     setHuntRarity = function(id)
         if id == "Any" then return getgenv().SunlitESP.setHuntRarities({}) end
         if not FALLBACK_INDEX[id] then return false end
@@ -1999,7 +2274,7 @@ local function buildGui()
     -- WindUI fires the multi callback with an empty selection during creation;
     -- suppress it until the initial Select sync below has run
     local suppressRarityInit = true
-    local rarityDropdown = tab:Dropdown({
+    rarityDropdown = tab:Dropdown({
         Title = "Rarities Shown",
         Desc = "Only the ticked rarities get ESP, tracers and AutoTP",
         Values = {"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Divine", "Secret", "Luminous", "Event", "Exclusive", "Developer"},
@@ -2121,7 +2396,7 @@ local function buildGui()
     })
 
     local suppressHuntInit = true
-    local huntDropdown = afkTab:Dropdown({
+    huntDropdown = afkTab:Dropdown({
         Title = "Hunt Rarities",
         Desc = "Exact tiers AFK farms (tick none = Any, follow target mode above)",
         Values = {"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Divine", "Secret", "Luminous", "Event", "Exclusive", "Developer"},
@@ -2187,8 +2462,39 @@ local function buildGui()
     })
 
     afkTab:Toggle({
+        Title = "Secret Farm",
+        Desc = "Secret horses only: ticks Secret everywhere, forces roam + server hop on",
+        Value = CONFIG.SecretOnly,
+        Callback = function(state)
+            applySecretProfile(state)
+        end,
+    })
+
+    afkTab:Dropdown({
+        Title = "Roam Route",
+        Desc = "X = corner diagonals + double bottom pass; Sweep = serpentine over every marker",
+        Values = {"X pattern", "Full sweep"},
+        Value = CONFIG.RouteMode == "sweep" and "Full sweep" or "X pattern",
+        Callback = function(selected)
+            setRouteMode(selected == "Full sweep" and "sweep" or "x")
+        end,
+    })
+
+    afkTab:Toggle({
+        Title = "Route Fill",
+        Desc = "After the X arms, serpentine the wedges the cross never touched",
+        Value = CONFIG.RouteFill,
+        Callback = function(state)
+            CONFIG.RouteFill = state
+            route = nil
+            afk.routeCursor = 0
+            saveEspConfig()
+        end,
+    })
+
+    afkTab:Toggle({
         Title = "Explore Map (AFK)",
-        Desc = "When no qualifying horse is loaded, visits zones so they render and get scanned",
+        Desc = "When no qualifying horse is loaded, walk the route so zones render and get scanned",
         Value = CONFIG.AfkExplore,
         Callback = function(state)
             CONFIG.AfkExplore = state
@@ -2198,7 +2504,7 @@ local function buildGui()
     })
 
     local suppressExploreInit = true
-    local exploreDropdown = afkTab:Dropdown({
+    exploreDropdown = afkTab:Dropdown({
         Title = "Explore Min Rarities",
         Desc = "In Highest mode, keep exploring until any ticked tier is around (none ticked = any)",
         Values = {"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Divine", "Secret", "Luminous", "Event", "Exclusive", "Developer"},
