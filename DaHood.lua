@@ -1,7 +1,6 @@
--- Da Hood: aimlock (camera lock) + silent aim (hit redirect) + ESP + fake macro
--- movement + animation packs + shop wishlist buyer.
--- Slim build, WindUI GUI. Toggle GUI: RightShift. Aimlock: hold Right Mouse.
--- Shop: press B at a counter.
+-- Da Hood: silent aim (hit redirect, every pellet converges) + auto reload +
+-- ESP + fake macro movement + animation packs + shop wishlist buyer.
+-- Slim build, WindUI GUI. Toggle GUI: RightShift. Shop: press B at a counter.
 -- Console: getgenv().DaHood.stats() / .buy() / .setSilent(true) / .shutdown()
 
 -- Da Hood family places (orig + customs/modded variants). Unknown place
@@ -25,38 +24,36 @@ local HS = game:GetService("HttpService")
 local LP = Players.LocalPlayer
 
 local CONFIG = {
-    -- Aimlock (camera lock). Hold --AimlockBind to swing the camera onto the
-    -- player nearest your cursor. A camera lock aims by turning your view:
-    -- Mouse.Hit is a ray from the camera through the cursor, so the gun follows.
-    AimlockEnabled = true,
-    AimlockBind = "RightMouse",
-    AimlockPart = "HumanoidRootPart",
-    AimlockSmoothness = 0.60,   -- 1 = snap, lower = smoother swing
-    AimlockPrediction = 0.085,  -- velocity * prediction
-    AimlockWallCheck = true,    -- skip targets with geometry in the way
-    AimlockRange = 400,         -- studs, 0 = unlimited
-    AimlockShowCircle = true,   -- faint ring marking the lock area
-
     -- Silent aim (hit redirect). No camera movement: GunHandler.shoot takes the
-    -- aim point as an argument, so the module is wrapped and the bullet is told
-    -- to land on the target. The gun's own Range and wall raycast still apply.
-    SilentAim = false,
+    -- aim point as an argument, so the module is wrapped and every pellet of a
+    -- shot is told to land on the same point on the target. A shotgun blast
+    -- that normally spreads over four studs converges on one torso.
+    SilentAim = true,
     SilentPart = "UpperTorso",
-    SilentFov = 300,            -- px radius around the cursor
+    SilentPriority = "Distance", -- Cursor | Distance | Health
+    SilentFov = 300,            -- px radius around the cursor (Cursor mode)
     SilentPrediction = 0.09,    -- velocity * prediction
-    SilentWallCheck = true,
-    SilentRange = 400,          -- studs, 0 = unlimited
+    SilentWallCheck = false,    -- only pick targets with line of sight
+    SilentThroughWalls = true,  -- hand the module a Hit directly: skips raycast + Range
+    SilentRange = 300,          -- studs, 0 = unlimited
     SilentShowCircle = true,
 
-    -- Shop: stands at the counter and buys the wishlist with real mouse
-    -- clicks. Da Hood's shop is a server-side ClickDetector, so the click has
-    -- to come from real input; the item also has to be within 9 studs.
+    -- Auto reload: the game's own AutoReload script calls
+    -- MainEvent:FireServer("Reload", tool) when a magazine empties; same call,
+    -- same gate, so the server treats it as a normal reload.
+    AutoReload = true,
+    AutoReloadCooldown = 0.75,  -- the game's own client uses 0.75s
+
+    -- Shop: stands at the counter and buys the wishlist. The shelf is a
+    -- server-side ClickDetector, so the click has to reach the engine: real
+    -- cursor input first, fireclickdetector as a fallback.
     BuyEnabled = false,
     BuyKey = "B",
     BuyList = "Medium Armor,Shotgun Ammo,Hamburger,Taco",
     BuyMaxPrice = 5000,         -- never buy an item priced above this
-    BuyRange = 8,               -- studs; the detector allows 9
+    BuyRange = 9,               -- studs; the detector allows 9
     BuyDelay = 0.28,            -- seconds between clicks
+    BuyAuto = false,            -- re-buy whenever a wishlist shelf is in range
 
     -- ESP
     EspEnabled = true,
@@ -79,7 +76,20 @@ local CONFIG = {
     CurrentPack = "Default",   -- pack name or "Default"
 }
 
-local ConfigPath = "DaHood/Config.json"
+-- Config lives under our own name: DaHood/Config.json is shared by every
+-- "Da Hood" script on this machine (a foreign killaura/silent-aim build writes
+-- the same path and overwrites our keys). Only harmless UI prefs are carried
+-- over from that file the first time.
+local ConfigPath = "DaHood/Ollie.json"
+local LegacyConfigPath = "DaHood/Config.json"
+local KEEP_FROM_LEGACY = {
+    EspEnabled = true, EspBoxes = true, EspNames = true, EspHealth = true,
+    EspDistance = true, EspTool = true, EspTracers = true, EspChams = true,
+    EspMaxDist = true, BuyEnabled = true, BuyKey = true, BuyList = true,
+    BuyMaxPrice = true, BuyDelay = true, BuyAuto = true,
+    MacroSpeedEnabled = true, MacroBind = true, MacroSpeedValue = true,
+    CurrentPack = true,
+}
 local function saveConfig()
     if not writefile then return end
     pcall(function()
@@ -87,23 +97,40 @@ local function saveConfig()
         writefile(ConfigPath, HS:JSONEncode(CONFIG))
     end)
 end
--- v2 replaced silent aim with aimlock; old configs carry Silent* keys and an
--- E keybind that would silently override the new Right Click default.
-local CONFIG_VERSION = 2
+-- v4 dropped the camera-lock aimlock and moved silent aim to priority target
+-- picking. Old configs carry Aimlock* and a stale buy range (8 -> 9).
+local CONFIG_VERSION = 4
 local OBSOLETE_KEYS = {
-    "SilentAim", "SilentPart", "SilentFov", "SilentPrediction",
-    "SilentHitChance", "SilentWallCheck", "TargetRange", "TeamCheck",
+    "SilentHitChance", "TargetRange", "TeamCheck",
+    "AimlockEnabled", "AimlockBind", "AimlockPart", "AimlockSmoothness",
+    "AimlockPrediction", "AimlockWallCheck", "AimlockRange", "AimlockShowCircle",
+    "AutoReloadDelay",
 }
 local function loadConfig()
-    if isfile and isfile(ConfigPath) then
-        local ok, data = pcall(function() return HS:JSONDecode(readfile(ConfigPath)) end)
-        if ok and type(data) == "table" then
-            if (tonumber(data.ConfigVersion) or 1) < CONFIG_VERSION then
-                for _, k in ipairs(OBSOLETE_KEYS) do data[k] = nil end
-                data.AimlockBind = "RightMouse"
-                data.AimlockEnabled = true
+    local function readTable(path)
+        if isfile and isfile(path) then
+            local ok, data = pcall(function() return HS:JSONDecode(readfile(path)) end)
+            if ok and type(data) == "table" then return data end
+        end
+        return nil
+    end
+    local own = readTable(ConfigPath)
+    if own then
+        local version = tonumber(own.ConfigVersion) or 1
+        if version < CONFIG_VERSION then
+            for _, k in ipairs(OBSOLETE_KEYS) do own[k] = nil end
+        end
+        -- Only keys this build declares; a foreign script's KillAura/Fly/Noclip
+        -- leftovers must never leak into CONFIG.
+        for k, v in pairs(own) do
+            if CONFIG[k] ~= nil then CONFIG[k] = v end
+        end
+    else
+        local legacy = readTable(LegacyConfigPath)
+        if legacy then
+            for k in pairs(KEEP_FROM_LEGACY) do
+                if legacy[k] ~= nil and CONFIG[k] ~= nil then CONFIG[k] = legacy[k] end
             end
-            for k, v in pairs(data) do CONFIG[k] = v end
         end
     end
     CONFIG.ConfigVersion = CONFIG_VERSION
@@ -146,94 +173,51 @@ local function aliveCharPart(plr, partName)
     return c:FindFirstChild(partName)
 end
 
--- ============ AIMLOCK (camera lock) ============
--- Hold the bind and the real camera swings onto the player nearest the cursor.
--- A camera lock aims by turning the view: Mouse.Hit is a ray from the camera
--- through the cursor, so whatever the camera looks at is what the gun reads.
-local aimlockHeld = false
-local aimlockTarget = nil
-local aimlockLastScan = 0
-
-local BIND_MOUSE = {
-    RightMouse = Enum.UserInputType.MouseButton2,
-    LeftMouse = Enum.UserInputType.MouseButton1,
-    MiddleMouse = Enum.UserInputType.MouseButton3,
-}
-local BINDS = {"RightMouse", "LeftMouse", "MiddleMouse", "E", "Q", "F", "R", "V", "C", "LeftAlt", "LeftShift"}
-local BIND_LABEL = {
-    RightMouse = "Right Click", LeftMouse = "Left Click", MiddleMouse = "Middle Click",
-}
-for _, n in ipairs({"E", "Q", "F", "R", "V", "C", "LeftAlt", "LeftShift"}) do BIND_LABEL[n] = n end
-
--- The bind is either a mouse button or a key; match whichever the input is.
-local function bindHit(input)
-    local want = CONFIG.AimlockBind
-    local mouse = BIND_MOUSE[want]
-    if mouse then return input.UserInputType == mouse end
-    local ok, kc = pcall(function() return Enum.KeyCode[want] end)
-    return ok and input.KeyCode == kc
-end
-
--- Nearest player to the cursor, measured in screen space. Behind-camera and
--- (optionally) wall-blocked players are skipped.
-local function computeAimlockTarget()
-    local myRoot = rootOf(LP)
-    local camera = workspace.CurrentCamera
-    if not myRoot or not camera then return nil end
-    local mousePos = UIS:GetMouseLocation()
-    local maxRange = (CONFIG.AimlockRange and CONFIG.AimlockRange > 0) and CONFIG.AimlockRange or math.huge
-    local best, bestScreen = nil, math.huge
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LP and not isKO(plr) then
-            local part = aliveCharPart(plr, CONFIG.AimlockPart) or aliveCharPart(plr, "HumanoidRootPart")
-            if part then
-                local dist3d = (part.Position - myRoot.Position).Magnitude
-                if dist3d <= maxRange then
-                    local okV, sp = pcall(function() return camera:WorldToViewportPoint(part.Position) end)
-                    if okV and sp and sp.Z > 0 then
-                        local screenDist = (Vector2.new(sp.X, sp.Y) - mousePos).Magnitude
-                        if screenDist < bestScreen then
-                            if not CONFIG.AimlockWallCheck
-                                or #camera:GetPartsObscuringTarget(
-                                    {camera.CFrame.Position, part.Position},
-                                    {LP.Character, plr.Character}) == 0 then
-                                bestScreen = screenDist
-                                best = {player = plr, part = part, screen = screenDist, studs = dist3d}
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
-    return best
-end
-
--- Same screen-space pick, but for the hit redirect: FOV is a pixel radius
--- around the cursor and there is no camera movement at all.
-local function selectOnScreen(partName, fovPx, maxRange, needLOS)
+-- ============ SILENT AIM (hit redirect) ============
+-- Ground truth, from ReplicatedStorage.Modules.GunHandler: shoot() takes an
+-- AimPosition, raycasts from the muzzle towards it inside the gun's Range,
+-- and returns (Position, Instance, Normal), which GunClient puts on the wire
+-- as MainEvent:FireServer("ShootGun", Handle, Muzzle, pos, inst, normal, ...).
+-- The client decides the hit point, so wrapping shoot and handing it the
+-- target's position is a real hit redirect - no camera, no Mouse hook.
+-- Shotguns call shoot() once per pellet with a spread offset added to the
+-- aim direction; overwriting AimPosition drops that offset, so every pellet
+-- of a blast converges on one point. Priority decides whose point it is:
+--   Cursor   - nearest to the mouse inside SilentFov pixels
+--   Distance - nearest in studs, FOV ignored (the OP mode)
+--   Health   - lowest health, FOV ignored
+local function selectTarget(partName, mode, fovPx, maxRange, needLOS)
     local myRoot = rootOf(LP)
     local camera = workspace.CurrentCamera
     if not myRoot or not camera then return nil end
     local mousePos = UIS:GetMouseLocation()
     local cap = (maxRange and maxRange > 0) and maxRange or math.huge
-    local best, bestScreen = nil, math.huge
+    local best, bestScore = nil, math.huge
     for _, plr in ipairs(Players:GetPlayers()) do
         if isEnemy(plr) and not isKO(plr) then
+            local char = plr.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
             local part = aliveCharPart(plr, partName) or aliveCharPart(plr, "HumanoidRootPart")
-            if part then
+            if part and hum then
                 local dist3d = (part.Position - myRoot.Position).Magnitude
                 if dist3d <= cap then
-                    local okV, sp = pcall(function() return camera:WorldToViewportPoint(part.Position) end)
-                    if okV and sp and sp.Z > 0 then
-                        local screenDist = (Vector2.new(sp.X, sp.Y) - mousePos).Magnitude
-                        if screenDist <= fovPx and screenDist < bestScreen then
-                            if not needLOS or #camera:GetPartsObscuringTarget(
-                                {camera.CFrame.Position, part.Position},
-                                {LP.Character, plr.Character}) == 0 then
-                                bestScreen = screenDist
-                                best = {player = plr, part = part, screen = screenDist, studs = dist3d}
-                            end
+                    local score = nil
+                    if mode == "Health" then
+                        score = hum.Health
+                    elseif mode == "Distance" then
+                        score = dist3d
+                    else
+                        local okV, sp = pcall(function() return camera:WorldToViewportPoint(part.Position) end)
+                        if okV and sp and sp.Z > 0 then
+                            local screenDist = (Vector2.new(sp.X, sp.Y) - mousePos).Magnitude
+                            if screenDist <= fovPx then score = screenDist end
+                        end
+                    end
+                    if score and score < bestScore then
+                        if not needLOS or #camera:GetPartsObscuringTarget(
+                            {camera.CFrame.Position, part.Position}, {LP.Character, char}) == 0 then
+                            bestScore = score
+                            best = {player = plr, part = part, screen = score, studs = dist3d}
                         end
                     end
                 end
@@ -242,20 +226,18 @@ local function selectOnScreen(partName, fovPx, maxRange, needLOS)
     end
     return best
 end
-
--- ============ SILENT AIM (hit redirect) ============
--- Ground truth, from ReplicatedStorage.Modules.GunHandler: shoot() takes an
--- AimPosition, raycasts from the muzzle towards it inside the gun's Range,
--- and returns (Position, Instance, Normal), which GunClient then puts on the
--- wire as MainEvent:FireServer("ShootGun", Handle, Muzzle, pos, inst, normal, ...).
--- The client decides the hit point, so wrapping shoot and handing it the
--- target's position is a real hit redirect - no camera, no Mouse hook. A wall
--- still stops the raycast, so line of sight stays honest.
 local GunHandler = nil
 local gunShootOriginal = nil
 local gunShootHook = nil
 local silentTarget = nil
 local silentLastScan = 0
+-- Last redirect the hook actually exercised: what it aimed at and what the
+-- gun's own raycast answered. Proves the path without watching the network.
+local silentLastHit = nil
+
+local function aimPointOf(part)
+    return part.Position + (part.AssemblyLinearVelocity * (tonumber(CONFIG.SilentPrediction) or 0))
+end
 
 local function refreshSilentTarget()
     if not (CONFIG.SilentAim and Runtime.alive) then
@@ -263,14 +245,38 @@ local function refreshSilentTarget()
         return nil
     end
     local now = os.clock()
-    if now - silentLastScan >= 0.10 then
+    if now - silentLastScan >= 0.05 then
         silentLastScan = now
-        silentTarget = selectOnScreen(CONFIG.SilentPart, CONFIG.SilentFov,
-            CONFIG.SilentRange, CONFIG.SilentWallCheck)
+        silentTarget = selectTarget(CONFIG.SilentPart, CONFIG.SilentPriority,
+            CONFIG.SilentFov, CONFIG.SilentRange, CONFIG.SilentWallCheck)
     end
     local t = silentTarget
-    if t and (not t.part or not t.part.Parent) then silentTarget = nil return nil end
+    if t then
+        local char = t.player and t.player.Character
+        if not t.part or not t.part.Parent or not char or not t.part:IsDescendantOf(char) then
+            silentTarget = nil
+            return nil
+        end
+    end
     return silentTarget
+end
+
+-- One shot, one body. Shotguns call shoot() once per pellet in the same
+-- instant; re-picking per pellet would spread the blast across whoever is
+-- nearest at that microsecond. The pick is pinned for 0.35s or until the
+-- target dies, so every pellet of a blast lands on the same player.
+local lockedTarget, lockedAt = nil, 0
+local function targetForShot()
+    local now = os.clock()
+    local lt = lockedTarget
+    if lt and now - lockedAt < 0.35 then
+        local char = lt.player and lt.player.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if lt.part and lt.part.Parent and hum and hum.Health > 0 then return lt end
+    end
+    local t = refreshSilentTarget()
+    if t then lockedTarget, lockedAt = t, now end
+    return t
 end
 
 local function installShootHook()
@@ -283,36 +289,39 @@ local function installShootHook()
     -- the wrapper.
     gunShootOriginal = mod.shoot
     gunShootHook = function(args)
-        local t = refreshSilentTarget()
+        local t = targetForShot()
         if not t or not gunShootOriginal then return gunShootOriginal(args) end
         local copy = {}
         for k, v in pairs(args) do copy[k] = v end
-        copy.AimPosition = t.part.Position
-            + (t.part.AssemblyLinearVelocity * (tonumber(CONFIG.SilentPrediction) or 0))
-        copy.Hit = nil
-        copy.Normal = nil
+        local aim = aimPointOf(t.part)
+        copy.AimPosition = aim
+        if CONFIG.SilentThroughWalls then
+            -- A Hit makes shoot() skip its raycast: Position = AimPosition,
+            -- Instance = Hit. No geometry, no Range cap, every pellet lands.
+            local dir = aim - (copy.ForcedOrigin or aim)
+            copy.Hit = t.part
+            copy.Normal = dir.Magnitude > 1e-4 and dir.Unit or Vector3.new(0, 1, 0)
+        else
+            copy.Hit = nil
+            copy.Normal = nil
+        end
         local packed = table.pack(pcall(gunShootOriginal, copy))
-        if packed[1] then return table.unpack(packed, 2, packed.n) end
+        if packed[1] then
+            silentLastHit = {
+                target = t.player.Name,
+                aimAt = aim,
+                pos = packed[2],
+                inst = packed[3],
+                at = os.clock(),
+            }
+            return table.unpack(packed, 2, packed.n)
+        end
         -- The engine refused the redirect: shoot where the player aimed.
         return gunShootOriginal(args)
     end
     mod.shoot = gunShootHook
     return true
 end
-
-trackConn(UIS.InputBegan:Connect(function(input, gp)
-    if gp then return end
-    if bindHit(input) then
-        aimlockHeld = true
-        aimlockTarget = nil          -- fresh acquisition on every press
-    end
-end))
-trackConn(UIS.InputEnded:Connect(function(input)
-    if bindHit(input) then
-        aimlockHeld = false
-        aimlockTarget = nil
-    end
-end))
 
 -- ============ FAKE MACRO (velocity hold) ============
 local keysDown = {}
@@ -347,12 +356,48 @@ trackConn(RunService.RenderStepped:Connect(function()
     pcall(function() root.AssemblyLinearVelocity = cur:Lerp(goal, 0.5) end)
 end))
 
+-- ============ AUTO RELOAD ============
+-- The game ships its own AutoReload LocalScript: when a magazine hits 0 it
+-- calls MainEvent:FireServer("Reload", tool), throttled to 0.75s and gated on
+-- BodyEffects.Reload being false. Same call, same gate, so the server sees a
+-- normal reload - no invented remote, nothing to reject.
+local lastReloadAt = 0
+local function reloadTool(tool)
+    local now = os.clock()
+    if now - lastReloadAt < (tonumber(CONFIG.AutoReloadCooldown) or 0.75) then return false end
+    local char = LP.Character
+    local be = char and char:FindFirstChild("BodyEffects")
+    local busy = be and be:FindFirstChild("Reload")
+    if busy and busy.Value == true then return false end
+    local mainEvent = game:GetService("ReplicatedStorage"):FindFirstChild("MainEvent")
+    if not mainEvent then return false end
+    lastReloadAt = now
+    pcall(function() mainEvent:FireServer("Reload", tool) end)
+    return true
+end
+
+spawnTask(function()
+    while Runtime.alive do
+        if CONFIG.AutoReload then
+            local char = LP.Character
+            local tool = char and char:FindFirstChildWhichIsA("Tool")
+            local ammo = tool and tool:FindFirstChild("Ammo")
+            if ammo and tonumber(ammo.Value) == 0 then
+                if reloadTool(tool) then
+                    print("[DaHood] auto reload: " .. tostring(tool.Name))
+                end
+            end
+        end
+        task.wait(0.1)
+    end
+end)
+
 -- ============ SHOP (auto buy) ============
 -- Da Hood's shelves are server-side ClickDetectors inside Workspace.Ignored.Shop,
--- named "[Item] - $price" or "20 [Ammo] - $price". fireclickdetector does not
--- reach the server here, so the purchase goes out as a real cursor move plus a
--- real left click, which is why the item has to be inside the 9-stud activation
--- range and on screen. Nothing is teleported.
+-- named "[Item] - $price" or "20 [Ammo] - $price". The click has to reach the
+-- engine, so it goes out as real cursor input (native, window must be focused);
+-- if the money does not move, fireclickdetector is tried as a fallback. The item
+-- also has to be inside the 9-stud activation range. Nothing is teleported.
 local BUY_KEY_FALLBACK = "B"
 local function parseShopName(name)
     local item, price = name:match("^(.-)%s*%-%s*%$(%d+)$")
@@ -377,23 +422,72 @@ local function anchorOf(model)
     return nil
 end
 
--- One real click on a shop item. Needs the Roblox window focused: the executor's
--- mouse move and click are native OS input.
-local function clickShopItem(anchor)
-    local camera = workspace.CurrentCamera
-    if not camera or not anchor then return false end
-    local ok, sp = pcall(function() return camera:WorldToViewportPoint(anchor.Position) end)
-    if not ok or not sp or sp.Z <= 0 then return false end
-    local vp = camera.ViewportSize
-    if sp.X < 0 or sp.Y < 0 or sp.X > vp.X or sp.Y > vp.Y then return false end
-    if not mousemoveabs or not mouse1click then return false end
-    pcall(function() mousemoveabs(sp.X, sp.Y) end)
-    task.wait(0.04)
-    pcall(function() mouse1click() end)
-    return true
+local function cashValue()
+    local df = LP:FindFirstChild("DataFolder")
+    local cur = df and (df:FindFirstChild("Currency") or df:FindFirstChild("Cash") or df:FindFirstChild("Money"))
+    return cur and tonumber(cur.Value) or nil
 end
 
-local BuyStats = {last = "never run", clicks = 0}
+local function atShop()
+    local char = LP.Character
+    local be = char and char:FindFirstChild("BodyEffects")
+    local flag = be and be:FindFirstChild("Shop")
+    return flag ~= nil and flag.Value == true
+end
+
+local function screenPosOf(part)
+    local camera = workspace.CurrentCamera
+    if not camera or not part then return nil end
+    local ok, sp = pcall(function() return camera:WorldToViewportPoint(part.Position) end)
+    if not ok or not sp or sp.Z <= 0 then return nil end
+    local vp = camera.ViewportSize
+    if sp.X < 0 or sp.Y < 0 or sp.X >= vp.X or sp.Y >= vp.Y then return nil end
+    return Vector2.new(sp.X, sp.Y)
+end
+
+-- Absolute mouse moves assume the window client area and the viewport share an
+-- origin and a scale; they usually do not (topbar inset, DPI). Move, read where
+-- the in-game cursor actually landed, then correct against that error.
+local function moveCursorTo(target)
+    if not mousemoveabs then return false end
+    local delta = target - UIS:GetMouseLocation()
+    if mousemoverel then
+        pcall(function() mousemoverel(delta.X, delta.Y) end)
+        task.wait(0.03)
+    end
+    for _ = 1, 2 do
+        local now = UIS:GetMouseLocation()
+        local err = target - now
+        if err.Magnitude <= 2 then return true end
+        pcall(function() mousemoveabs(now.X + err.X, now.Y + err.Y) end)
+        task.wait(0.03)
+    end
+    local final = UIS:GetMouseLocation()
+    return (final - target).Magnitude <= 6
+end
+
+local BuyStats = {last = "never run", clicks = 0, bought = 0}
+
+-- Returns true when the cash value moved, i.e. the server accepted a purchase.
+local function purchaseAt(item, anchor)
+    local before = cashValue()
+    local sp = screenPosOf(anchor)
+    if sp then
+        moveCursorTo(sp)
+        if mouse1click then pcall(mouse1click) end
+        task.wait(0.45)
+        local now = cashValue()
+        if before and now and now ~= before then return true end
+    end
+    local cd = item:FindFirstChildOfClass("ClickDetector")
+    if cd and fireclickdetector then
+        local ok = pcall(fireclickdetector, cd)
+        task.wait(0.45)
+        local now = cashValue()
+        if ok and before and now and now ~= before then return true end
+    end
+    return false
+end
 
 local function buyOnce()
     local shop = shopRoot()
@@ -407,9 +501,12 @@ local function buyOnce()
     end
     if #tokens == 0 then BuyStats.last = "buy list is empty" return 0 end
     local maxPrice = tonumber(CONFIG.BuyMaxPrice) or 0
-    local range = tonumber(CONFIG.BuyRange) or 8
+    local range = tonumber(CONFIG.BuyRange) or 9
     local delay = tonumber(CONFIG.BuyDelay) or 0.28
-    local clicked, offscreen, far = 0, 0, 0
+
+    -- Wanted shelves inside the activation range, nearest first so the click
+    -- order matches what is actually on screen in front of the player.
+    local picks, far = {}, 0
     for _, item in ipairs(shop:GetChildren()) do
         local name, price = parseShopName(item.Name)
         local anchor = anchorOf(item)
@@ -419,21 +516,38 @@ local function buyOnce()
             for _, tok in ipairs(tokens) do
                 if lower:find(tok, 1, true) then wanted = true break end
             end
-            if wanted and Runtime.alive then
-                if (anchor.Position - myRoot.Position).Magnitude > range then
+            if wanted then
+                local dist = (anchor.Position - myRoot.Position).Magnitude
+                if dist > range then
                     far = far + 1
-                elseif clickShopItem(anchor) then
-                    clicked = clicked + 1
-                    task.wait(delay)
                 else
-                    offscreen = offscreen + 1
+                    picks[#picks + 1] = {item = item, anchor = anchor, dist = dist, name = name}
                 end
             end
         end
     end
-    BuyStats.clicks = BuyStats.clicks + clicked
-    BuyStats.last = string.format("clicked=%d offscreen=%d outOfRange=%d", clicked, offscreen, far)
-    return clicked, BuyStats.last
+    table.sort(picks, function(a, b) return a.dist < b.dist end)
+
+    local before = cashValue()
+    local bought, tried = 0, 0
+    for _, p in ipairs(picks) do
+        if not Runtime.alive then break end
+        tried = tried + 1
+        if purchaseAt(p.item, p.anchor) then
+            bought = bought + 1
+            BuyStats.bought = BuyStats.bought + 1
+            task.wait(delay)
+        end
+    end
+    local after = cashValue()
+    local money = (before and after) and string.format(" $%d->$%d", before, after) or ""
+    BuyStats.clicks = BuyStats.clicks + tried
+    if #picks == 0 then
+        BuyStats.last = string.format("nothing in range (outOfRange=%d, shop=%s)", far, tostring(atShop()))
+    else
+        BuyStats.last = string.format("bought=%d tried=%d outOfRange=%d%s", bought, tried, far, money)
+    end
+    return bought, BuyStats.last
 end
 
 local function buyKeyHit(input)
@@ -445,8 +559,23 @@ end
 trackConn(UIS.InputBegan:Connect(function(input, gp)
     if gp or input.UserInputType ~= Enum.UserInputType.Keyboard then return end
     if not CONFIG.BuyEnabled or not Runtime.alive then return end
-    if buyKeyHit(input) then spawnTask(function() buyOnce() end) end
+    if buyKeyHit(input) then spawnTask(function()
+        local n, msg = buyOnce()
+        print("[DaHood] buy: " .. tostring(msg))
+    end) end
 end))
+
+-- BuyAuto: at a counter, keep buying whatever on the wishlist is in range.
+-- Two-second cycle: a purchase round already spends about a second clicking.
+spawnTask(function()
+    while Runtime.alive do
+        if CONFIG.BuyEnabled and CONFIG.BuyAuto and atShop() then
+            local n, msg = buyOnce()
+            if n == 0 then task.wait(1.5) end
+        end
+        task.wait(0.5)
+    end
+end)
 
 -- Keep the hit-redirect hook installed. require caches the module table, but a
 -- respawn or a game update can hand a fresh table out; re-checking is one
@@ -488,62 +617,18 @@ local function removeEsp(plr)
         espSets[plr] = nil
     end
 end
--- Crosshair dot drawn while aimlock is held: marks the point the lock measures
--- from, so it is obvious which player will be picked.
-local crosshair = nil
+-- Silent-aim ring: green while a target is held, red while the picker is empty.
 local silentRing = nil
 if Drawing and Drawing.new then
-    local ok, dot = pcall(function() return Drawing.new("Circle") end)
-    if ok and dot then crosshair = dot end
-    local ok2, ring = pcall(function() return Drawing.new("Circle") end)
-    if ok2 and ring then silentRing = ring end
+    local ok, ring = pcall(function() return Drawing.new("Circle") end)
+    if ok and ring then silentRing = ring end
 end
 
 trackConn(RunService.RenderStepped:Connect(function()
-    -- Aimlock: acquire once on press, keep the camera Lerping onto the part.
-    -- Reacquisition is throttled: the scan is 30 players plus an occlusion
-    -- raycast each, which is too much to run at frame rate.
-    local aiming = CONFIG.AimlockEnabled and aimlockHeld and Runtime.alive
-    if aiming then
-        local now = os.clock()
-        if not aimlockTarget or not aimlockTarget.part or not aimlockTarget.part.Parent then
-            if now - (aimlockLastScan or 0) >= 0.20 then
-                aimlockLastScan = now
-                aimlockTarget = computeAimlockTarget()
-            end
-        else
-            local tgtChar = aimlockTarget.player and aimlockTarget.player.Character
-            local hum = tgtChar and tgtChar:FindFirstChildOfClass("Humanoid")
-            local state = hum and hum:GetState()
-            local degraded = (not tgtChar) or (not hum) or hum.Health <= 0
-                or isKO(aimlockTarget.player)
-                or state == Enum.HumanoidStateType.Dead
-                or state == Enum.HumanoidStateType.Physics
-            if degraded then aimlockTarget = nil end
-        end
-        local camera = workspace.CurrentCamera
-        local t = aimlockTarget
-        if camera and t and t.part and t.part.Parent then
-            local aimAt = t.part.Position + (t.part.AssemblyLinearVelocity * CONFIG.AimlockPrediction)
-            local want = CFrame.lookAt(camera.CFrame.Position, aimAt)
-            -- A smoothness of 1 must be a hard snap; Lerp at 1 is already exact.
-            workspace.CurrentCamera.CFrame = camera.CFrame:Lerp(want, CONFIG.AimlockSmoothness)
-        end
-    end
-    if crosshair then
-        crosshair.Visible = aiming and CONFIG.AimlockShowCircle and true or false
-        if crosshair.Visible then
-            crosshair.Position = UIS:GetMouseLocation()
-            crosshair.Radius = 3
-            crosshair.Thickness = 1
-            crosshair.Filled = true
-            crosshair.Transparency = 0.35
-            crosshair.Color = aimlockTarget and Color3.fromRGB(0, 255, 140) or Color3.fromRGB(230, 230, 230)
-        end
-    end
     refreshSilentTarget()
     if silentRing then
-        silentRing.Visible = CONFIG.SilentAim and CONFIG.SilentShowCircle and Runtime.alive
+        local mode = CONFIG.SilentPriority or "Cursor"
+        silentRing.Visible = CONFIG.SilentAim and CONFIG.SilentShowCircle and Runtime.alive and mode == "Cursor"
         if silentRing.Visible then
             silentRing.Position = UIS:GetMouseLocation()
             silentRing.Radius = CONFIG.SilentFov
@@ -843,7 +928,6 @@ local function shutdown()
     end
     if guiWindow then pcall(function() guiWindow:Destroy() end) guiWindow = nil end
     for plr in pairs(espSets) do removeEsp(plr) end
-    if crosshair then pcall(function() crosshair:Remove() end) crosshair = nil end
     if silentRing then pcall(function() silentRing:Remove() end) silentRing = nil end
     -- Put the gun module back the way it was found.
     if GunHandler and gunShootHook and gunShootOriginal and GunHandler.shoot == gunShootHook then
@@ -860,41 +944,56 @@ local API = {
     config = CONFIG,
     shutdown = shutdown,
     stats = function()
-        local tgt = "nil"
-        local t = aimlockTarget
-        if t and t.player and t.player.Parent then
-            tgt = string.format("%s@%.0fst/%.0fpx", t.player.Name, t.studs or 0, t.screen or 0)
-        end
         local st = "nil"
         local s = silentTarget
         if s and s.player and s.player.Parent then
-            st = string.format("%s@%.0fst/%.0fpx", s.player.Name, s.studs or 0, s.screen or 0)
+            st = string.format("%s@%.0fst", s.player.Name, s.studs or 0)
         end
+        local be = LP.Character and LP.Character:FindFirstChild("BodyEffects")
+        local armor = be and be:FindFirstChild("Armor")
+        local reloading = be and be:FindFirstChild("Reload")
+        local tool = LP.Character and LP.Character:FindFirstChildWhichIsA("Tool")
+        local ammo = tool and tool:FindFirstChild("Ammo")
         return string.format(
-            "aimlock=%s held=%s target=%s | silent=%s hooked=%s hit=%s fov=%s | buy=%s %s | pack=%s",
-            tostring(CONFIG.AimlockEnabled), tostring(aimlockHeld), tgt,
+            "silent=%s hooked=%s mode=%s target=%s | reload=%s busy=%s | gun=%s ammo=%s | buy=%s %s | pack=%s",
             tostring(CONFIG.SilentAim), tostring(GunHandler ~= nil and GunHandler.shoot == gunShootHook),
-            st, tostring(CONFIG.SilentFov),
+            tostring(CONFIG.SilentPriority), st,
+            tostring(CONFIG.AutoReload), tostring(reloading ~= nil and reloading.Value == true),
+            tostring(tool and tool.Name), tostring(ammo and ammo.Value),
             tostring(CONFIG.BuyEnabled), BuyStats.last,
             tostring(CONFIG.CurrentPack))
     end,
-    setAimlock = function(on) CONFIG.AimlockEnabled = on and true or false saveConfig() return CONFIG.AimlockEnabled end,
     setSilent = function(on)
         CONFIG.SilentAim = on and true or false
         saveConfig()
         if CONFIG.SilentAim then installShootHook() end
         return CONFIG.SilentAim
     end,
+    setPriority = function(mode)
+        if mode == "Cursor" or mode == "Distance" or mode == "Health" then
+            CONFIG.SilentPriority = mode
+            saveConfig()
+        end
+        return CONFIG.SilentPriority
+    end,
     buy = function() return buyOnce() end,
     installShootHook = function() return installShootHook() end,
-    -- Manual arm, for testing the bind without touching the mouse.
-    armLock = function(on)
-        aimlockHeld = on and true or false
-        aimlockTarget = nil
-        aimlockLastScan = 0
-        return aimlockHeld
+    reload = function()
+        local tool = LP.Character and LP.Character:FindFirstChildWhichIsA("Tool")
+        return tool ~= nil and reloadTool(tool)
     end,
-    findTarget = function() return computeAimlockTarget() end,
+    lastHit = function()
+        local h = silentLastHit
+        if not h then return nil end
+        return string.format("target=%s aim=%s hitInst=%s hitPos=%s age=%.1fs",
+            tostring(h.target), tostring(h.aimAt),
+            tostring(typeof(h.inst) == "Instance" and h.inst:GetFullName() or h.inst),
+            tostring(h.pos), os.clock() - (h.at or 0))
+    end,
+    findTarget = function()
+        return selectTarget(CONFIG.SilentPart, CONFIG.SilentPriority, CONFIG.SilentFov,
+            CONFIG.SilentRange, CONFIG.SilentWallCheck)
+    end,
     toggleGui = function() return toggleGuiWindow and toggleGuiWindow() end,
     applyPack = function(name) return applyPack(name) end,
     playEmote = function(id) return playEmote(id) end,
@@ -939,53 +1038,10 @@ local function buildGui()
     guiWindow = window
 
     local combat = window:Tab({Title = "Combat", Icon = "crosshair"})
-    combat:Toggle({
-        Title = "Aimlock",
-        Desc = "Hold " .. tostring(BIND_LABEL[CONFIG.AimlockBind] or CONFIG.AimlockBind) .. " and the camera swings onto the player nearest your cursor",
-        Value = CONFIG.AimlockEnabled,
-        Callback = function(s) CONFIG.AimlockEnabled = s saveConfig() end,
-    })
-    combat:Dropdown({
-        Title = "Aimlock Bind", Values = BINDS,
-        Value = BIND_LABEL[CONFIG.AimlockBind],
-        Callback = function(v)
-            for key, label in pairs(BIND_LABEL) do
-                if label == v then CONFIG.AimlockBind = key saveConfig() return end
-            end
-        end,
-    })
-    combat:Dropdown({
-        Title = "Aimlock Part", Values = {"HumanoidRootPart", "Head", "UpperTorso", "LowerTorso"},
-        Value = CONFIG.AimlockPart,
-        Callback = function(v) CONFIG.AimlockPart = v saveConfig() end,
-    })
-    combat:Slider({
-        Title = "Aimlock Smoothness", Desc = "1 = instant snap, lower = smoother swing",
-        Value = {Min = 0.01, Max = 1, Default = CONFIG.AimlockSmoothness}, Step = 0.01,
-        Callback = function(v) CONFIG.AimlockSmoothness = v saveConfig() end,
-    })
-    combat:Slider({
-        Title = "Aimlock Prediction", Value = {Min = 0, Max = 0.4, Default = CONFIG.AimlockPrediction}, Step = 0.005,
-        Callback = function(v) CONFIG.AimlockPrediction = v saveConfig() end,
-    })
-    combat:Slider({
-        Title = "Aimlock Range (studs)", Value = {Min = 50, Max = 1000, Default = CONFIG.AimlockRange}, Step = 10,
-        Callback = function(v) CONFIG.AimlockRange = v saveConfig() end,
-    })
-    combat:Toggle({
-        Title = "Aimlock Wall Check", Desc = "Skip targets with geometry in the way (camera ray test)",
-        Value = CONFIG.AimlockWallCheck,
-        Callback = function(s) CONFIG.AimlockWallCheck = s saveConfig() end,
-    })
-    combat:Toggle({
-        Title = "Show Lock Dot", Desc = "Crosshair dot at the cursor while the lock is armed (green = target held)",
-        Value = CONFIG.AimlockShowCircle,
-        Callback = function(s) CONFIG.AimlockShowCircle = s saveConfig() end,
-    })
     combat:Section({Title = "Silent Aim (hit redirect)"})
     combat:Toggle({
         Title = "Silent Aim",
-        Desc = "Bullets land on the player nearest the cursor - no camera movement. Honest walls and gun Range still apply",
+        Desc = "Every bullet and every shotgun pellet is told to land on the picked player - no camera movement",
         Value = CONFIG.SilentAim,
         Callback = function(s)
             CONFIG.SilentAim = s
@@ -994,13 +1050,18 @@ local function buildGui()
         end,
     })
     combat:Dropdown({
+        Title = "Target Priority", Values = {"Distance", "Cursor", "Health"},
+        Value = CONFIG.SilentPriority,
+        Callback = function(v) CONFIG.SilentPriority = v saveConfig() end,
+    })
+    combat:Dropdown({
         Title = "Silent Part", Values = {"Head", "UpperTorso", "HumanoidRootPart", "LowerTorso"},
         Value = CONFIG.SilentPart,
         Callback = function(v) CONFIG.SilentPart = v saveConfig() end,
     })
     combat:Slider({
-        Title = "Silent FOV (px)", Desc = "Pixel radius around the cursor that counts as a target",
-        Value = {Min = 20, Max = 800, Default = CONFIG.SilentFov}, Step = 5,
+        Title = "Silent FOV (px)", Desc = "Cursor mode only: pixel radius around the mouse",
+        Value = {Min = 20, Max = 2000, Default = CONFIG.SilentFov}, Step = 10,
         Callback = function(v) CONFIG.SilentFov = v saveConfig() end,
     })
     combat:Slider({
@@ -1008,27 +1069,49 @@ local function buildGui()
         Callback = function(v) CONFIG.SilentPrediction = v saveConfig() end,
     })
     combat:Slider({
-        Title = "Silent Range (studs)", Desc = "0 = unlimited, but the gun's own Range still caps the bullet",
+        Title = "Silent Range (studs)", Desc = "0 = unlimited, but the gun's own Range still caps the raycast",
         Value = {Min = 0, Max = 1000, Default = CONFIG.SilentRange}, Step = 10,
         Callback = function(v) CONFIG.SilentRange = v saveConfig() end,
     })
     combat:Toggle({
-        Title = "Silent Wall Check", Desc = "Only redirect when the target is visible",
+        Title = "Silent Wall Check", Desc = "Only pick targets with line of sight",
         Value = CONFIG.SilentWallCheck,
         Callback = function(s) CONFIG.SilentWallCheck = s saveConfig() end,
     })
     combat:Toggle({
-        Title = "Show Silent FOV", Desc = "Ring at the cursor showing the silent-aim radius (green = target held)",
+        Title = "Through Walls", Desc = "Hand the gun a Hit directly: no raycast, no Range cap (off = walls stay honest)",
+        Value = CONFIG.SilentThroughWalls,
+        Callback = function(s) CONFIG.SilentThroughWalls = s saveConfig() end,
+    })
+    combat:Toggle({
+        Title = "Show Silent FOV", Desc = "Ring at the cursor in Cursor mode (green = target held)",
         Value = CONFIG.SilentShowCircle,
         Callback = function(s) CONFIG.SilentShowCircle = s saveConfig() end,
+    })
+    combat:Section({Title = "Auto Reload"})
+    combat:Toggle({
+        Title = "Auto Reload",
+        Desc = "Magazine hits 0 -> MainEvent Reload, the same call the game's own reload uses",
+        Value = CONFIG.AutoReload,
+        Callback = function(s) CONFIG.AutoReload = s saveConfig() end,
+    })
+    combat:Slider({
+        Title = "Reload Cooldown (s)", Value = {Min = 0.2, Max = 3, Default = CONFIG.AutoReloadCooldown}, Step = 0.05,
+        Callback = function(v) CONFIG.AutoReloadCooldown = v saveConfig() end,
     })
 
     local shop = window:Tab({Title = "Shop", Icon = "shopping-cart"})
     shop:Toggle({
         Title = "Auto Buy",
-        Desc = "Press the buy key at a counter: clicks every wishlist item within range",
+        Desc = "Press the buy key at a counter: buys every wishlist item in range",
         Value = CONFIG.BuyEnabled,
         Callback = function(s) CONFIG.BuyEnabled = s saveConfig() end,
+    })
+    shop:Toggle({
+        Title = "Buy Loop",
+        Desc = "Keep buying while you stand at a counter (wishlist + price cap apply)",
+        Value = CONFIG.BuyAuto,
+        Callback = function(s) CONFIG.BuyAuto = s saveConfig() end,
     })
     shop:Dropdown({
         Title = "Buy Key", Values = {"B", "G", "H", "J", "K", "L", "N", "M"},
@@ -1189,4 +1272,4 @@ trackConn(LP.CharacterAdded:Connect(function(char)
     end
 end))
 
-print("[DaHood] loaded (slim) - aimlock bind=" .. tostring(CONFIG.AimlockBind) .. " | getgenv().DaHood.stats()")
+print("[DaHood] loaded (slim) - silent=" .. tostring(CONFIG.SilentPriority) .. " | getgenv().DaHood.stats()")
