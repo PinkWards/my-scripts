@@ -77,13 +77,8 @@ local CONFIG = {
     BuyDelay = 0.28,            -- seconds between clicks
     BuyAuto = false,            -- re-buy whenever a wishlist shelf is in range
 
-    -- Shop ESP: marks where to buy. "Buildings" glows the store itself (the
-    -- shelves are the clickable bits, not what you need to find); "Shelves"
-    -- glows each named shelf instead. Guns and ammo green, food light pink.
+    -- Shop ESP: glows the buyable shelves, guns/ammo green and food pink.
     ShopEsp = true,
-    ShopEspMode = "Buildings",  -- Buildings | Shelves
-    ShopBuildingRadius = 40,    -- studs around a shelf cluster to survey
-    ShopBuildingMaxSize = 400,  -- ignore any model bigger than this (diagonal)
     ShopEspGuns = true,
     ShopEspAmmo = true,
     ShopEspFood = true,
@@ -146,12 +141,15 @@ end
 -- v5 is the OP aim profile: head, cursor with a wide ring, adaptive lead so
 -- moving / jumping / macro-speed targets are led by their own velocity plus
 -- the measured network trip.
-local CONFIG_VERSION = 5
+-- v6 drops the building-glow experiment. Its keys go away and the shelf
+-- highlight comes back off; the shop buyer is untouched.
+local CONFIG_VERSION = 6
 local OBSOLETE_KEYS = {
     "SilentHitChance", "TargetRange", "TeamCheck",
     "AimlockEnabled", "AimlockBind", "AimlockPart", "AimlockSmoothness",
     "AimlockPrediction", "AimlockWallCheck", "AimlockRange", "AimlockShowCircle",
     "AutoReloadDelay",
+    "ShopEspMode", "ShopBuildingRadius", "ShopBuildingMaxSize",
 }
 -- Applied once, when a config from an older build is first loaded. The user's
 -- own values take over from the next save on.
@@ -186,6 +184,8 @@ local function loadConfig()
         if version < 5 then
             for k, v in pairs(OP_PROFILE) do own[k] = v end
         end
+        -- v6 only strips the building-mode keys (handled above); the shelf
+        -- highlight and the buyer are untouched.
         -- Only keys this build declares; a foreign script's KillAura/Fly/Noclip
         -- leftovers must never leak into CONFIG.
         for k, v in pairs(own) do
@@ -789,13 +789,6 @@ local function shopCategoryColor(cat)
     elseif cat == "armor" then return colorFromHex(CONFIG.ShopEspArmorColor, Color3.fromRGB(138, 180, 255)) end
     return colorFromHex(CONFIG.ShopEspOtherColor, Color3.fromRGB(255, 255, 255))
 end
-local function shopCatLabel(cat)
-    if cat == "food" then return "FOOD SHOP" end
-    if cat == "gun" or cat == "ammo" then return "GUN SHOP" end
-    if cat == "armor" then return "ARMOR" end
-    return "SHOP"
-end
-
 -- A fixed pool. Highlights and Drawing texts are built once and reassigned;
 -- nothing is created or destroyed while the loop runs. Rebuilding per tick was
 -- why the tags lagged behind you: a macro-speed run crosses 50+ studs in the
@@ -808,10 +801,6 @@ local shopSlots = {}               -- fixed pool: {highlight=, label=}
 local shopActive = {}              -- slot index -> target
 local shopIndex = {}               -- cached shelf list, rebuilt every 2s
 local shopIndexAt = 0
-local shopTargets = {}             -- resolved targets for the current mode
-local shopTargetsAt = 0
-local buildingCache = {}           -- quantised cluster centre -> {at=, models={}}
-local BUILDING_TTL = 10
 
 local function shopFolder()
     local f = shopEspFolder
@@ -867,9 +856,6 @@ local function shopEspTeardown()
     shopActive = {}
     shopIndex = {}
     shopIndexAt = 0
-    shopTargets = {}
-    shopTargetsAt = 0
-    buildingCache = {}
     if shopEspFolder then pcall(function() shopEspFolder:Destroy() end) end
     shopEspFolder = nil
 end
@@ -905,144 +891,6 @@ local function shopClearSlots()
     shopActive = {}
 end
 
--- Shelves to clusters. Each store is a tight knot of shelves; 45 studs of slack
--- keeps a shop with two aisles together and separates it from the next block.
-local function shopClusters()
-    local clusters = {}
-    for _, e in ipairs(shopIndex) do
-        local anchor = e.anchor
-        if anchor.Parent then
-            local p = anchor.Position
-            local hit
-            for _, c in ipairs(clusters) do
-                if (c.pos - p).Magnitude <= 45 then hit = c break end
-            end
-            if hit then
-                hit.n = hit.n + 1
-                hit.pos = hit.pos + (p - hit.pos) / hit.n
-                hit.cats[e.cat] = (hit.cats[e.cat] or 0) + 1
-            else
-                clusters[#clusters + 1] = {pos = p, n = 1, cats = {[e.cat] = 1}}
-            end
-        end
-    end
-    for _, c in ipairs(clusters) do
-        local bestCat, bestN = "other", -1
-        for cat, n in pairs(c.cats) do
-            if n > bestN then bestCat, bestN = cat, n end
-        end
-        c.cat = bestCat
-    end
-    return clusters
-end
-
--- The store around a cluster. Parts in a radius are counted against every
--- ancestor Model; the fullest models under a size cap win. Nested chains are
--- counted at each level, so the list is pruned to keep one model per region and
--- a store split into shell + interior still lights whole.
-local function shopBuildingsAt(centre)
-    local ignore = {}
-    local ig = workspace:FindFirstChild("Ignored")
-    if ig then ignore[#ignore + 1] = ig end
-    local plrs = workspace:FindFirstChild("Players")
-    if plrs then ignore[#ignore + 1] = plrs end
-    if LP.Character then ignore[#ignore + 1] = LP.Character end
-    local params = OverlapParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances = ignore
-    params.MaxParts = 500
-    local radius = tonumber(CONFIG.ShopBuildingRadius) or 40
-    local ok, parts = pcall(function()
-        return workspace:GetPartBoundsInRadius(centre + Vector3.new(0, 8, 0), radius, params)
-    end)
-    if not ok or not parts then return {} end
-    local counts = {}
-    for _, p in ipairs(parts) do
-        local node, depth = p.Parent, 0
-        while node and node ~= workspace and depth < 8 do
-            if node:IsA("Model") then counts[node] = (counts[node] or 0) + 1 end
-            node = node.Parent
-            depth = depth + 1
-        end
-    end
-    local sizeCap = tonumber(CONFIG.ShopBuildingMaxSize) or 400
-    local ranked = {}
-    for m, c in pairs(counts) do
-        local okB, _, size = pcall(function() return m:GetBoundingBox() end)
-        if okB and size and size.Magnitude <= sizeCap then
-            ranked[#ranked + 1] = {model = m, count = c, size = size.Magnitude}
-        end
-    end
-    table.sort(ranked, function(a, b)
-        if a.count ~= b.count then return a.count > b.count end
-        return a.size < b.size
-    end)
-    local out, top = {}, ranked[1]
-    if not top then return out end
-    local function covered(m)
-        for _, c in ipairs(out) do
-            if m == c or m:IsDescendantOf(c) then return true end
-        end
-        return false
-    end
-    for _, r in ipairs(ranked) do
-        if r.count >= top.count * 0.35 and not covered(r.model) then
-            out[#out + 1] = r.model
-            if #out >= 3 then break end
-        end
-    end
-    return out
-end
-
-local function shopBuildTargets()
-    local now = os.clock()
-    -- 5s floor even when nothing was found: GetPartBoundsInRadius per cluster
-    -- is the expensive part and must not run on every 0.2s pass.
-    if now - shopTargetsAt < 5 then return shopTargets end
-    shopTargetsAt = now
-    local out = {}
-    for _, c in ipairs(shopClusters()) do
-        local key = string.format("%d_%d_%d",
-            math.floor(c.pos.X / 20), math.floor(c.pos.Y / 20), math.floor(c.pos.Z / 20))
-        local cache = buildingCache[key]
-        if not cache or now - cache.at > BUILDING_TTL then
-            cache = {at = now, models = shopBuildingsAt(c.pos)}
-            buildingCache[key] = cache
-        end
-        local labelled = false
-        for _, m in ipairs(cache.models) do
-            if m.Parent then
-                local ok, cf, size = pcall(function() return m:GetBoundingBox() end)
-                if ok and cf and size then
-                    out[#out + 1] = {
-                        model = m, cat = c.cat,
-                        name = shopCatLabel(c.cat),
-                        price = nil,
-                        showLabel = not labelled,
-                        pos = cf.Position + Vector3.new(0, size.Y / 2 + 2, 0),
-                    }
-                    labelled = true
-                end
-            end
-        end
-    end
-    shopTargets = out
-    return shopTargets
-end
-
-local function shopShelfTargets()
-    local out = {}
-    for _, e in ipairs(shopIndex) do
-        if e.model.Parent and e.anchor.Parent then
-            out[#out + 1] = {
-                model = e.model, cat = e.cat, name = e.name, price = e.price,
-                showLabel = true, pos = e.anchor.Position + Vector3.new(0, 1.9, 0),
-            }
-        end
-    end
-    return out
-end
-
 -- Selection + highlight assignment. Runs at 5 Hz; the labels are positioned
 -- per frame further down, so the tags track your camera even mid-macro.
 spawnTask(function()
@@ -1054,26 +902,22 @@ spawnTask(function()
         end
         local myRoot = rootOf(LP)
         local cap = math.max(1, math.min(tonumber(CONFIG.ShopEspMaxHighlights) or 28, SHOP_SLOT_MAX))
-        local raw
-        if CONFIG.ShopEspMode == "Shelves" then
-            raw = shopShelfTargets()
-        else
-            raw = shopBuildTargets()
-        end
-        if not CONFIG.ShopEsp or not myRoot or #raw == 0 then
+        if not CONFIG.ShopEsp or not myRoot or #shopIndex == 0 then
             if #shopActive > 0 then shopClearSlots() end
         else
             local here = myRoot.Position
             local cands = {}
-            for _, t in ipairs(raw) do
-                cands[#cands + 1] = {
-                    model = t.model, cat = t.cat, name = t.name, price = t.price,
-                    showLabel = t.showLabel, pos = t.pos,
-                    dist = (t.pos - here).Magnitude,
-                }
+            for _, e in ipairs(shopIndex) do
+                if e.model.Parent and e.anchor.Parent then
+                    table.insert(cands, {
+                        model = e.model, anchor = e.anchor, name = e.name,
+                        price = e.price, cat = e.cat,
+                        dist = (e.anchor.Position - here).Magnitude,
+                    })
+                end
             end
             table.sort(cands, function(a, b) return a.dist < b.dist end)
-            -- Hysteresis: a target already lit keeps its slot while it stays
+            -- Hysteresis: a shelf already lit keeps its slot while it stays
             -- within 1.25x the cutoff. Without it the boundary flickers at
             -- macro speed and every flicker is a visible on/off pop.
             local prev = {}
@@ -1088,7 +932,7 @@ spawnTask(function()
                 local c = cands[i]
                 if c.dist > cutoff * 1.25 then break end
                 if prev[c.model] then
-                    -- swap out the farthest chosen target that is not itself
+                    -- swap out the farthest chosen shelf that is not itself
                     -- already lit, so the set stays stable while stationary
                     local victim
                     for j = #chosen, 1, -1 do
@@ -1106,7 +950,7 @@ spawnTask(function()
                     local h = s.highlight
                     if h then
                         -- Adornee assignment re-commits the highlight; only
-                        -- touch it when the target actually changed.
+                        -- touch it when the shelf actually changed.
                         if h.Adornee ~= c.model then h.Adornee = c.model end
                         h.FillColor = col
                         h.OutlineColor = col
@@ -1115,7 +959,7 @@ spawnTask(function()
                     local label = s.label
                     if label then
                         label.Color = col
-                        label.Text = c.name
+                        label.Text = string.format("%s  $%d", c.name, math.floor(c.price or 0))
                     end
                     nextActive[i] = c
                 end
@@ -1148,11 +992,11 @@ trackConn(RunService.RenderStepped:Connect(function()
         local label = s and s.label
         if label then
             local a = shopActive[i]
-            if a and a.showLabel and labelOn and a.dist <= maxDist then
-                local sp = camera:WorldToViewportPoint(a.pos)
+            if a and labelOn and a.dist <= maxDist and a.anchor.Parent then
+                local sp = camera:WorldToViewportPoint(a.anchor.Position + Vector3.new(0, 1.9, 0))
                 if sp.Z > 0 then
                     label.Position = Vector2.new(sp.X, sp.Y)
-                    label.Text = string.format("%s  [%d]", a.name, math.floor(a.dist))
+                    label.Text = string.format("%s  $%d  [%d]", a.name, math.floor(a.price or 0), math.floor(a.dist))
                     label.Visible = true
                 elseif label.Visible then
                     label.Visible = false
@@ -1957,29 +1801,10 @@ local function buildGui()
 
     shop:Section({Title = "Shop ESP (where to buy)"})
     shop:Toggle({
-        Title = "Shop ESP",
-        Desc = "Glow the shop through walls, nearest first",
+        Title = "Highlight Shelves",
+        Desc = "Glow the buyable shelves through walls, nearest first",
         Value = CONFIG.ShopEsp,
         Callback = function(s) CONFIG.ShopEsp = s saveConfig() end,
-    })
-    shop:Dropdown({
-        Title = "What Glows",
-        Desc = "Buildings = the store itself. Shelves = the individual buyable stand",
-        Values = {"Buildings", "Shelves"},
-        Value = CONFIG.ShopEspMode,
-        Callback = function(v) CONFIG.ShopEspMode = v shopTargetsAt = 0 saveConfig() end,
-    })
-    shop:Slider({
-        Title = "Building Survey Radius",
-        Desc = "Studs around a shelf cluster that get searched for the store model",
-        Value = {Min = 15, Max = 100, Default = CONFIG.ShopBuildingRadius}, Step = 5,
-        Callback = function(v) CONFIG.ShopBuildingRadius = v buildingCache = {} saveConfig() end,
-    })
-    shop:Slider({
-        Title = "Max Building Size",
-        Desc = "Diagonal in studs. Anything bigger is map, not a store",
-        Value = {Min = 100, Max = 1200, Default = CONFIG.ShopBuildingMaxSize}, Step = 25,
-        Callback = function(v) CONFIG.ShopBuildingMaxSize = v buildingCache = {} saveConfig() end,
     })
     shop:Toggle({Title = "Guns (green)", Value = CONFIG.ShopEspGuns,
         Callback = function(s) CONFIG.ShopEspGuns = s saveConfig() end})
@@ -1992,8 +1817,8 @@ local function buildGui()
     shop:Toggle({Title = "Everything Else", Value = CONFIG.ShopEspOther,
         Callback = function(s) CONFIG.ShopEspOther = s saveConfig() end})
     shop:Toggle({
-        Title = "Name Tag",
-        Desc = "GUN SHOP / FOOD SHOP over the building inside the tag distance",
+        Title = "Name / Price / Distance Tag",
+        Desc = "Text above each lit shelf inside the tag distance",
         Value = CONFIG.ShopEspLabels,
         Callback = function(s) CONFIG.ShopEspLabels = s saveConfig() end,
     })
@@ -2003,7 +1828,7 @@ local function buildGui()
         Callback = function(v) CONFIG.ShopEspLabelDist = v saveConfig() end,
     })
     shop:Slider({
-        Title = "Max Lit Targets", Desc = "Roblox draws ~31 Highlights at once",
+        Title = "Max Lit Shelves", Desc = "Roblox draws ~31 Highlights at once",
         Value = {Min = 5, Max = 31, Default = CONFIG.ShopEspMaxHighlights}, Step = 1,
         Callback = function(v) CONFIG.ShopEspMaxHighlights = v saveConfig() end,
     })
