@@ -17,6 +17,16 @@ if not DAHOOD_PLACES[game.PlaceId] then
     return
 end
 
+-- Re-run guard, and it is not optional: a second live copy means two WindUI
+-- windows, two shoot hooks wrapping each other, two ESP loops drawing the same
+-- boxes and two auto-buy loops clicking. That is the white screen / frozen
+-- client. Every run tears the previous one down first.
+local G = getgenv()
+if type(G.__DaHoodShutdown) == "function" then
+    pcall(G.__DaHoodShutdown)
+    task.wait(0.15)
+end
+
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UIS = game:GetService("UserInputService")
@@ -137,7 +147,6 @@ local function loadConfig()
 end
 loadConfig()
 
-local G = getgenv()
 local Runtime = {alive = true, connections = {}}
 local function trackConn(c)
     if c then table.insert(Runtime.connections, c) end
@@ -839,16 +848,16 @@ local function applyPack(packName)
     local char = LP.Character
     local anim = char and char:FindFirstChild("Animate")
     local hum = char and char:FindFirstChildOfClass("Humanoid")
-    local root = char and char:FindFirstChild("HumanoidRootPart")
     if not anim or not hum then return false end
     captureOriginals(char, anim)
     local pack = nil
     if packName and packName ~= "Default" then pack = PACKS[packName] end
     local source = pack or originalsByChar[char]
     if not source then return false end
+    -- No root anchoring here. Anchoring the character for a second locked the
+    -- client in place when a reload landed mid-swap; writing the ids and
+    -- restarting the tracks does the job without touching physics.
     spawnTask(function()
-        if root then pcall(function() root.Anchored = true end) end
-        pcall(function() hum.Jump = false end)
         for slot, ids in pairs(source) do
             -- originals are full rbxassetid strings; pack ids are numbers
             local norm = {}
@@ -869,8 +878,6 @@ local function applyPack(packName)
                 for _, t in ipairs(tracks) do pcall(function() t:Stop() end) end
             end
         end
-        task.wait(1)
-        if root then pcall(function() root.Anchored = false end) end
     end)
     CONFIG.CurrentPack = packName or "Default"
     saveConfig()
