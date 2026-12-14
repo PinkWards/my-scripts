@@ -51,6 +51,14 @@ local CONFIG = {
     SilentRange = 450,          -- studs, 0 = unlimited
     SilentShowCircle = true,
 
+    -- Whitelist: names silent aim must never pick. Stored as display names,
+    -- compared case-insensitively. ESP draws them in the ally colour.
+    WhitelistEnabled = true,
+    Whitelist = {},
+    WhitelistEsp = true,
+    EspAllyColor = "#FF9AC8",   -- allies: light pink
+    EspEnemyColor = "#A24DFF",  -- enemies: violet, pairs with the pink
+
     -- Auto reload: the game's own AutoReload script calls
     -- MainEvent:FireServer("Reload", tool) when a magazine empties; same call,
     -- same gate, so the server treats it as a normal reload.
@@ -217,6 +225,31 @@ local function isEnemy(plr)
     -- Da Hood has no crew/team data client-side: every other player is hostile.
     return plr ~= nil and plr ~= LP
 end
+
+-- ============ WHITELIST ============
+-- Names, not UserIds: the config stays readable and survives a name change of
+-- everyone except the person you care about. Lookup is a lowercased set, rebuilt
+-- whenever the list or the toggle changes, so the aim scan stays a hash check.
+local wlSet = {}
+local function wlRebuild()
+    wlSet = {}
+    local list = CONFIG.Whitelist
+    if type(list) ~= "table" then return end
+    for _, n in ipairs(list) do
+        if type(n) == "string" and n ~= "" then wlSet[n:lower()] = true end
+    end
+end
+local function wlHas(plr)
+    if not plr then return false end
+    local name = plr.Name
+    return name ~= nil and wlSet[name:lower()] == true
+end
+-- Aim block, separate from colouring: turning the whole whitelist off should
+-- still leave your friends pink in the ESP.
+local function wlBlocksAim(plr)
+    return CONFIG.WhitelistEnabled == true and wlHas(plr)
+end
+wlRebuild()
 local function aliveCharPart(plr, partName)
     local c = plr and plr.Character
     if not c then return nil end
@@ -246,7 +279,7 @@ local function selectTarget(partName, mode, fovPx, maxRange, needLOS)
     local cap = (maxRange and maxRange > 0) and maxRange or math.huge
     local best, bestScore = nil, math.huge
     for _, plr in ipairs(Players:GetPlayers()) do
-        if isEnemy(plr) and not isKO(plr) then
+        if isEnemy(plr) and not isKO(plr) and not wlBlocksAim(plr) then
             local char = plr.Character
             local hum = char and char:FindFirstChildOfClass("Humanoid")
             local part = aliveCharPart(plr, partName) or aliveCharPart(plr, "HumanoidRootPart")
@@ -326,6 +359,7 @@ local function stickyValid(t, now)
     local char = t.player and t.player.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if not (char and hum and hum.Health > 0 and t.part and t.part.Parent) then return false end
+    if wlBlocksAim(t.player) then return false end
     if not t.part:IsDescendantOf(char) then return false end
     local myRoot = rootOf(LP)
     if not myRoot then return false end
@@ -1013,6 +1047,18 @@ if Drawing and Drawing.new then
     if ok and ring then silentRing = ring end
 end
 
+-- Cached hex parse: the ESP reads these every frame per visible player.
+local colMemo = {}
+local function espColor(hex, fallback)
+    local key = tostring(hex or "")
+    local c = colMemo[key]
+    if not c then
+        c = colorFromHex(hex, fallback)
+        colMemo[key] = c
+    end
+    return c
+end
+
 trackConn(RunService.RenderStepped:Connect(function()
     refreshSilentTarget()
     if silentRing then
@@ -1054,8 +1100,10 @@ trackConn(RunService.RenderStepped:Connect(function()
                         local x2, y2 = math.max(vt.X, vb.X), math.max(vt.Y, vb.Y)
                         local w = math.max((x2 - x1) * 0.9, 8)
                         local cx = (x1 + x2) / 2
-                        local isFoe = isEnemy(plr)
-                        local col = isFoe and Color3.fromRGB(255, 70, 70) or Color3.fromRGB(90, 200, 255)
+                        local isFoe = not (CONFIG.WhitelistEsp and wlHas(plr))
+                        local col = isFoe
+                            and espColor(CONFIG.EspEnemyColor, Color3.fromRGB(162, 77, 255))
+                            or espColor(CONFIG.EspAllyColor, Color3.fromRGB(255, 154, 200))
                         if CONFIG.EspBoxes then
                             s.box.Visible = true
                             s.box.Color = col
@@ -1344,10 +1392,10 @@ local API = {
         local ammo = tool and tool:FindFirstChild("Ammo")
         local lead = leadSeconds()
         return string.format(
-            "silent=%s hooked=%s mode=%s part=%s fov=%s lead=%.2fs target=%s | reload=%s busy=%s | gun=%s ammo=%s | buy=%s %s | pack=%s",
+            "silent=%s hooked=%s mode=%s part=%s fov=%s lead=%.2fs wl=%d target=%s | reload=%s busy=%s | gun=%s ammo=%s | buy=%s %s | pack=%s",
             tostring(CONFIG.SilentAim), tostring(GunHandler ~= nil and GunHandler.shoot == gunShootHook),
             tostring(CONFIG.SilentPriority), tostring(CONFIG.SilentPart), tostring(CONFIG.SilentFov),
-            lead, st,
+            lead, #(CONFIG.Whitelist or {}), st,
             tostring(CONFIG.AutoReload), tostring(reloading ~= nil and reloading.Value == true),
             tostring(tool and tool.Name), tostring(ammo and ammo.Value),
             tostring(CONFIG.BuyEnabled), BuyStats.last,
@@ -1383,6 +1431,32 @@ local API = {
     findTarget = function()
         return selectTarget(CONFIG.SilentPart, CONFIG.SilentPriority, CONFIG.SilentFov,
             CONFIG.SilentRange, CONFIG.SilentWallCheck)
+    end,
+    wlAdd = function(name)
+        local key = tostring(name or ""):lower()
+        if key == "" then return false end
+        for _, n in ipairs(CONFIG.Whitelist) do
+            if n:lower() == key then return false end
+        end
+        table.insert(CONFIG.Whitelist, tostring(name))
+        wlRebuild()
+        saveConfig()
+        return true
+    end,
+    wlRemove = function(name)
+        local key = tostring(name or ""):lower()
+        for i = #CONFIG.Whitelist, 1, -1 do
+            if CONFIG.Whitelist[i]:lower() == key then
+                table.remove(CONFIG.Whitelist, i)
+                wlRebuild()
+                saveConfig()
+                return true
+            end
+        end
+        return false
+    end,
+    wlList = function()
+        return table.concat(CONFIG.Whitelist, ", ")
     end,
     toggleGui = function() return toggleGuiWindow and toggleGuiWindow() end,
     applyPack = function(name) return applyPack(name) end,
@@ -1506,6 +1580,102 @@ local function buildGui()
     combat:Slider({
         Title = "Reload Cooldown (s)", Value = {Min = 0.2, Max = 3, Default = CONFIG.AutoReloadCooldown}, Step = 0.05,
         Callback = function(v) CONFIG.AutoReloadCooldown = v saveConfig() end,
+    })
+
+    -- ---- Whitelist tab ----
+    -- WindUI's dropdown is multi-select and carries its own search bar, so the
+    -- whole list is one widget: open it, type to filter, click to tick or untick.
+    local function whitelistValues()
+        local list, seen = {}, {}
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LP then
+                list[#list + 1] = p.Name
+                seen[p.Name:lower()] = true
+            end
+        end
+        -- keep names that are ticked but not in the server right now
+        for _, n in ipairs(CONFIG.Whitelist or {}) do
+            if type(n) == "string" and n ~= "" and not seen[n:lower()] then
+                list[#list + 1] = n
+                seen[n:lower()] = true
+            end
+        end
+        table.sort(list, function(a, b) return a:lower() < b:lower() end)
+        return list
+    end
+
+    local wl = window:Tab({Title = "Whitelist", Icon = "users"})
+    wl:Section({Title = "Silent aim whitelist"})
+    wl:Toggle({
+        Title = "Respect Whitelist",
+        Desc = "Silent aim never picks a ticked player - no lock, no redirect, no pellet",
+        Value = CONFIG.WhitelistEnabled,
+        Callback = function(s) CONFIG.WhitelistEnabled = s saveConfig() end,
+    })
+    local wlDrop = wl:Dropdown({
+        Title = "Players",
+        Desc = "Tick several. The menu has its own search box once open",
+        Values = whitelistValues(),
+        Multi = true,
+        SearchBarEnabled = true,
+        Value = (function()
+            local v = {}
+            for i, n in ipairs(CONFIG.Whitelist or {}) do v[i] = n end
+            return v
+        end)(),
+        Callback = function(v)
+            local names = {}
+            if type(v) == "table" then
+                for _, n in ipairs(v) do
+                    if type(n) == "string" and n ~= "" then names[#names + 1] = n end
+                end
+            end
+            CONFIG.Whitelist = names
+            wlRebuild()
+            saveConfig()
+        end,
+    })
+    wl:Button({
+        Title = "Refresh Player List",
+        Desc = "Re-reads everyone in the server, keeps your ticks",
+        Callback = function()
+            local values = whitelistValues()
+            wlDrop.Values = values
+            wlDrop:Refresh(values)
+            pcall(function() wlDrop:Select(CONFIG.Whitelist) end)
+            print(string.format("[DaHood] whitelist: %d ticked, %d names listed",
+                #(CONFIG.Whitelist or {}), #values))
+        end,
+    })
+    wl:Button({
+        Title = "Clear Whitelist",
+        Callback = function()
+            CONFIG.Whitelist = {}
+            wlRebuild()
+            saveConfig()
+            local values = whitelistValues()
+            wlDrop.Values = values
+            wlDrop:Refresh(values)
+            pcall(function() wlDrop:Select({}) end)
+            print("[DaHood] whitelist cleared")
+        end,
+    })
+    wl:Section({Title = "ESP colours"})
+    wl:Toggle({
+        Title = "Colour Whitelisted Players",
+        Desc = "Ticked players draw pink; everyone else draws in the enemy colour",
+        Value = CONFIG.WhitelistEsp,
+        Callback = function(s) CONFIG.WhitelistEsp = s saveConfig() end,
+    })
+    wl:Colorpicker({
+        Title = "Ally Colour", Desc = "Default light pink",
+        Default = espColor(CONFIG.EspAllyColor, Color3.fromRGB(255, 154, 200)),
+        Callback = function(c) CONFIG.EspAllyColor = "#" .. c:ToHex() saveConfig() end,
+    })
+    wl:Colorpicker({
+        Title = "Enemy Colour", Desc = "Default violet, pairs with the pink",
+        Default = espColor(CONFIG.EspEnemyColor, Color3.fromRGB(162, 77, 255)),
+        Callback = function(c) CONFIG.EspEnemyColor = "#" .. c:ToHex() saveConfig() end,
     })
 
     local shop = window:Tab({Title = "Shop", Icon = "shopping-cart"})
