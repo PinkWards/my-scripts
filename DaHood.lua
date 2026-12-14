@@ -39,13 +39,16 @@ local CONFIG = {
     -- shot is told to land on the same point on the target. A shotgun blast
     -- that normally spreads over four studs converges on one torso.
     SilentAim = true,
-    SilentPart = "UpperTorso",
-    SilentPriority = "Distance", -- Cursor | Distance | Health
-    SilentFov = 300,            -- px radius around the cursor (Cursor mode)
-    SilentPrediction = 0.09,    -- velocity * prediction
+    SilentPart = "Head",
+    SilentPriority = "Cursor",  -- Cursor | Distance | Health
+    SilentFov = 450,            -- px radius around the cursor (Cursor mode)
+    SilentPrediction = 0.11,    -- velocity * seconds of lead
+    SilentAdaptiveLead = true,  -- add the measured network trip to the lead
+    SilentMaxLead = 45,         -- studs; cap on how far ahead the aim may go
+    SilentSticky = true,        -- keep the picked player while they stay in FOV
     SilentWallCheck = false,    -- only pick targets with line of sight
     SilentThroughWalls = true,  -- hand the module a Hit directly: skips raycast + Range
-    SilentRange = 300,          -- studs, 0 = unlimited
+    SilentRange = 450,          -- studs, 0 = unlimited
     SilentShowCircle = true,
 
     -- Auto reload: the game's own AutoReload script calls
@@ -126,12 +129,31 @@ local function saveConfig()
 end
 -- v4 dropped the camera-lock aimlock and moved silent aim to priority target
 -- picking. Old configs carry Aimlock* and a stale buy range (8 -> 9).
-local CONFIG_VERSION = 4
+-- v5 is the OP aim profile: head, cursor with a wide ring, adaptive lead so
+-- moving / jumping / macro-speed targets are led by their own velocity plus
+-- the measured network trip.
+local CONFIG_VERSION = 5
 local OBSOLETE_KEYS = {
     "SilentHitChance", "TargetRange", "TeamCheck",
     "AimlockEnabled", "AimlockBind", "AimlockPart", "AimlockSmoothness",
     "AimlockPrediction", "AimlockWallCheck", "AimlockRange", "AimlockShowCircle",
     "AutoReloadDelay",
+}
+-- Applied once, when a config from an older build is first loaded. The user's
+-- own values take over from the next save on.
+local OP_PROFILE = {
+    SilentAim = true,
+    SilentPart = "Head",
+    SilentPriority = "Cursor",
+    SilentFov = 450,
+    SilentPrediction = 0.11,
+    SilentAdaptiveLead = true,
+    SilentMaxLead = 45,
+    SilentSticky = true,
+    SilentWallCheck = false,
+    SilentThroughWalls = true,
+    SilentRange = 450,
+    SilentShowCircle = true,
 }
 local function loadConfig()
     local function readTable(path)
@@ -146,6 +168,9 @@ local function loadConfig()
         local version = tonumber(own.ConfigVersion) or 1
         if version < CONFIG_VERSION then
             for _, k in ipairs(OBSOLETE_KEYS) do own[k] = nil end
+        end
+        if version < 5 then
+            for k, v in pairs(OP_PROFILE) do own[k] = v end
         end
         -- Only keys this build declares; a foreign script's KillAura/Fly/Noclip
         -- leftovers must never leak into CONFIG.
@@ -163,6 +188,7 @@ local function loadConfig()
     CONFIG.ConfigVersion = CONFIG_VERSION
 end
 loadConfig()
+saveConfig()
 
 local Runtime = {alive = true, connections = {}}
 local function trackConn(c)
@@ -261,8 +287,60 @@ local silentLastScan = 0
 -- gun's own raycast answered. Proves the path without watching the network.
 local silentLastHit = nil
 
+-- Lead. The server applies the hit when the packet arrives, not when you fire,
+-- so a moving / jumping / macro-speed target has already moved by then. The
+-- lead is the part's own velocity over (configured prediction + measured trip),
+-- which covers jumps because AssemblyLinearVelocity carries the vertical.
+local function leadSeconds()
+    local lead = tonumber(CONFIG.SilentPrediction) or 0
+    if CONFIG.SilentAdaptiveLead then
+        local ok, ping = pcall(function() return LP:GetNetworkPing() end)
+        if ok and type(ping) == "number" and ping > 0 then
+            lead = lead + math.min(ping * 0.5, 0.25)
+        end
+    end
+    return math.clamp(lead, 0, 0.45)
+end
+
 local function aimPointOf(part)
-    return part.Position + (part.AssemblyLinearVelocity * (tonumber(CONFIG.SilentPrediction) or 0))
+    local base = part.Position
+    local lead = leadSeconds()
+    if lead <= 0 then return base end
+    local point = base + (part.AssemblyLinearVelocity * lead)
+    local cap = tonumber(CONFIG.SilentMaxLead) or 0
+    local delta = point - base
+    if cap > 0 and delta.Magnitude > cap then
+        point = base + delta.Unit * cap
+    end
+    return point
+end
+
+-- Sticky lock. In Cursor mode a target that is still on screen and still inside
+-- 1.5x the ring keeps the lock even if the cursor drifts; that is what stops a
+-- jump or a macro strafe from shaking the pick off mid-spray. It expires after
+-- 1.25s so you can always move to another player.
+local stickySince = 0
+local function stickyValid(t, now)
+    if not t or not CONFIG.SilentSticky then return false end
+    if now - stickySince > 1.25 then return false end
+    local char = t.player and t.player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not (char and hum and hum.Health > 0 and t.part and t.part.Parent) then return false end
+    if not t.part:IsDescendantOf(char) then return false end
+    local myRoot = rootOf(LP)
+    if not myRoot then return false end
+    local cap = (CONFIG.SilentRange and CONFIG.SilentRange > 0) and CONFIG.SilentRange or math.huge
+    if (t.part.Position - myRoot.Position).Magnitude > cap then return false end
+    if CONFIG.SilentPriority == "Cursor" then
+        local cam = workspace.CurrentCamera
+        if not cam then return false end
+        local okV, sp = pcall(function() return cam:WorldToViewportPoint(t.part.Position) end)
+        if not (okV and sp and sp.Z > 0) then return false end
+        local mousePos = UIS:GetMouseLocation()
+        local ring = (tonumber(CONFIG.SilentFov) or 450) * 1.5
+        if (Vector2.new(sp.X, sp.Y) - mousePos).Magnitude > ring then return false end
+    end
+    return true
 end
 
 local function refreshSilentTarget()
@@ -273,8 +351,18 @@ local function refreshSilentTarget()
     local now = os.clock()
     if now - silentLastScan >= 0.05 then
         silentLastScan = now
-        silentTarget = selectTarget(CONFIG.SilentPart, CONFIG.SilentPriority,
+        local pick = selectTarget(CONFIG.SilentPart, CONFIG.SilentPriority,
             CONFIG.SilentFov, CONFIG.SilentRange, CONFIG.SilentWallCheck)
+        local keep = stickyValid(silentTarget, now)
+        -- A new pick has to be convincingly better than the held one, or the
+        -- lock bounces between two players every 50ms in a crowd.
+        local better = pick and (not keep or (pick.screen or math.huge) < (silentTarget.screen or math.huge) * 0.65)
+        if better then
+            silentTarget = pick
+            stickySince = now
+        elseif not keep then
+            silentTarget = nil
+        end
     end
     local t = silentTarget
     if t then
@@ -289,13 +377,14 @@ end
 
 -- One shot, one body. Shotguns call shoot() once per pellet in the same
 -- instant; re-picking per pellet would spread the blast across whoever is
--- nearest at that microsecond. The pick is pinned for 0.35s or until the
--- target dies, so every pellet of a blast lands on the same player.
+-- nearest at that microsecond. The pick is pinned for 0.22s (or until the
+-- target dies) - long enough to cover a blast and an auto burst, short enough
+-- that a macro-speed fight still re-targets on the next trigger pull.
 local lockedTarget, lockedAt = nil, 0
 local function targetForShot()
     local now = os.clock()
     local lt = lockedTarget
-    if lt and now - lockedAt < 0.35 then
+    if lt and now - lockedAt < 0.22 then
         local char = lt.player and lt.player.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if lt.part and lt.part.Parent and hum and hum.Health > 0 then return lt end
@@ -1253,10 +1342,12 @@ local API = {
         local reloading = be and be:FindFirstChild("Reload")
         local tool = LP.Character and LP.Character:FindFirstChildWhichIsA("Tool")
         local ammo = tool and tool:FindFirstChild("Ammo")
+        local lead = leadSeconds()
         return string.format(
-            "silent=%s hooked=%s mode=%s target=%s | reload=%s busy=%s | gun=%s ammo=%s | buy=%s %s | pack=%s",
+            "silent=%s hooked=%s mode=%s part=%s fov=%s lead=%.2fs target=%s | reload=%s busy=%s | gun=%s ammo=%s | buy=%s %s | pack=%s",
             tostring(CONFIG.SilentAim), tostring(GunHandler ~= nil and GunHandler.shoot == gunShootHook),
-            tostring(CONFIG.SilentPriority), st,
+            tostring(CONFIG.SilentPriority), tostring(CONFIG.SilentPart), tostring(CONFIG.SilentFov),
+            lead, st,
             tostring(CONFIG.AutoReload), tostring(reloading ~= nil and reloading.Value == true),
             tostring(tool and tool.Name), tostring(ammo and ammo.Value),
             tostring(CONFIG.BuyEnabled), BuyStats.last,
@@ -1364,8 +1455,26 @@ local function buildGui()
         Callback = function(v) CONFIG.SilentFov = v saveConfig() end,
     })
     combat:Slider({
-        Title = "Silent Prediction", Value = {Min = 0, Max = 0.4, Default = CONFIG.SilentPrediction}, Step = 0.005,
+        Title = "Silent Prediction", Desc = "Seconds of lead on the target's own velocity",
+        Value = {Min = 0, Max = 0.4, Default = CONFIG.SilentPrediction}, Step = 0.005,
         Callback = function(v) CONFIG.SilentPrediction = v saveConfig() end,
+    })
+    combat:Toggle({
+        Title = "Adaptive Lead",
+        Desc = "Add the measured network trip to the lead (half the round trip), capped at 0.25s",
+        Value = CONFIG.SilentAdaptiveLead,
+        Callback = function(s) CONFIG.SilentAdaptiveLead = s saveConfig() end,
+    })
+    combat:Slider({
+        Title = "Max Lead (studs)", Desc = "Cap on how far ahead the aim point may be placed",
+        Value = {Min = 0, Max = 120, Default = CONFIG.SilentMaxLead}, Step = 5,
+        Callback = function(v) CONFIG.SilentMaxLead = v saveConfig() end,
+    })
+    combat:Toggle({
+        Title = "Sticky Target",
+        Desc = "Keep the locked player while they stay inside 1.5x the ring, even if the cursor drifts",
+        Value = CONFIG.SilentSticky,
+        Callback = function(s) CONFIG.SilentSticky = s saveConfig() end,
     })
     combat:Slider({
         Title = "Silent Range (studs)", Desc = "0 = unlimited, but the gun's own Range still caps the raycast",
