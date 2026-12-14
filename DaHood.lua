@@ -51,13 +51,14 @@ local CONFIG = {
     SilentRange = 450,          -- studs, 0 = unlimited
     SilentShowCircle = true,
 
-    -- Whitelist: names silent aim must never pick. Stored as display names,
-    -- compared case-insensitively. ESP draws them in the ally colour.
+    -- Whitelist: players silent aim must never pick. Stored per entry as
+    -- {id=UserId, name=username, display=DisplayName}; UserId is what matches,
+    -- so a name change does not slip someone through.
     WhitelistEnabled = true,
     Whitelist = {},
     WhitelistEsp = true,
-    EspAllyColor = "#FF9AC8",   -- allies: light pink
-    EspEnemyColor = "#A24DFF",  -- enemies: violet, pairs with the pink
+    EspAllyColor = "#FFE066",   -- allies: yellow
+    EspEnemyColor = "#FF4040",  -- enemies: red
 
     -- Auto reload: the game's own AutoReload script calls
     -- MainEvent:FireServer("Reload", tool) when a magazine empties; same call,
@@ -76,9 +77,13 @@ local CONFIG = {
     BuyDelay = 0.28,            -- seconds between clicks
     BuyAuto = false,            -- re-buy whenever a wishlist shelf is in range
 
-    -- Shop ESP: glows the shelves you can buy from, sorted by distance because
-    -- Roblox renders ~31 Highlights at once. Guns and ammo green, food pink.
+    -- Shop ESP: marks where to buy. "Buildings" glows the store itself (the
+    -- shelves are the clickable bits, not what you need to find); "Shelves"
+    -- glows each named shelf instead. Guns and ammo green, food light pink.
     ShopEsp = true,
+    ShopEspMode = "Buildings",  -- Buildings | Shelves
+    ShopBuildingRadius = 40,    -- studs around a shelf cluster to survey
+    ShopBuildingMaxSize = 400,  -- ignore any model bigger than this (diagonal)
     ShopEspGuns = true,
     ShopEspAmmo = true,
     ShopEspFood = true,
@@ -101,6 +106,7 @@ local CONFIG = {
     EspDistance = true,
     EspTool = true,
     EspTracers = false,
+    EspTracerThickness = 2,     -- pixels; 1 is hairline, 3 is chunky
     EspChams = false,
     EspMaxDist = 2000,
 
@@ -227,25 +233,33 @@ local function isEnemy(plr)
 end
 
 -- ============ WHITELIST ============
--- Names, not UserIds: the config stays readable and survives a name change of
--- everyone except the person you care about. Lookup is a lowercased set, rebuilt
--- whenever the list or the toggle changes, so the aim scan stays a hash check.
+-- Entries are {id=UserId, name=username, display=DisplayName}. UserId is what
+-- matches at runtime, so a display-name change cannot slip someone through;
+-- the display name is only what the menu shows.
 local wlSet = {}
+local function wlKeyId(id) return "id:" .. tostring(id) end
+local function wlKeyName(name) return "name:" .. tostring(name or ""):lower() end
 local function wlRebuild()
     wlSet = {}
     local list = CONFIG.Whitelist
     if type(list) ~= "table" then return end
-    for _, n in ipairs(list) do
-        if type(n) == "string" and n ~= "" then wlSet[n:lower()] = true end
+    for _, e in ipairs(list) do
+        if type(e) == "table" then
+            if e.id then wlSet[wlKeyId(e.id)] = true end
+            if e.name then wlSet[wlKeyName(e.name)] = true end
+        elseif type(e) == "string" then
+            -- a v5 config stored bare usernames
+            wlSet[wlKeyName(e)] = true
+        end
     end
 end
 local function wlHas(plr)
     if not plr then return false end
-    local name = plr.Name
-    return name ~= nil and wlSet[name:lower()] == true
+    if wlSet[wlKeyId(plr.UserId)] then return true end
+    return wlSet[wlKeyName(plr.Name)] == true
 end
 -- Aim block, separate from colouring: turning the whole whitelist off should
--- still leave your friends pink in the ESP.
+-- still leave your friends yellow in the ESP.
 local function wlBlocksAim(plr)
     return CONFIG.WhitelistEnabled == true and wlHas(plr)
 end
@@ -775,6 +789,13 @@ local function shopCategoryColor(cat)
     elseif cat == "armor" then return colorFromHex(CONFIG.ShopEspArmorColor, Color3.fromRGB(138, 180, 255)) end
     return colorFromHex(CONFIG.ShopEspOtherColor, Color3.fromRGB(255, 255, 255))
 end
+local function shopCatLabel(cat)
+    if cat == "food" then return "FOOD SHOP" end
+    if cat == "gun" or cat == "ammo" then return "GUN SHOP" end
+    if cat == "armor" then return "ARMOR" end
+    return "SHOP"
+end
+
 -- A fixed pool. Highlights and Drawing texts are built once and reassigned;
 -- nothing is created or destroyed while the loop runs. Rebuilding per tick was
 -- why the tags lagged behind you: a macro-speed run crosses 50+ studs in the
@@ -784,9 +805,13 @@ end
 local SHOP_SLOT_MAX = 31           -- engine only draws ~31 Highlights at once
 local shopEspFolder = nil
 local shopSlots = {}               -- fixed pool: {highlight=, label=}
-local shopActive = {}              -- slot index -> {anchor=, name=, price=, cat=, dist=}
+local shopActive = {}              -- slot index -> target
 local shopIndex = {}               -- cached shelf list, rebuilt every 2s
 local shopIndexAt = 0
+local shopTargets = {}             -- resolved targets for the current mode
+local shopTargetsAt = 0
+local buildingCache = {}           -- quantised cluster centre -> {at=, models={}}
+local BUILDING_TTL = 10
 
 local function shopFolder()
     local f = shopEspFolder
@@ -817,7 +842,7 @@ local function shopSlot(i)
     if Drawing and Drawing.new then
         local ok, t = pcall(function()
             local d = Drawing.new("Text")
-            d.Size = 13
+            d.Size = 14
             d.Center = true
             d.Outline = true
             d.Visible = false
@@ -842,6 +867,9 @@ local function shopEspTeardown()
     shopActive = {}
     shopIndex = {}
     shopIndexAt = 0
+    shopTargets = {}
+    shopTargetsAt = 0
+    buildingCache = {}
     if shopEspFolder then pcall(function() shopEspFolder:Destroy() end) end
     shopEspFolder = nil
 end
@@ -877,6 +905,144 @@ local function shopClearSlots()
     shopActive = {}
 end
 
+-- Shelves to clusters. Each store is a tight knot of shelves; 45 studs of slack
+-- keeps a shop with two aisles together and separates it from the next block.
+local function shopClusters()
+    local clusters = {}
+    for _, e in ipairs(shopIndex) do
+        local anchor = e.anchor
+        if anchor.Parent then
+            local p = anchor.Position
+            local hit
+            for _, c in ipairs(clusters) do
+                if (c.pos - p).Magnitude <= 45 then hit = c break end
+            end
+            if hit then
+                hit.n = hit.n + 1
+                hit.pos = hit.pos + (p - hit.pos) / hit.n
+                hit.cats[e.cat] = (hit.cats[e.cat] or 0) + 1
+            else
+                clusters[#clusters + 1] = {pos = p, n = 1, cats = {[e.cat] = 1}}
+            end
+        end
+    end
+    for _, c in ipairs(clusters) do
+        local bestCat, bestN = "other", -1
+        for cat, n in pairs(c.cats) do
+            if n > bestN then bestCat, bestN = cat, n end
+        end
+        c.cat = bestCat
+    end
+    return clusters
+end
+
+-- The store around a cluster. Parts in a radius are counted against every
+-- ancestor Model; the fullest models under a size cap win. Nested chains are
+-- counted at each level, so the list is pruned to keep one model per region and
+-- a store split into shell + interior still lights whole.
+local function shopBuildingsAt(centre)
+    local ignore = {}
+    local ig = workspace:FindFirstChild("Ignored")
+    if ig then ignore[#ignore + 1] = ig end
+    local plrs = workspace:FindFirstChild("Players")
+    if plrs then ignore[#ignore + 1] = plrs end
+    if LP.Character then ignore[#ignore + 1] = LP.Character end
+    local params = OverlapParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = ignore
+    params.MaxParts = 500
+    local radius = tonumber(CONFIG.ShopBuildingRadius) or 40
+    local ok, parts = pcall(function()
+        return workspace:GetPartBoundsInRadius(centre + Vector3.new(0, 8, 0), radius, params)
+    end)
+    if not ok or not parts then return {} end
+    local counts = {}
+    for _, p in ipairs(parts) do
+        local node, depth = p.Parent, 0
+        while node and node ~= workspace and depth < 8 do
+            if node:IsA("Model") then counts[node] = (counts[node] or 0) + 1 end
+            node = node.Parent
+            depth = depth + 1
+        end
+    end
+    local sizeCap = tonumber(CONFIG.ShopBuildingMaxSize) or 400
+    local ranked = {}
+    for m, c in pairs(counts) do
+        local okB, _, size = pcall(function() return m:GetBoundingBox() end)
+        if okB and size and size.Magnitude <= sizeCap then
+            ranked[#ranked + 1] = {model = m, count = c, size = size.Magnitude}
+        end
+    end
+    table.sort(ranked, function(a, b)
+        if a.count ~= b.count then return a.count > b.count end
+        return a.size < b.size
+    end)
+    local out, top = {}, ranked[1]
+    if not top then return out end
+    local function covered(m)
+        for _, c in ipairs(out) do
+            if m == c or m:IsDescendantOf(c) then return true end
+        end
+        return false
+    end
+    for _, r in ipairs(ranked) do
+        if r.count >= top.count * 0.35 and not covered(r.model) then
+            out[#out + 1] = r.model
+            if #out >= 3 then break end
+        end
+    end
+    return out
+end
+
+local function shopBuildTargets()
+    local now = os.clock()
+    -- 5s floor even when nothing was found: GetPartBoundsInRadius per cluster
+    -- is the expensive part and must not run on every 0.2s pass.
+    if now - shopTargetsAt < 5 then return shopTargets end
+    shopTargetsAt = now
+    local out = {}
+    for _, c in ipairs(shopClusters()) do
+        local key = string.format("%d_%d_%d",
+            math.floor(c.pos.X / 20), math.floor(c.pos.Y / 20), math.floor(c.pos.Z / 20))
+        local cache = buildingCache[key]
+        if not cache or now - cache.at > BUILDING_TTL then
+            cache = {at = now, models = shopBuildingsAt(c.pos)}
+            buildingCache[key] = cache
+        end
+        local labelled = false
+        for _, m in ipairs(cache.models) do
+            if m.Parent then
+                local ok, cf, size = pcall(function() return m:GetBoundingBox() end)
+                if ok and cf and size then
+                    out[#out + 1] = {
+                        model = m, cat = c.cat,
+                        name = shopCatLabel(c.cat),
+                        price = nil,
+                        showLabel = not labelled,
+                        pos = cf.Position + Vector3.new(0, size.Y / 2 + 2, 0),
+                    }
+                    labelled = true
+                end
+            end
+        end
+    end
+    shopTargets = out
+    return shopTargets
+end
+
+local function shopShelfTargets()
+    local out = {}
+    for _, e in ipairs(shopIndex) do
+        if e.model.Parent and e.anchor.Parent then
+            out[#out + 1] = {
+                model = e.model, cat = e.cat, name = e.name, price = e.price,
+                showLabel = true, pos = e.anchor.Position + Vector3.new(0, 1.9, 0),
+            }
+        end
+    end
+    return out
+end
+
 -- Selection + highlight assignment. Runs at 5 Hz; the labels are positioned
 -- per frame further down, so the tags track your camera even mid-macro.
 spawnTask(function()
@@ -888,22 +1054,26 @@ spawnTask(function()
         end
         local myRoot = rootOf(LP)
         local cap = math.max(1, math.min(tonumber(CONFIG.ShopEspMaxHighlights) or 28, SHOP_SLOT_MAX))
-        if not CONFIG.ShopEsp or not myRoot or #shopIndex == 0 then
+        local raw
+        if CONFIG.ShopEspMode == "Shelves" then
+            raw = shopShelfTargets()
+        else
+            raw = shopBuildTargets()
+        end
+        if not CONFIG.ShopEsp or not myRoot or #raw == 0 then
             if #shopActive > 0 then shopClearSlots() end
         else
             local here = myRoot.Position
             local cands = {}
-            for _, e in ipairs(shopIndex) do
-                if e.model.Parent and e.anchor.Parent then
-                    table.insert(cands, {
-                        model = e.model, anchor = e.anchor, name = e.name,
-                        price = e.price, cat = e.cat,
-                        dist = (e.anchor.Position - here).Magnitude,
-                    })
-                end
+            for _, t in ipairs(raw) do
+                cands[#cands + 1] = {
+                    model = t.model, cat = t.cat, name = t.name, price = t.price,
+                    showLabel = t.showLabel, pos = t.pos,
+                    dist = (t.pos - here).Magnitude,
+                }
             end
             table.sort(cands, function(a, b) return a.dist < b.dist end)
-            -- Hysteresis: a shelf already lit keeps its slot while it stays
+            -- Hysteresis: a target already lit keeps its slot while it stays
             -- within 1.25x the cutoff. Without it the boundary flickers at
             -- macro speed and every flicker is a visible on/off pop.
             local prev = {}
@@ -914,23 +1084,17 @@ spawnTask(function()
             local chosen = {}
             for i = 1, math.min(cap, #cands) do chosen[i] = cands[i] end
             local cutoff = chosen[#chosen] and chosen[#chosen].dist or math.huge
-            local inChosen = {}
-            for i = 1, #chosen do inChosen[chosen[i].model] = true end
             for i = cap + 1, #cands do
                 local c = cands[i]
                 if c.dist > cutoff * 1.25 then break end
                 if prev[c.model] then
-                    -- swap out the farthest chosen shelf that is not itself
+                    -- swap out the farthest chosen target that is not itself
                     -- already lit, so the set stays stable while stationary
                     local victim
                     for j = #chosen, 1, -1 do
                         if not prev[chosen[j].model] then victim = j break end
                     end
-                    if victim then
-                        inChosen[chosen[victim].model] = nil
-                        chosen[victim] = c
-                        inChosen[c.model] = true
-                    end
+                    if victim then chosen[victim] = c end
                 end
             end
 
@@ -942,7 +1106,7 @@ spawnTask(function()
                     local h = s.highlight
                     if h then
                         -- Adornee assignment re-commits the highlight; only
-                        -- touch it when the shelf actually changed.
+                        -- touch it when the target actually changed.
                         if h.Adornee ~= c.model then h.Adornee = c.model end
                         h.FillColor = col
                         h.OutlineColor = col
@@ -951,7 +1115,7 @@ spawnTask(function()
                     local label = s.label
                     if label then
                         label.Color = col
-                        label.Text = string.format("%s  $%d", c.name, math.floor(c.price or 0))
+                        label.Text = c.name
                     end
                     nextActive[i] = c
                 end
@@ -984,11 +1148,11 @@ trackConn(RunService.RenderStepped:Connect(function()
         local label = s and s.label
         if label then
             local a = shopActive[i]
-            if a and labelOn and a.dist <= maxDist and a.anchor.Parent then
-                local sp = camera:WorldToViewportPoint(a.anchor.Position + Vector3.new(0, 1.9, 0))
+            if a and a.showLabel and labelOn and a.dist <= maxDist then
+                local sp = camera:WorldToViewportPoint(a.pos)
                 if sp.Z > 0 then
                     label.Position = Vector2.new(sp.X, sp.Y)
-                    label.Text = string.format("%s  $%d  [%d]", a.name, math.floor(a.price or 0), math.floor(a.dist))
+                    label.Text = string.format("%s  [%d]", a.name, math.floor(a.dist))
                     label.Visible = true
                 elseif label.Visible then
                     label.Visible = false
@@ -1102,8 +1266,8 @@ trackConn(RunService.RenderStepped:Connect(function()
                         local cx = (x1 + x2) / 2
                         local isFoe = not (CONFIG.WhitelistEsp and wlHas(plr))
                         local col = isFoe
-                            and espColor(CONFIG.EspEnemyColor, Color3.fromRGB(162, 77, 255))
-                            or espColor(CONFIG.EspAllyColor, Color3.fromRGB(255, 154, 200))
+                            and espColor(CONFIG.EspEnemyColor, Color3.fromRGB(255, 64, 64))
+                            or espColor(CONFIG.EspAllyColor, Color3.fromRGB(255, 224, 102))
                         if CONFIG.EspBoxes then
                             s.box.Visible = true
                             s.box.Color = col
@@ -1172,7 +1336,7 @@ trackConn(RunService.RenderStepped:Connect(function()
                         if CONFIG.EspTracers then
                             s.tracer.Visible = true
                             s.tracer.Color = col
-                            s.tracer.Thickness = 1
+                            s.tracer.Thickness = math.clamp(tonumber(CONFIG.EspTracerThickness) or 2, 1, 6)
                             s.tracer.Transparency = 0.7
                             s.tracer.From = Vector2.new(vp.X / 2, vp.Y)
                             s.tracer.To = Vector2.new(cx, (y1 + y2) / 2)
@@ -1435,10 +1599,17 @@ local API = {
     wlAdd = function(name)
         local key = tostring(name or ""):lower()
         if key == "" then return false end
-        for _, n in ipairs(CONFIG.Whitelist) do
-            if n:lower() == key then return false end
+        local target = Players:FindFirstChild(tostring(name))
+        if not target then
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p.DisplayName:lower() == key then target = p break end
+            end
         end
-        table.insert(CONFIG.Whitelist, tostring(name))
+        if not target then return false end
+        for _, e in ipairs(CONFIG.Whitelist) do
+            if type(e) == "table" and e.id == target.UserId then return false end
+        end
+        table.insert(CONFIG.Whitelist, { id = target.UserId, name = target.Name, display = target.DisplayName })
         wlRebuild()
         saveConfig()
         return true
@@ -1446,7 +1617,14 @@ local API = {
     wlRemove = function(name)
         local key = tostring(name or ""):lower()
         for i = #CONFIG.Whitelist, 1, -1 do
-            if CONFIG.Whitelist[i]:lower() == key then
+            local e = CONFIG.Whitelist[i]
+            local hit = false
+            if type(e) == "table" then
+                hit = (e.name and e.name:lower() == key) or (e.display and e.display:lower() == key)
+            elseif type(e) == "string" then
+                hit = e:lower() == key
+            end
+            if hit then
                 table.remove(CONFIG.Whitelist, i)
                 wlRebuild()
                 saveConfig()
@@ -1456,7 +1634,15 @@ local API = {
         return false
     end,
     wlList = function()
-        return table.concat(CONFIG.Whitelist, ", ")
+        local out = {}
+        for _, e in ipairs(CONFIG.Whitelist) do
+            if type(e) == "table" then
+                out[#out + 1] = e.display or e.name or tostring(e.id)
+            else
+                out[#out + 1] = tostring(e)
+            end
+        end
+        return table.concat(out, ", ")
     end,
     toggleGui = function() return toggleGuiWindow and toggleGuiWindow() end,
     applyPack = function(name) return applyPack(name) end,
@@ -1585,23 +1771,66 @@ local function buildGui()
     -- ---- Whitelist tab ----
     -- WindUI's dropdown is multi-select and carries its own search bar, so the
     -- whole list is one widget: open it, type to filter, click to tick or untick.
+    -- Labels are DisplayNames; the entry behind each label carries the UserId,
+    -- which is what the runtime actually matches on.
+    local wlByLabel = {}
+
+    local function wlEntryFor(plr)
+        return { id = plr.UserId, name = plr.Name, display = plr.DisplayName }
+    end
+
     local function whitelistValues()
-        local list, seen = {}, {}
+        wlByLabel = {}
+        local labels, used = {}, {}
+        local function push(label, entry)
+            if used[label] then label = label .. " (@" .. tostring(entry.name or entry.id) .. ")" end
+            used[label] = true
+            labels[#labels + 1] = label
+            wlByLabel[label] = entry
+        end
         for _, p in ipairs(Players:GetPlayers()) do
             if p ~= LP then
-                list[#list + 1] = p.Name
-                seen[p.Name:lower()] = true
+                local e = wlEntryFor(p)
+                push((e.display and e.display ~= "") and e.display or e.name, e)
             end
         end
-        -- keep names that are ticked but not in the server right now
-        for _, n in ipairs(CONFIG.Whitelist or {}) do
-            if type(n) == "string" and n ~= "" and not seen[n:lower()] then
-                list[#list + 1] = n
-                seen[n:lower()] = true
+        -- entries ticked but not in the server keep their saved display name
+        for _, e in ipairs(CONFIG.Whitelist or {}) do
+            if type(e) == "table" and e.id then
+                local here = false
+                for _, p in ipairs(Players:GetPlayers()) do
+                    if p.UserId == e.id then here = true break end
+                end
+                if not here then
+                    push((e.display and e.display ~= "") and e.display or tostring(e.name or e.id), e)
+                end
+            elseif type(e) == "string" then
+                push(e, { name = e, display = e })
             end
         end
-        table.sort(list, function(a, b) return a:lower() < b:lower() end)
-        return list
+        table.sort(labels, function(a, b) return a:lower() < b:lower() end)
+        return labels
+    end
+
+    -- Labels that are currently ticked, recomputed from the union of stored
+    -- entries and the label map just built.
+    local function wlCurrentLabels()
+        local out = {}
+        for label, e in pairs(wlByLabel) do
+            for _, s in ipairs(CONFIG.Whitelist or {}) do
+                if type(s) == "table" then
+                    if (s.id and e.id and s.id == e.id)
+                        or (not s.id and s.name and e.name and s.name:lower() == e.name:lower()) then
+                        out[#out + 1] = label
+                        break
+                    end
+                elseif type(s) == "string" and e.name and s:lower() == e.name:lower() then
+                    out[#out + 1] = label
+                    break
+                end
+            end
+        end
+        return out
     end
 
     local wl = window:Tab({Title = "Whitelist", Icon = "users"})
@@ -1618,19 +1847,22 @@ local function buildGui()
         Values = whitelistValues(),
         Multi = true,
         SearchBarEnabled = true,
-        Value = (function()
-            local v = {}
-            for i, n in ipairs(CONFIG.Whitelist or {}) do v[i] = n end
-            return v
-        end)(),
+        Value = wlCurrentLabels(),
         Callback = function(v)
-            local names = {}
+            local list, seen = {}, {}
             if type(v) == "table" then
-                for _, n in ipairs(v) do
-                    if type(n) == "string" and n ~= "" then names[#names + 1] = n end
+                for _, label in ipairs(v) do
+                    local e = wlByLabel[label]
+                    if e then
+                        local key = e.id and wlKeyId(e.id) or wlKeyName(e.name)
+                        if not seen[key] then
+                            seen[key] = true
+                            list[#list + 1] = { id = e.id, name = e.name, display = e.display }
+                        end
+                    end
                 end
             end
-            CONFIG.Whitelist = names
+            CONFIG.Whitelist = list
             wlRebuild()
             saveConfig()
         end,
@@ -1642,7 +1874,7 @@ local function buildGui()
             local values = whitelistValues()
             wlDrop.Values = values
             wlDrop:Refresh(values)
-            pcall(function() wlDrop:Select(CONFIG.Whitelist) end)
+            pcall(function() wlDrop:Select(wlCurrentLabels()) end)
             print(string.format("[DaHood] whitelist: %d ticked, %d names listed",
                 #(CONFIG.Whitelist or {}), #values))
         end,
@@ -1663,18 +1895,18 @@ local function buildGui()
     wl:Section({Title = "ESP colours"})
     wl:Toggle({
         Title = "Colour Whitelisted Players",
-        Desc = "Ticked players draw pink; everyone else draws in the enemy colour",
+        Desc = "Ticked players draw yellow; everyone else draws red",
         Value = CONFIG.WhitelistEsp,
         Callback = function(s) CONFIG.WhitelistEsp = s saveConfig() end,
     })
     wl:Colorpicker({
-        Title = "Ally Colour", Desc = "Default light pink",
-        Default = espColor(CONFIG.EspAllyColor, Color3.fromRGB(255, 154, 200)),
+        Title = "Ally Colour", Desc = "Default yellow",
+        Default = espColor(CONFIG.EspAllyColor, Color3.fromRGB(255, 224, 102)),
         Callback = function(c) CONFIG.EspAllyColor = "#" .. c:ToHex() saveConfig() end,
     })
     wl:Colorpicker({
-        Title = "Enemy Colour", Desc = "Default violet, pairs with the pink",
-        Default = espColor(CONFIG.EspEnemyColor, Color3.fromRGB(162, 77, 255)),
+        Title = "Enemy Colour", Desc = "Default red",
+        Default = espColor(CONFIG.EspEnemyColor, Color3.fromRGB(255, 64, 64)),
         Callback = function(c) CONFIG.EspEnemyColor = "#" .. c:ToHex() saveConfig() end,
     })
 
@@ -1725,24 +1957,43 @@ local function buildGui()
 
     shop:Section({Title = "Shop ESP (where to buy)"})
     shop:Toggle({
-        Title = "Highlight Shelves",
-        Desc = "Glow the buyable shelves through walls, nearest first",
+        Title = "Shop ESP",
+        Desc = "Glow the shop through walls, nearest first",
         Value = CONFIG.ShopEsp,
         Callback = function(s) CONFIG.ShopEsp = s saveConfig() end,
     })
-    shop:Toggle({Title = "Guns", Value = CONFIG.ShopEspGuns,
+    shop:Dropdown({
+        Title = "What Glows",
+        Desc = "Buildings = the store itself. Shelves = the individual buyable stand",
+        Values = {"Buildings", "Shelves"},
+        Value = CONFIG.ShopEspMode,
+        Callback = function(v) CONFIG.ShopEspMode = v shopTargetsAt = 0 saveConfig() end,
+    })
+    shop:Slider({
+        Title = "Building Survey Radius",
+        Desc = "Studs around a shelf cluster that get searched for the store model",
+        Value = {Min = 15, Max = 100, Default = CONFIG.ShopBuildingRadius}, Step = 5,
+        Callback = function(v) CONFIG.ShopBuildingRadius = v buildingCache = {} saveConfig() end,
+    })
+    shop:Slider({
+        Title = "Max Building Size",
+        Desc = "Diagonal in studs. Anything bigger is map, not a store",
+        Value = {Min = 100, Max = 1200, Default = CONFIG.ShopBuildingMaxSize}, Step = 25,
+        Callback = function(v) CONFIG.ShopBuildingMaxSize = v buildingCache = {} saveConfig() end,
+    })
+    shop:Toggle({Title = "Guns (green)", Value = CONFIG.ShopEspGuns,
         Callback = function(s) CONFIG.ShopEspGuns = s saveConfig() end})
-    shop:Toggle({Title = "Ammo", Value = CONFIG.ShopEspAmmo,
+    shop:Toggle({Title = "Ammo (green)", Value = CONFIG.ShopEspAmmo,
         Callback = function(s) CONFIG.ShopEspAmmo = s saveConfig() end})
-    shop:Toggle({Title = "Food", Value = CONFIG.ShopEspFood,
+    shop:Toggle({Title = "Food (pink)", Value = CONFIG.ShopEspFood,
         Callback = function(s) CONFIG.ShopEspFood = s saveConfig() end})
     shop:Toggle({Title = "Armor", Value = CONFIG.ShopEspArmor,
         Callback = function(s) CONFIG.ShopEspArmor = s saveConfig() end})
     shop:Toggle({Title = "Everything Else", Value = CONFIG.ShopEspOther,
         Callback = function(s) CONFIG.ShopEspOther = s saveConfig() end})
     shop:Toggle({
-        Title = "Name / Price / Distance Tag",
-        Desc = "Text above each lit shelf inside the tag distance",
+        Title = "Name Tag",
+        Desc = "GUN SHOP / FOOD SHOP over the building inside the tag distance",
         Value = CONFIG.ShopEspLabels,
         Callback = function(s) CONFIG.ShopEspLabels = s saveConfig() end,
     })
@@ -1752,7 +2003,7 @@ local function buildGui()
         Callback = function(v) CONFIG.ShopEspLabelDist = v saveConfig() end,
     })
     shop:Slider({
-        Title = "Max Lit Shelves", Desc = "Roblox draws ~31 Highlights at once",
+        Title = "Max Lit Targets", Desc = "Roblox draws ~31 Highlights at once",
         Value = {Min = 5, Max = 31, Default = CONFIG.ShopEspMaxHighlights}, Step = 1,
         Callback = function(v) CONFIG.ShopEspMaxHighlights = v saveConfig() end,
     })
@@ -1810,6 +2061,10 @@ local function buildGui()
         Callback = function(s) CONFIG.EspTool = s saveConfig() end})
     vis:Toggle({Title = "Tracers", Value = CONFIG.EspTracers,
         Callback = function(s) CONFIG.EspTracers = s saveConfig() end})
+    vis:Slider({
+        Title = "Tracer Thickness", Value = {Min = 1, Max = 6, Default = CONFIG.EspTracerThickness}, Step = 1,
+        Callback = function(v) CONFIG.EspTracerThickness = v saveConfig() end,
+    })
     vis:Toggle({Title = "Chams (Highlight)", Value = CONFIG.EspChams,
         Callback = function(s) CONFIG.EspChams = s saveConfig() end})
     vis:Slider({
