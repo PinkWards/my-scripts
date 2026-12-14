@@ -276,6 +276,10 @@ loadEspConfig()
 
 local Runtime = {alive = true, connections = {}, scanThread = nil, guiThread = nil, streamThread = nil, afkThread = nil}
 local guiWindow = nil
+local guiTabs = {}
+-- forward declaration: the API table (built before the GUI) exposes selectTab,
+-- and the pane repair lives with the GUI builder further down
+local ensureTabPane
 local guiVisible = true
 local lastGuiToggleAt = -10
 local originalStreamRadius = nil
@@ -2376,6 +2380,15 @@ local API = {
         return true
     end,
     toggleGui = function() return toggleGuiWindow() end,
+    selectTab = function(i)
+        local t = guiTabs[tonumber(i) or 0]
+        if not t or not t.Select then return false end
+        local ok = pcall(function() t:Select() end)
+        -- the library flips Selected inside its own thread; the pane walk runs
+        -- on the GUI thread, so give it a frame before reporting
+        task.delay(0.2, function() pcall(ensureTabPane) end)
+        return ok
+    end,
     setRarities = function(list)
         if type(list) ~= "table" then return false end
         local set = {}
@@ -2481,6 +2494,31 @@ local function buildGui()
         "https://github.com/Footagesus/WindUI/releases/latest/download/main.lua",
     }
     local WindUI, lastErr = nil, nil
+    -- WindUI resolves gethui() once, while its chunk runs, and parents its
+    -- ScreenGui there. On this executor gethui() is a ScreenGui inside CoreGui,
+    -- and a ScreenGui nested in a ScreenGui is never drawn -- the window
+    -- existed, reported every child, and painted nothing. Swapping the global
+    -- for the duration of the load makes the library build into PlayerGui from
+    -- the first instruction, so its layout is computed against a real surface.
+    -- Reparenting afterwards instead leaves an empty content pane: the scroll
+    -- frames measured themselves at zero inside the dead container.
+    local pg = player:FindFirstChild("PlayerGui")
+    -- A previous run leaves its ScreenGui behind when the window object is
+    -- destroyed but the container is not; two copies stack and the dead one
+    -- still answers FindFirstChild, which made every probe read the old build.
+    if pg then
+        for _, old in ipairs(pg:GetChildren()) do
+            if old:IsA("ScreenGui") and old.Name == "WindUI" then
+                pcall(function() old:Destroy() end)
+            end
+        end
+    end
+    local realGethui = G.gethui
+    local swapped = false
+    if pg and type(realGethui) == "function" then
+        pcall(function() G.gethui = function() return pg end end)
+        swapped = G.gethui ~= realGethui
+    end
     for _, url in ipairs(urls) do
         local okLib, lib = pcall(function()
             return loadstring(game:HttpGet(url))()
@@ -2492,6 +2530,7 @@ local function buildGui()
         lastErr = lib
         task.wait(2)
     end
+    if swapped then pcall(function() G.gethui = realGethui end) end
     if not WindUI then
         warn("[SunlitESP] WindUI failed to load (" .. tostring(lastErr) .. ") - ESP continues without GUI; use getgenv().SunlitESP API")
         return
@@ -2500,15 +2539,30 @@ local function buildGui()
         Title = "Sunlit ESP",
         Icon = "sparkles",
         Folder = "SunlitMeadowESP",
-        Size = UDim2.fromOffset(440, 340),
-        MinSize = Vector2.new(360, 280),
+        Size = UDim2.fromOffset(620, 440),
+        MinSize = Vector2.new(460, 340),
         Theme = "Dark",
         -- no ToggleKey here: RightShift show/hide is handled by our own
         -- InputBegan handler below (WindUI's built-in toggle proved unreliable)
     })
+    -- The library ships DisplayOrder = -99999, which draws the window under the
+    -- game's own HUD. Lift it once it exists.
+    if pg then
+        local sg = pg:FindFirstChild("WindUI")
+        if sg and sg:IsA("ScreenGui") then
+            pcall(function()
+                sg.DisplayOrder = 100
+                sg.IgnoreGuiInset = true
+                sg.ResetOnSpawn = false
+            end)
+        end
+    end
     guiWindow = window
     guiVisible = true
     local tab = window:Tab({Title = "Horse ESP", Icon = "eye"})
+    -- Kept because the library's tab objects are the only handle that knows
+    -- which pane is selected; the window object does not expose Tabs reliably.
+    guiTabs = {tab}
 
     tab:Toggle({
         Title = "ESP Enabled",
@@ -2652,6 +2706,7 @@ local function buildGui()
     })
 
     local afkTab = window:Tab({Title = "AFK Farm", Icon = "moon"})
+    guiTabs[#guiTabs + 1] = afkTab
 
     afkTab:Toggle({
         Title = "AFK Catch Loop",
@@ -2935,11 +2990,26 @@ trackConn(RunService.RenderStepped:Connect(function()
     if dt > 0 then hudFps = hudFps * 0.9 + (1 / dt) * 0.1 end
 end))
 
-local function hudParent()    if type(gethui) == "function" then
-        local ok, h = pcall(gethui)
-        if ok and h then return h end
-    end
+local function hudParent()
+    -- PlayerGui, not gethui(): this executor's gethui() is a ScreenGui inside
+    -- CoreGui, and a ScreenGui parented to another ScreenGui is never drawn.
     return player:FindFirstChild("PlayerGui")
+end
+
+-- Anything the UI library left inside that hidden container gets moved where
+-- it can actually paint.
+local function rehomeGuis()
+    local pg = player:FindFirstChild("PlayerGui")
+    if not pg or type(gethui) ~= "function" then return 0 end
+    local ok, src = pcall(gethui)
+    if not ok or not src or src == pg then return 0 end
+    local moved = 0
+    for _, child in ipairs(src:GetChildren()) do
+        if child:IsA("ScreenGui") then
+            if pcall(function() child.Parent = pg end) then moved = moved + 1 end
+        end
+    end
+    return moved
 end
 
 local function ensureHud()
@@ -2955,7 +3025,7 @@ local function ensureHud()
     sg.DisplayOrder = 999999
     local lbl = Instance.new("TextLabel")
     lbl.Name = "Readout"
-    lbl.Position = UDim2.fromOffset(10, 8)
+    lbl.Position = UDim2.fromOffset(10, 44)   -- clear of the Roblox topbar
     lbl.Size = UDim2.fromOffset(470, 62)
     lbl.BackgroundColor3 = Color3.fromRGB(12, 12, 16)
     lbl.BackgroundTransparency = 0.2
@@ -3005,10 +3075,88 @@ local function refreshHud()
     if hudLabel.Text ~= text then hudLabel.Text = text end
 end
 
+-- WindUI builds a "This tab is Empty" placeholder inside every tab container on
+-- a spawned thread, and hides it only when a later child is added to that
+-- container. Element creation can win that race, and when it does the
+-- placeholder stays visible on top of the real controls: a window that reports
+-- every widget in GetDescendants while showing nothing but "This tab is Empty".
+local function sweepEmptyPages()
+    local pg = player:FindFirstChild("PlayerGui")
+    local sg = pg and pg:FindFirstChild("WindUI")
+    if not sg then return 0 end
+    local killed = 0
+    for _, d in ipairs(sg:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Text == "This tab is Empty" then
+            local holder = d.Parent
+            if holder and holder:IsA("Frame") and pcall(function() holder:Destroy() end) then
+                killed = killed + 1
+            end
+        end
+    end
+    return killed
+end
+
+-- The selected tab's container is switched on inside another spawned thread by
+-- SelectTab -- but only the canvas itself. WindUI's tab wrapper Frames ship
+-- Visible = false and are never re-shown, and a hidden ancestor discards the
+-- whole subtree: every control reported Visible = true, sat at sane screen
+-- coordinates, and painted nothing. Walk the selected tab's parents upward and
+-- un-hide whatever is in the way.
+function ensureTabPane()
+    local fixed = 0
+    local picked = nil
+    for _, t in ipairs(guiTabs) do
+        if t and t.Selected and t.ContainerFrame then picked = t break end
+    end
+    if not picked then picked = guiTabs[1] end
+    if not picked or not picked.ContainerFrame then return 0 end
+    local p, depth = picked.ContainerFrame, 0
+    while p and depth < 10 do
+        if p:IsA("GuiObject") and not p.Visible then
+            p.Visible = true
+            fixed = fixed + 1
+        end
+        if p:IsA("ScreenGui") then break end
+        p = p.Parent
+        depth = depth + 1
+    end
+    -- the sibling panes the library already hid stay hidden; only the wrapper
+    -- chain above the selected canvas is repaired, so tabs do not stack
+    for _, t in ipairs(guiTabs) do
+        local cf = t and t.ContainerFrame
+        if cf and t ~= picked and cf:IsA("GuiObject") and cf.Visible then
+            cf.Visible = false
+        end
+    end
+    return fixed
+end
+
 Runtime.guiThread = task.spawn(function()
     local ok, err = pcall(buildGui)
     if not ok and Runtime.alive then
         warn("[SunlitESP] GUI build failed: " .. tostring(err))
+    end
+    -- WindUI ships gethui()-parented on some builds; anything it left in the
+    -- dead container gets moved where it can paint.
+    local moved = rehomeGuis()
+    if moved > 0 then print("[SunlitESP] moved " .. moved .. " ScreenGui(s) into PlayerGui") end
+    -- Repeated passes: the placeholder is created on its own thread and can
+    -- land after the first sweep on a slow frame.
+    local swept, fixed = 0, 0
+    for _ = 1, 10 do
+        if not Runtime.alive then return end
+        swept = swept + sweepEmptyPages()
+        fixed = fixed + ensureTabPane()
+        task.wait(0.3)
+    end
+    if swept > 0 then print("[SunlitESP] cleared " .. swept .. " empty-tab placeholder(s)") end
+    if fixed > 0 then print("[SunlitESP] un-hid " .. fixed .. " tab container(s)") end
+    -- Tab switches re-hide and re-show the same wrappers on library threads.
+    -- One cheap check a second keeps the pane paintable for the session.
+    while Runtime.alive do
+        local okPass, err = pcall(ensureTabPane)
+        if not okPass then noteStepError("tabpane", err) end
+        task.wait(1)
     end
 end)
 
