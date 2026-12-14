@@ -396,12 +396,19 @@ end
 -- ============ DRAWINGS ============ --
 local setsByModel = {}
 
+-- Named list, not pairs(): a set also carries cached strings and timestamps,
+-- and the old pairs() sweep would try to read .Visible off a number.
+local DRAW_KEYS = {"box", "rarity", "info", "dist", "tracer"}
+
 local function newDrawing(kind)
     local d = Drawing.new(kind)
     d.Visible = false
     return d
 end
 
+-- Style that never changes is written once here instead of every frame per
+-- horse. This game can stream in a whole meadow of wilds at once, and each
+-- property write is an executor C call.
 local function setFor(key)
     local s = setsByModel[key]
     if not s then
@@ -411,20 +418,43 @@ local function setFor(key)
             info = newDrawing("Text"),
             dist = newDrawing("Text"),
             tracer = newDrawing("Line"),
+            -- caches: text is rebuilt at TEXT_HZ, colour only on change
+            textAt = -1, mode = nil, rarityText = nil, curCol = nil,
+            labelText = nil, kindText = nil,
         }
+        s.box.Thickness = 3
+        s.box.Filled = false
+        s.rarity.Center = true
+        s.info.Size = 12
+        s.info.Center = true
+        s.info.Color = Color3.new(0.92, 0.92, 0.92)
+        s.dist.Size = 14
+        s.dist.Center = true
+        s.dist.Color = Color3.new(0.95, 0.95, 0.95)
+        s.tracer.Thickness = 2
+        s.tracer.Transparency = 0.85
         setsByModel[key] = s
     end
     return s
 end
 
 local function hideSet(s)
-    for _, d in pairs(s) do d.Visible = false end
+    for _, k in ipairs(DRAW_KEYS) do
+        local d = s[k]
+        if d and d.Visible then d.Visible = false end
+    end
+    s.mode = nil
+    s.rarityText = nil
+    s.textAt = -1
 end
 
 local function removeSet(model)
     local s = setsByModel[model]
     if s then
-        for _, d in pairs(s) do pcall(function() d:Remove() end) end
+        for _, k in ipairs(DRAW_KEYS) do
+            local d = s[k]
+            if d then pcall(function() d:Remove() end) end
+        end
         setsByModel[model] = nil
     end
 end
@@ -493,6 +523,38 @@ local function exploreMinString()
     return #parts > 0 and table.concat(parts, "+") or "Any"
 end
 
+-- Classification is the expensive half of a rescan: Genetics.rarity runs up to
+-- three candidate shapes per horse, each with four flag helpers, plus a
+-- bounding-box read -- and the scan ticks twice a second. A wild's attributes
+-- are fixed once it streams in, so memoise on the attribute signature and only
+-- redo the work when the signature actually moves, or once every
+-- INFO_RECLASS_EVERY scans so a late LassoPrompt can still correct the tier.
+local INFO_RECLASS_EVERY = 20
+local infoCache = setmetatable({}, {__mode = "k"})
+
+local function wildSignature(at)
+    return table.concat({
+        tostring(at.Breed), tostring(at.Coat), tostring(at.Pattern),
+        tostring(at.Markings), tostring(at.Shade), tostring(at.White),
+        tostring(at.Appaloosa), tostring(at.Eyes), tostring(at.Glow),
+        tostring(at.Albino),
+    }, "|")
+end
+
+local function infoForWild(model, at)
+    local sig = wildSignature(at)
+    local c = infoCache[model]
+    if c and c.sig == sig and (c.uses or 0) < INFO_RECLASS_EVERY then
+        c.uses = (c.uses or 0) + 1
+        return c.info, c.height
+    end
+    if c then promptTierCache[model] = nil end
+    local info = classifyFromAttributes(at, model)
+    local height = modelHeight(model)
+    infoCache[model] = {sig = sig, info = info, height = height, uses = 0}
+    return info, height
+end
+
 local function collectEntries(includeBelowMin)
     local out = {}
 
@@ -501,8 +563,7 @@ local function collectEntries(includeBelowMin)
         if wild then
             for _, model in ipairs(wild:GetChildren()) do
                 if model:IsA("Model") then
-                    local info = classifyFromAttributes(model:GetAttributes(), model)
-                    local height = modelHeight(model)
+                    local info, height = infoForWild(model, model:GetAttributes())
                     local mid = model:GetAttribute("MountId")
                     if includeBelowMin or CONFIG.Rarities[info.id] then
                         out[#out + 1] = {model = model, key = model, kind = "wild", info = info, height = height, mountId = mid and tostring(mid) or nil}
@@ -937,6 +998,11 @@ trackConn(RunService.Heartbeat:Connect(function()
     end
 end))
 
+-- Labels are rebuilt at TEXT_HZ, geometry every frame. A meadow streams in a
+-- lot of wilds at once and the old loop formatted three strings and pushed
+-- ~20 Drawing properties per horse per frame -- pure garbage on a small CPU.
+local TEXT_HZ = 0.1
+
 trackConn(RunService.RenderStepped:Connect(function()
     if not Runtime.alive then return end
     local camera = workspace.CurrentCamera
@@ -944,88 +1010,111 @@ trackConn(RunService.RenderStepped:Connect(function()
 
     local vp = camera.ViewportSize
     local tracerFrom = Vector2.new(vp.X / 2, vp.Y - 2)
+    local camPos = camera.CFrame.Position
+    local showTracers = CONFIG.ShowTracers
+    local maxDist = CONFIG.MaxDistance
+    local now = os.clock()
 
     for _, entry in ipairs(entries) do
         local s = setFor(entry.key)
         local pos = entryPosition(entry)
-        local camPos = camera.CFrame.Position
-        if not pos or (pos - camPos).Magnitude > CONFIG.MaxDistance then
+        if not pos or (pos - camPos).Magnitude > maxDist then
             hideSet(s)
         else
             local center = project(camera, pos)
             local top = project(camera, pos + Vector3.new(0, entry.height * 0.5, 0))
             local bottom = project(camera, pos - Vector3.new(0, entry.height * 0.5, 0))
+            local col = entry.info.color
             if not center or not top or not bottom then
                 -- off-screen/behind: show a screen-edge indicator so the
                 -- horse is visible from anywhere, with direction + distance
                 local edgePos, arrow = edgeIndicator(camera, pos)
                 local dist = (pos - camPos).Magnitude
-                s.box.Visible = false
-                s.info.Visible = false
-                s.dist.Visible = false
-                s.rarity.Visible = true
-                s.rarity.Text = string.format("%s %s [%d studs]", arrow, entry.info.id, math.floor(dist))
-                s.rarity.Size = 17
-                s.rarity.Center = true
-                s.rarity.Color = entry.info.color
+                if s.mode ~= "edge" then
+                    s.mode = "edge"
+                    s.box.Visible = false
+                    s.info.Visible = false
+                    s.dist.Visible = false
+                    s.rarity.Visible = true
+                    s.rarity.Size = 17
+                end
+                if (now - s.textAt) >= TEXT_HZ then
+                    s.textAt = now
+                    s.rarityText = string.format("%s %s [%d studs]", arrow, entry.info.id, math.floor(dist))
+                end
+                if s.rarityText and s.rarity.Text ~= s.rarityText then s.rarity.Text = s.rarityText end
+                if s.curCol ~= col then
+                    s.curCol = col
+                    s.rarity.Color = col
+                    s.tracer.Color = col
+                end
                 s.rarity.Position = edgePos
-                s.tracer.Visible = CONFIG.ShowTracers
-                s.tracer.Color = entry.info.color
-                s.tracer.Thickness = 2
-                s.tracer.Transparency = 0.85
-                s.tracer.From = tracerFrom
-                s.tracer.To = edgePos
+                if s.tracer.Visible ~= showTracers then s.tracer.Visible = showTracers end
+                if showTracers then
+                    s.tracer.From = tracerFrom
+                    s.tracer.To = edgePos
+                end
             else
                 local h = math.abs(bottom.Y - top.Y)
                 local w = math.max(h * 0.9, 6)
                 local x = top.X - w / 2
                 local y = math.min(top.Y, bottom.Y)
                 local dist = (pos - camPos).Magnitude
-
-                    if h >= 8 then
-                        s.box.Visible = true
-                        s.box.Color = entry.info.color
-                        s.box.Thickness = 3
-                        s.box.Position = Vector2.new(x, y)
-                        s.box.Size = Vector2.new(w, h)
-                        s.box.Filled = false
-                    else
-                        s.box.Visible = false
-                    end
-
-                    local labelX = center.X
+                local labelX = center.X
+                if s.mode ~= "box" then
+                    s.mode = "box"
                     s.rarity.Visible = true
-                    s.rarity.Text = entry.info.id .. (entry.info.albino and " ALBINO" or "")
-                        .. string.format(" [%d studs]", math.floor(dist))
                     s.rarity.Size = 18
-                    s.rarity.Center = true
-                    s.rarity.Color = entry.info.color
-                    s.rarity.Position = Vector2.new(labelX, y - 34)
-
-                    local second = entry.info.name or (tostring(entry.info.breed) .. " " .. tostring(entry.info.coat))
                     s.info.Visible = true
-                    s.info.Text = second
-                    s.info.Size = 12
-                    s.info.Center = true
-                    s.info.Color = Color3.new(0.92, 0.92, 0.92)
-                    s.info.Position = Vector2.new(labelX, y - 18)
-
                     s.dist.Visible = true
-                    s.dist.Text = string.format("[%s]", entry.kind)
-                    s.dist.Size = 14
-                    s.dist.Center = true
-                    s.dist.Color = Color3.new(0.95, 0.95, 0.95)
-                    s.dist.Position = Vector2.new(labelX, y + h + 2)
+                end
 
-                    s.tracer.Visible = CONFIG.ShowTracers
-                    s.tracer.Color = entry.info.color
-                    s.tracer.Thickness = 2
-                    s.tracer.Transparency = 0.85
+                if h >= 8 then
+                    if not s.box.Visible then s.box.Visible = true end
+                    s.box.Position = Vector2.new(x, y)
+                    s.box.Size = Vector2.new(w, h)
+                elseif s.box.Visible then
+                    s.box.Visible = false
+                end
+
+                if s.curCol ~= col then
+                    s.curCol = col
+                    s.box.Color = col
+                    s.rarity.Color = col
+                    s.tracer.Color = col
+                end
+
+                if (now - s.textAt) >= TEXT_HZ then
+                    s.textAt = now
+                    s.rarityText = entry.info.id .. (entry.info.albino and " ALBINO" or "")
+                        .. string.format(" [%d studs]", math.floor(dist))
+                end
+                if s.rarityText and s.rarity.Text ~= s.rarityText then s.rarity.Text = s.rarityText end
+
+                -- name / breed pair and the kind tag never change for a given
+                -- model, so they are built once and then left alone
+                if not s.labelText then
+                    s.labelText = entry.info.name
+                        or (tostring(entry.info.breed) .. " " .. tostring(entry.info.coat))
+                    s.info.Text = s.labelText
+                end
+                if s.kindText ~= entry.kind then
+                    s.kindText = entry.kind
+                    s.dist.Text = string.format("[%s]", entry.kind)
+                end
+
+                s.rarity.Position = Vector2.new(labelX, y - 34)
+                s.info.Position = Vector2.new(labelX, y - 18)
+                s.dist.Position = Vector2.new(labelX, y + h + 2)
+
+                if s.tracer.Visible ~= showTracers then s.tracer.Visible = showTracers end
+                if showTracers then
                     s.tracer.From = tracerFrom
                     s.tracer.To = center
                 end
             end
         end
+    end
 end))
 
 -- Auto-TP: fly straight to the nearest/best qualifying horse the ESP shows.
@@ -1049,7 +1138,8 @@ end
 local function horseClaimedByOther(model)
     if not model or not model.Parent then return false end
     if model:FindFirstChild("ChaseTarget", true) then return true end
-    local hp = model:GetPivot().Position
+    local okPivot, hp = pcall(function() return model:GetPivot().Position end)
+    if not okPivot or not hp then return false end
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= player and p.Character then
             local r = p.Character:FindFirstChild("HumanoidRootPart")
@@ -1151,6 +1241,7 @@ listenRemote("CatchStart", function(cid, info)
     afk.targetModel = type(info) == "table" and info.model or nil
     afk.bondRound = nil
     afk.chosenKey = nil
+    afk.patAttempts = 0
     print(string.format("[SunlitESP] AFK catch started: %s", tostring(type(info) == "table" and info.rarity or "?")))
 end)
 
@@ -1562,19 +1653,40 @@ local function afkStep()
         if CONFIG.AfkAutoPat and (afk.chasePhase == "winded" or afk.chasePhase == "patting") then
             if (now - afk.lastPatAt) >= 2 then
                 local prompt = findPrompt(afk.targetModel, "pat")
-                if not prompt then
+                if not (prompt and prompt.Enabled) then
                     for _, d in ipairs(afk.targetModel:GetDescendants()) do
                         if d:IsA("ProximityPrompt") and d.Enabled and d.Name ~= "LassoPrompt" then
                             prompt = d; break
                         end
                     end
                 end
-                -- pat only when actually inside the prompt's activation range:
-                -- follow now holds you beside the prompt point while winded
-                local pPos = prompt and promptWorldPos(prompt)
+                -- Fire only when the game itself considers us in range
+                -- (prompt.Enabled) and measure to the prompt's own pivot,
+                -- not the horse root part: measured to root, the follow
+                -- hold can pass while the server-side prompt check (to the
+                -- attachment point) still fails and silently eats the pat.
+                local pPos = nil
+                if prompt then
+                    local okP, pv = pcall(function() return prompt:GetPivot() end)
+                    if okP and pv then pPos = pv.Position end
+                    if not pPos then pPos = promptWorldPos(prompt) end
+                end
                 local maxAct = prompt and (tonumber(prompt.MaxActivationDistance) or 10) or 10
-                if prompt and pPos and (pPos - root.Position).Magnitude <= math.max(6, maxAct) then
-                    if firePrompt(prompt) then
+                if prompt and prompt.Enabled and pPos
+                    and (pPos - root.Position).Magnitude <= maxAct then
+                    afk.patAttempts = (afk.patAttempts or 0) + 1
+                    if afk.patAttempts >= 3 then
+                        -- repeated instant-fires were not accepted: proper
+                        -- press-and-hold for the prompt's full hold duration
+                        local promptRef, holdDur = prompt, tonumber(prompt.HoldDuration) or 0
+                        spawnTask(function()
+                            pcall(function() promptRef:InputHoldBegin() end)
+                            task.wait(holdDur + 0.25)
+                            pcall(function() promptRef:InputHoldEnd() end)
+                        end)
+                        afk.lastPatAt = now
+                        print("[SunlitESP] AFK pat (hold)")
+                    elseif firePrompt(prompt) then
                         afk.lastPatAt = now
                         print("[SunlitESP] AFK pat")
                     end
@@ -1680,6 +1792,11 @@ local function toggleGuiWindow()
 end
 
 -- ============ SHUTDOWN / API ============ --
+-- Forward declaration: the booster lives further down (it has to, it is
+-- defined next to its apply path), but shutdown needs to call it. Without
+-- this the name resolved to a nil global and shutdown died halfway through
+-- teardown -- Drawings and connections survived every re-execute.
+local restoreFpsBooster
 local function shutdown()
     if not Runtime.alive then return end
     Runtime.alive = false
@@ -2230,7 +2347,7 @@ local function applyFpsBooster()
     end
 end
 
-local function restoreFpsBooster()
+function restoreFpsBooster()
     if not boosterApplied then return end
     boosterApplied = false
     if type(setfpscap) == "function" and boosterState.origFpsCap ~= nil then
