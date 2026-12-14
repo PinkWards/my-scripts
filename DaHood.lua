@@ -652,117 +652,230 @@ local function shopCategoryColor(cat)
     elseif cat == "armor" then return colorFromHex(CONFIG.ShopEspArmorColor, Color3.fromRGB(138, 180, 255)) end
     return colorFromHex(CONFIG.ShopEspOtherColor, Color3.fromRGB(255, 255, 255))
 end
-local shopLabels = setmetatable({}, {__mode = "k"})
+-- A fixed pool. Highlights and Drawing texts are built once and reassigned;
+-- nothing is created or destroyed while the loop runs. Rebuilding per tick was
+-- why the tags lagged behind you: a macro-speed run crosses 50+ studs in the
+-- 0.3s between ticks, so every shelf that came into the nearest list had to
+-- wait for a fresh Drawing to be allocated, and every shelf that left kept a
+-- stale tag lit until the next pass.
+local SHOP_SLOT_MAX = 31           -- engine only draws ~31 Highlights at once
+local shopEspFolder = nil
+local shopSlots = {}               -- fixed pool: {highlight=, label=}
+local shopActive = {}              -- slot index -> {anchor=, name=, price=, cat=, dist=}
+local shopIndex = {}               -- cached shelf list, rebuilt every 2s
+local shopIndexAt = 0
 
-local function shopLabelFor(model)
-    local d = shopLabels[model]
-    if d then return d end
-    if not (Drawing and Drawing.new) then return nil end
-    local ok, txt = pcall(function()
-        local t = Drawing.new("Text")
-        t.Size = 13
-        t.Center = true
-        t.Outline = true
-        t.Visible = false
-        return t
+local function shopFolder()
+    local f = shopEspFolder
+    if f and f.Parent then return f end
+    local ok, made = pcall(function()
+        local folder = Instance.new("Folder")
+        folder.Name = "__DaHoodShopEsp"
+        folder.Parent = workspace
+        return folder
     end)
-    if not ok or not txt then return nil end
-    shopLabels[model] = txt
-    return txt
+    shopEspFolder = ok and made or nil
+    return shopEspFolder
+end
+
+local function shopSlot(i)
+    local s = shopSlots[i]
+    if s then return s end
+    local folder = shopFolder()
+    if not folder then return nil end
+    local h = Instance.new("Highlight")
+    h.Name = "ShopGlow" .. i
+    h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    h.FillTransparency = 0.62
+    h.OutlineTransparency = 0.05
+    h.Enabled = false
+    h.Parent = folder
+    local label
+    if Drawing and Drawing.new then
+        local ok, t = pcall(function()
+            local d = Drawing.new("Text")
+            d.Size = 13
+            d.Center = true
+            d.Outline = true
+            d.Visible = false
+            return d
+        end)
+        if ok then label = t end
+    end
+    s = {highlight = h, label = label}
+    shopSlots[i] = s
+    return s
 end
 
 local function shopEspTeardown()
-    local shop = shopRoot()
-    if shop then
-        for _, model in ipairs(shop:GetChildren()) do
-            local h = model:FindFirstChild("__DaHoodGlow")
-            if h then pcall(function() h:Destroy() end) end
+    for i = 1, #shopSlots do
+        local s = shopSlots[i]
+        if s then
+            if s.highlight then pcall(function() s.highlight:Destroy() end) end
+            if s.label then pcall(function() s.label:Remove() end) end
         end
     end
-    for _, txt in pairs(shopLabels) do
-        if txt and txt.Remove then pcall(function() txt:Remove() end) end
-    end
-    shopLabels = setmetatable({}, {__mode = "k"})
+    shopSlots = {}
+    shopActive = {}
+    shopIndex = {}
+    shopIndexAt = 0
+    if shopEspFolder then pcall(function() shopEspFolder:Destroy() end) end
+    shopEspFolder = nil
 end
 
-spawnTask(function()
-    while Runtime.alive do
-        local shop = shopRoot()
-        local myRoot = rootOf(LP)
-        local camera = workspace.CurrentCamera
-        if shop and myRoot and camera then
-            local picks = {}
-            for _, model in ipairs(shop:GetChildren()) do
-                local name, price = parseShopName(model.Name)
-                if name then
-                    local cat = shopCategory(name)
-                    if shopCategoryOn(cat) then
-                        local anchor = anchorOf(model)
-                        if anchor then
-                            picks[#picks + 1] = {
-                                model = model, anchor = anchor, cat = cat,
-                                name = name, price = price,
-                                dist = (anchor.Position - myRoot.Position).Magnitude,
-                            }
-                        end
-                    end
-                end
-            end
-            table.sort(picks, function(a, b) return a.dist < b.dist end)
-            local cap = math.max(1, math.min(tonumber(CONFIG.ShopEspMaxHighlights) or 28, 31))
-            local lit = {}
-            for i, p in ipairs(picks) do
-                if i > cap or not CONFIG.ShopEsp then
-                    local h = p.model:FindFirstChild("__DaHoodGlow")
-                    if h then pcall(function() h:Destroy() end) end
-                else
-                    local h = p.model:FindFirstChild("__DaHoodGlow")
-                    if not (h and h.ClassName == "Highlight") then
-                        if h then pcall(function() h:Destroy() end) end
-                        h = Instance.new("Highlight")
-                        h.Name = "__DaHoodGlow"
-                        h.Adornee = p.model
-                        h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-                        h.FillTransparency = 0.62
-                        h.OutlineTransparency = 0.05
-                        h.Parent = p.model
-                    end
-                    local col = shopCategoryColor(p.cat)
-                    h.FillColor = col
-                    h.OutlineColor = col
-                    h.Enabled = true
-                    lit[p.model] = true
-                    local txt = shopLabelFor(p.model)
-                    if txt then
-                        if CONFIG.ShopEspLabels and p.dist <= (tonumber(CONFIG.ShopEspLabelDist) or 200) then
-                            local okV, sp = pcall(function() return camera:WorldToViewportPoint(p.anchor.Position + Vector3.new(0, 1.6, 0)) end)
-                            if okV and sp and sp.Z > 0 then
-                                txt.Visible = true
-                                txt.Position = Vector2.new(sp.X, sp.Y)
-                                txt.Color = col
-                                txt.Text = string.format("%s  $%d  [%d]", p.name, p.price or 0, math.floor(p.dist))
-                            else
-                                txt.Visible = false
-                            end
-                        else
-                            txt.Visible = false
-                        end
-                    end
-                end
-            end
-            -- shelves that stopped matching (sold out, filtered) lose the glow
-            for _, model in ipairs(shop:GetChildren()) do
-                if not lit[model] then
-                    local h = model:FindFirstChild("__DaHoodGlow")
-                    if h then pcall(function() h:Destroy() end) end
-                    local txt = shopLabels[model]
-                    if txt then txt.Visible = false end
+local function shopRebuildIndex()
+    shopIndex = {}
+    local shop = shopRoot()
+    if not shop then return end
+    for _, model in ipairs(shop:GetChildren()) do
+        local name, price = parseShopName(model.Name)
+        if name then
+            local cat = shopCategory(name)
+            if shopCategoryOn(cat) then
+                local anchor = anchorOf(model)
+                if anchor then
+                    table.insert(shopIndex, {
+                        model = model, anchor = anchor, name = name, price = price, cat = cat,
+                    })
                 end
             end
         end
-        task.wait(0.3)
+    end
+end
+
+local function shopClearSlots()
+    for i = 1, #shopSlots do
+        local s = shopSlots[i]
+        if s then
+            if s.highlight then s.highlight.Enabled = false end
+            if s.label then s.label.Visible = false end
+        end
+    end
+    shopActive = {}
+end
+
+-- Selection + highlight assignment. Runs at 5 Hz; the labels are positioned
+-- per frame further down, so the tags track your camera even mid-macro.
+spawnTask(function()
+    while Runtime.alive do
+        local now = os.clock()
+        if now - shopIndexAt > 2 then
+            shopIndexAt = now
+            shopRebuildIndex()
+        end
+        local myRoot = rootOf(LP)
+        local cap = math.max(1, math.min(tonumber(CONFIG.ShopEspMaxHighlights) or 28, SHOP_SLOT_MAX))
+        if not CONFIG.ShopEsp or not myRoot or #shopIndex == 0 then
+            if #shopActive > 0 then shopClearSlots() end
+        else
+            local here = myRoot.Position
+            local cands = {}
+            for _, e in ipairs(shopIndex) do
+                if e.model.Parent and e.anchor.Parent then
+                    table.insert(cands, {
+                        model = e.model, anchor = e.anchor, name = e.name,
+                        price = e.price, cat = e.cat,
+                        dist = (e.anchor.Position - here).Magnitude,
+                    })
+                end
+            end
+            table.sort(cands, function(a, b) return a.dist < b.dist end)
+            -- Hysteresis: a shelf already lit keeps its slot while it stays
+            -- within 1.25x the cutoff. Without it the boundary flickers at
+            -- macro speed and every flicker is a visible on/off pop.
+            local prev = {}
+            for i = 1, #shopActive do
+                local a = shopActive[i]
+                if a then prev[a.model] = i end
+            end
+            local chosen = {}
+            for i = 1, math.min(cap, #cands) do chosen[i] = cands[i] end
+            local cutoff = chosen[#chosen] and chosen[#chosen].dist or math.huge
+            local inChosen = {}
+            for i = 1, #chosen do inChosen[chosen[i].model] = true end
+            for i = cap + 1, #cands do
+                local c = cands[i]
+                if c.dist > cutoff * 1.25 then break end
+                if prev[c.model] then
+                    -- swap out the farthest chosen shelf that is not itself
+                    -- already lit, so the set stays stable while stationary
+                    local victim
+                    for j = #chosen, 1, -1 do
+                        if not prev[chosen[j].model] then victim = j break end
+                    end
+                    if victim then
+                        inChosen[chosen[victim].model] = nil
+                        chosen[victim] = c
+                        inChosen[c.model] = true
+                    end
+                end
+            end
+
+            local nextActive = {}
+            for i, c in ipairs(chosen) do
+                local s = shopSlot(i)
+                if s then
+                    local col = shopCategoryColor(c.cat)
+                    local h = s.highlight
+                    if h then
+                        -- Adornee assignment re-commits the highlight; only
+                        -- touch it when the shelf actually changed.
+                        if h.Adornee ~= c.model then h.Adornee = c.model end
+                        h.FillColor = col
+                        h.OutlineColor = col
+                        if not h.Enabled then h.Enabled = true end
+                    end
+                    local label = s.label
+                    if label then
+                        label.Color = col
+                        label.Text = string.format("%s  $%d", c.name, math.floor(c.price or 0))
+                    end
+                    nextActive[i] = c
+                end
+            end
+            -- free the slots the new set does not use
+            for i = #chosen + 1, #shopSlots do
+                local s = shopSlots[i]
+                if s then
+                    if s.highlight then s.highlight.Enabled = false end
+                    if s.label then s.label.Visible = false end
+                end
+            end
+            shopActive = nextActive
+        end
+        task.wait(0.2)
     end
 end)
+
+-- Tag placement, every frame. This is the part that made the names feel slow:
+-- it used to run on the 0.3s shelf tick, so at macro speed the text was drawn
+-- where the shelf was five meters ago and only appeared once that tick landed.
+trackConn(RunService.RenderStepped:Connect(function()
+    if not Runtime.alive then return end
+    local camera = workspace.CurrentCamera
+    if not camera then return end
+    local labelOn = CONFIG.ShopEspLabels
+    local maxDist = tonumber(CONFIG.ShopEspLabelDist) or 200
+    for i = 1, #shopSlots do
+        local s = shopSlots[i]
+        local label = s and s.label
+        if label then
+            local a = shopActive[i]
+            if a and labelOn and a.dist <= maxDist and a.anchor.Parent then
+                local sp = camera:WorldToViewportPoint(a.anchor.Position + Vector3.new(0, 1.9, 0))
+                if sp.Z > 0 then
+                    label.Position = Vector2.new(sp.X, sp.Y)
+                    label.Text = string.format("%s  $%d  [%d]", a.name, math.floor(a.price or 0), math.floor(a.dist))
+                    label.Visible = true
+                elseif label.Visible then
+                    label.Visible = false
+                end
+            elseif label.Visible then
+                label.Visible = false
+            end
+        end
+    end
+end))
 
 -- Keep the hit-redirect hook installed. require caches the module table, but a
 -- respawn or a game update can hand a fresh table out; re-checking is one
