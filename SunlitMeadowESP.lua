@@ -57,6 +57,7 @@ local CONFIG = {
     LassoFollowSpeed = 85,     -- WalkSpeed while following (realistic sprint, restored after)
     ShowWild = true,
     ShowTracers = true,        -- lines from bottom-center of screen to each horse
+    ShowHud = true,            -- on-screen readout: what the hunt wants, sweep progress, live wild count
     WholeMapStream = true,     -- preload minimap zones so wilds show from anywhere
     StreamingRadius = 1024,    -- client StreamingTargetRadius while ESP runs (restored on unload)
     StreamRequestTimeout = 3,  -- seconds cap per zone preload request (keeps the sweep cycling)
@@ -103,6 +104,19 @@ local FALLBACK_COLORS = {
 local HttpService = game:GetService("HttpService")
 local ESP_CONFIG_PATH = "SunlitESP/Config.json"
 
+-- Declared before the config loader so a persisted Secret profile can park the
+-- rarities it is about to overwrite: switching the profile off then restores
+-- what the file actually held, even across a reload.
+local savedProfile = nil
+
+local function copySet(t)
+    local out = {}
+    if type(t) == "table" then
+        for k, v in pairs(t) do out[k] = v end
+    end
+    return out
+end
+
 local function saveEspConfig()
     if not writefile then return end
     pcall(function()
@@ -114,6 +128,7 @@ local function saveEspConfig()
             AutoTpMode = CONFIG.AutoTpMode,
             Enabled = CONFIG.Enabled,
             ShowTracers = CONFIG.ShowTracers,
+            ShowHud = CONFIG.ShowHud,
             WholeMapStream = CONFIG.WholeMapStream,
             AutoLassoFollow = CONFIG.AutoLassoFollow,
             AfkEnabled = CONFIG.AfkEnabled,
@@ -163,6 +178,7 @@ local function loadEspConfig()
     end
     if type(data.Enabled) == "boolean" then CONFIG.Enabled = data.Enabled end
     if type(data.ShowTracers) == "boolean" then CONFIG.ShowTracers = data.ShowTracers end
+    if type(data.ShowHud) == "boolean" then CONFIG.ShowHud = data.ShowHud end
     if type(data.WholeMapStream) == "boolean" then CONFIG.WholeMapStream = data.WholeMapStream end
     if type(data.AutoLassoFollow) == "boolean" then CONFIG.AutoLassoFollow = data.AutoLassoFollow end
     if data.AfkTargetMode == "selected" or data.AfkTargetMode == "highest" then
@@ -235,6 +251,25 @@ local function loadEspConfig()
     end
     if type(data.LastJobId) == "string" and #data.LastJobId > 8 then CONFIG.LastJobId = data.LastJobId end
     if type(data.PendingHop) == "boolean" then CONFIG.PendingHop = data.PendingHop end
+    -- A persisted profile flag has to win over persisted sets. The GUI writes
+    -- Rarities/AfkHuntRarities on its own and never touches SecretOnly, so the
+    -- file could read "Secret only" while the sets held seven tiers -- the
+    -- profile then did nothing, and nothing in a low-roll server matched.
+    if CONFIG.SecretOnly then
+        savedProfile = {
+            Rarities = copySet(CONFIG.Rarities),
+            AfkHuntRarities = copySet(CONFIG.AfkHuntRarities),
+            AfkExploreMinRarities = copySet(CONFIG.AfkExploreMinRarities),
+            AfkExplore = CONFIG.AfkExplore,
+            AutoHopEnabled = CONFIG.AutoHopEnabled,
+        }
+        CONFIG.Rarities = {Secret = true}
+        CONFIG.AfkHuntRarities = {Secret = true}
+        CONFIG.AfkExploreMinRarities = {Secret = true}
+        CONFIG.AfkTargetMode = "highest"
+        CONFIG.AfkExplore = true
+        CONFIG.AutoHopEnabled = true
+    end
 end
 
 loadEspConfig()
@@ -244,6 +279,10 @@ local guiWindow = nil
 local guiVisible = true
 local lastGuiToggleAt = -10
 local originalStreamRadius = nil
+-- Declared here, not next to the HUD builder: shutdown is defined in between
+-- and a local declared below its use resolves to a nil global, which is how
+-- the fps-booster teardown used to die halfway through.
+local hudGui, hudLabel = nil, nil
 
 local function trackConn(conn)
     if conn then table.insert(Runtime.connections, conn) end
@@ -2176,8 +2215,6 @@ end
 -- them. Ticks Secret everywhere (ESP, hunt, explore floor), forces roaming on
 -- so the map actually gets walked, and forces hopping on so a dry server is
 -- left instead of farmed. The previous selection is kept so it can be undone.
-local savedProfile = nil
-
 local function applySecretProfile(on)
     if on then
         if not savedProfile then
@@ -2243,8 +2280,23 @@ local function setRouteMode(mode)
     return true
 end
 
--- ============ SHUTDOWN / API ============ --
--- Forward declaration: the booster lives further down (it has to, it is
+-- ============ STEP DIAGNOSTICS ============ --
+-- A pcall'd loop step that throws every tick used to look exactly like a
+-- working loop: silent, no movement, no error. These collapse a repeat burst
+-- to one line per 10 s per source and keep a tick counter for the API.
+local stepErrAt = {}
+local afkTickCount = 0
+local scanTickCount = 0
+
+local function noteStepError(source, err)
+    local now = os.clock()
+    local last = stepErrAt[source]
+    if last and (now - last) < 10 then return end
+    stepErrAt[source] = now
+    warn(string.format("[SunlitESP] %s step error: %s", source, tostring(err)))
+end
+
+-- ============ SHUTDOWN / API ============ ---- Forward declaration: the booster lives further down (it has to, it is
 -- defined next to its apply path), but shutdown needs to call it. Without
 -- this the name resolved to a nil global and shutdown died halfway through
 -- teardown -- Drawings and connections survived every re-execute.
@@ -2256,6 +2308,8 @@ local function shutdown()
     if Runtime.streamThread then pcall(function() task.cancel(Runtime.streamThread) end) end
     if Runtime.afkThread then pcall(function() task.cancel(Runtime.afkThread) end) end
     if Runtime.guiThread then pcall(function() task.cancel(Runtime.guiThread) end) end
+    if Runtime.hudThread then pcall(function() task.cancel(Runtime.hudThread) end) end
+    if hudGui then pcall(function() hudGui:Destroy() end); hudGui, hudLabel = nil, nil end
     if guiWindow then pcall(function() guiWindow:Destroy() end); guiWindow = nil end
     if followState.savedWalkSpeed then
         local c = player.Character
@@ -2328,6 +2382,13 @@ local API = {
         for _, id in ipairs(list) do
             if FALLBACK_INDEX[id] then set[id] = true end
         end
+        -- setting rarities by hand leaves the Secret profile
+        local n, only = 0, true
+        for k in pairs(set) do
+            n = n + 1
+            if k ~= "Secret" then only = false end
+        end
+        if not (only and n == 1) then CONFIG.SecretOnly = false end
         CONFIG.Rarities = set
         saveEspConfig()
         rescan(false)
@@ -2372,6 +2433,17 @@ local API = {
     hopNow = function() return hopServer("manual hop") end,
     hopLedgerInfo = function() return hopLedgerInfo() end,
     resetHopLedger = function() return resetHopLedger() end,
+    diag = function()
+        local now = os.clock()
+        local errs = {}
+        for src, at in pairs(stepErrAt) do
+            errs[#errs + 1] = string.format("%s@%.1fs", src, now - at)
+        end
+        table.sort(errs)
+        return string.format("afkTicks=%d scanTicks=%d explored=%d cursor=%d errors=%s",
+            afkTickCount, scanTickCount, afk.exploreIdx, afk.routeCursor or 0,
+            #errs > 0 and table.concat(errs, ",") or "none")
+    end,
     routeInfo = function()
         local idxs = buildRoute()
         return string.format("mode=%s fill=%s stops=%d cursor=%d swept=%s",
@@ -2483,6 +2555,16 @@ local function buildGui()
             elseif type(selected) == "string" then
                 set[selected] = true
             end
+            -- picking anything other than Secret alone is a deliberate exit
+            -- from the Secret profile, so the flag has to follow the sets
+            if CONFIG.SecretOnly then
+                local n, only = 0, true
+                for k in pairs(set) do
+                    n = n + 1
+                    if k ~= "Secret" then only = false end
+                end
+                if not (only and n == 1) then CONFIG.SecretOnly = false end
+            end
             CONFIG.Rarities = set
             saveEspConfig()
             rescan(false)
@@ -2516,6 +2598,17 @@ local function buildGui()
         Value = CONFIG.ShowTracers,
         Callback = function(state)
             CONFIG.ShowTracers = state
+            saveEspConfig()
+        end,
+    })
+
+    tab:Toggle({
+        Title = "Status Readout",
+        Desc = "On-screen line: what the hunt wants, sweep progress, wilds streamed here",
+        Value = CONFIG.ShowHud,
+        Callback = function(state)
+            CONFIG.ShowHud = state
+            if hudGui and not state then hudGui.Enabled = false end
             saveEspConfig()
         end,
     })
@@ -2604,6 +2697,14 @@ local function buildGui()
                 end
             elseif type(selected) == "string" then
                 set[selected] = true
+            end
+            if CONFIG.SecretOnly then
+                local n, only = 0, true
+                for k in pairs(set) do
+                    n = n + 1
+                    if k ~= "Secret" then only = false end
+                end
+                if not (only and n == 1) then CONFIG.SecretOnly = false end
             end
             CONFIG.AfkHuntRarities = set
             if afk.targetEntry and not set[afk.targetEntry.info.id] then
@@ -2817,10 +2918,105 @@ local function buildGui()
     print("[SunlitESP] mini GUI loaded (WindUI)")
 end
 
+-- ============ STATUS HUD ============
+-- A blank ESP is indistinguishable from a dead script when the rarity filter
+-- matches nothing on this server. This keeps the state on screen: what the
+-- hunt is looking for, where the sweep is, and how many wilds are streamed in
+-- right now. Deliberately not a WindUI window -- it must survive a failed
+-- library load, which is exactly when a readout is worth having.
+-- GetRealPhysicsFPS reports the physics step rate, which reads ~5 under a
+-- capped client and looks like the script is dying. Measure real frames.
+local hudFps = 0
+local hudLastFrame = os.clock()
+trackConn(RunService.RenderStepped:Connect(function()
+    local now = os.clock()
+    local dt = now - hudLastFrame
+    hudLastFrame = now
+    if dt > 0 then hudFps = hudFps * 0.9 + (1 / dt) * 0.1 end
+end))
+
+local function hudParent()    if type(gethui) == "function" then
+        local ok, h = pcall(gethui)
+        if ok and h then return h end
+    end
+    return player:FindFirstChild("PlayerGui")
+end
+
+local function ensureHud()
+    if hudGui and hudGui.Parent then return true end
+    local parent = hudParent()
+    if not parent then return false end
+    local existing = parent:FindFirstChild("SunlitESPHud")
+    if existing then existing:Destroy() end
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "SunlitESPHud"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.DisplayOrder = 999999
+    local lbl = Instance.new("TextLabel")
+    lbl.Name = "Readout"
+    lbl.Position = UDim2.fromOffset(10, 8)
+    lbl.Size = UDim2.fromOffset(470, 62)
+    lbl.BackgroundColor3 = Color3.fromRGB(12, 12, 16)
+    lbl.BackgroundTransparency = 0.2
+    lbl.BorderSizePixel = 0
+    lbl.Font = Enum.Font.Code
+    lbl.TextSize = 14
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextYAlignment = Enum.TextYAlignment.Top
+    lbl.TextColor3 = Color3.fromRGB(228, 228, 238)
+    lbl.TextWrapped = false
+    lbl.RichText = false
+    lbl.Text = "Sunlit ESP starting"
+    lbl.Parent = sg
+    sg.Parent = parent
+    hudGui, hudLabel = sg, lbl
+    return true
+end
+
+local function refreshHud()
+    if not CONFIG.ShowHud then
+        if hudGui then hudGui.Enabled = false end
+        return
+    end
+    if not ensureHud() then return end
+    hudGui.Enabled = true
+    local wilds, drawn, bestIdx, bestTier = 0, 0, 0, "-"
+    for _, e in ipairs(collectEntries(true)) do
+        if e.kind == "wild" then
+            wilds = wilds + 1
+            if CONFIG.Rarities[e.info.id] then drawn = drawn + 1 end
+            if e.info.index > bestIdx then bestIdx, bestTier = e.info.index, e.info.id end
+        end
+    end
+    local idxs = buildRoute()
+    local total = idxs and #idxs or 0
+    local mode = CONFIG.SecretOnly and "SECRET" or "HUNT"
+    local wanted = CONFIG.SecretOnly and "Secret" or huntSetString()
+    local line1 = string.format("%s %s  sweep %d/%d  esp %d", mode, wanted,
+        afk.routeCursor or 0, total, drawn)
+    local line2 = string.format("near: best %s of %d wilds  ledger %d", bestTier, wilds, #CONFIG.HopSeen)
+    local line3 = string.format("fps %.0f  afk %s  hop %s  booster %s",
+        hudFps,
+        CONFIG.AfkEnabled and "on" or "off",
+        CONFIG.AutoHopEnabled and "on" or "off",
+        CONFIG.FpsBooster and "on" or "off")
+    local text = line1 .. "\n" .. line2 .. "\n" .. line3
+    if hudLabel.Text ~= text then hudLabel.Text = text end
+end
+
 Runtime.guiThread = task.spawn(function()
     local ok, err = pcall(buildGui)
     if not ok and Runtime.alive then
         warn("[SunlitESP] GUI build failed: " .. tostring(err))
+    end
+end)
+
+Runtime.hudThread = task.spawn(function()
+    while Runtime.alive do
+        local ok, err = pcall(refreshHud)
+        if not ok then noteStepError("hud", err) end
+        task.wait(0.25)
     end
 end)
 
@@ -2988,8 +3184,10 @@ Runtime.scanThread = task.spawn(function()
             trackStopAt = os.clock() + 2
             pcall(stopDistantHorseTracks)
         end
-        pcall(function() rescan(false) end)
-        pcall(autoTpStep)
+        local okScan, scanErr = pcall(function() rescan(false) end)
+        if not okScan then noteStepError("scan", scanErr) else scanTickCount = scanTickCount + 1 end
+        local okTp, tpErr = pcall(autoTpStep)
+        if not okTp then noteStepError("autotp", tpErr) end
         task.wait(CONFIG.ScanInterval)
     end
 end)
@@ -3000,8 +3198,14 @@ verifyLanding()
 
 Runtime.afkThread = task.spawn(function()
     while Runtime.alive do
-        maybeAutoHop()
-        pcall(afkStep)
+        -- maybeAutoHop is NOT allowed to throw: an uncaught error here used to
+        -- kill the whole loop, which looks identical to "AFK is on but the
+        -- character never moves". Both calls now surface the first error of a
+        -- burst instead of swallowing it.
+        local okHop, hopErr = pcall(maybeAutoHop)
+        if not okHop then noteStepError("hop", hopErr) end
+        local ok, err = pcall(afkStep)
+        if not ok then noteStepError("afk", err) else afkTickCount = afkTickCount + 1 end
         task.wait(0.25)
     end
 end)
