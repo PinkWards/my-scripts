@@ -115,6 +115,7 @@ local State = {
     normalListCacheMode = "",
     applyingAnim = false,
     lastSearchTerm = "",
+    searchToken = 0,
     cacheDirty = true,
     combinedCache = {},
     pickerSlot = "",
@@ -1025,7 +1026,7 @@ SearchBar.BackgroundColor3 = Color3.new(0, 0, 0)
 SearchBar.BackgroundTransparency = 0.15
 SearchBar.BorderSizePixel = 0
 SearchBar.Font = Enum.Font.GothamBold
-SearchBar.PlaceholderText = "Search by name or ID..."
+SearchBar.PlaceholderText = "Search by name, keyword or ID..."
 SearchBar.PlaceholderColor3 = Color3.fromRGB(155, 155, 155)
 SearchBar.Text = ""
 SearchBar.TextColor3 = Color3.new(1, 1, 1)
@@ -1535,34 +1536,204 @@ toggleFav = function(id, name, bundled)
     refreshGrid()
 end
 
--- ============ SEARCH ============ --
-searchItems = function(term)
-    term = term:lower()
-    local source = State.mode == "animation" and State.animsData or State.emotesData
+-- ============ TEXT MATCH ============ --
+-- 72k catalog names, typed by hand by thousands of creators, so a strict
+-- substring test misses what was meant: "setalxic" returns nothing while
+-- "Setalcix" sits in the list. Lowercase is cached per item, the substring pass
+-- runs first because it is instant, and an edit-distance pass over the words
+-- only runs when that found nothing.
+local function normName(s)
+    s = tostring(s or ""):lower()
+    s = s:gsub("[^%w ]+", " ")
+    s = s:gsub("%s+", " ")
+    return s:match("^%s*(.-)%s*$")
+end
 
-    if term == "" then
-        if State.mode == "animation" then State.filteredAnims = State.animsData
-        else State.filteredEmotes = State.emotesData end
-    else
-        local result = {}
-        local isIdSearch = term:match("^%d+$") ~= nil
-        if isIdSearch then
-            for i = 1, #source do
-                if tostring(source[i].id) == term then result[#result + 1] = source[i]; break end
-            end
-        else
-            for i = 1, #source do
-                if tostring(source[i].name):lower():find(term, 1, true) then result[#result + 1] = source[i] end
+local function lowerName(item)
+    local lc = item.__lc
+    if not lc then
+        lc = tostring(item.name):lower()
+        item.__lc = lc
+    end
+    return lc
+end
+
+local function normalName(item)
+    local nc = item.__nc
+    if not nc then
+        nc = normName(item.name)
+        item.__nc = nc
+    end
+    return nc
+end
+
+-- Plain Levenshtein on two short strings. 8x8 is 64 cells; this only runs for
+-- candidate words of comparable length.
+local function editDistance(a, b)
+    local la, lb = #a, #b
+    if la == 0 then return lb end
+    if lb == 0 then return la end
+    local prev = {}
+    for j = 0, lb do prev[j] = j end
+    for i = 1, la do
+        local cur = {[0] = i}
+        local ca = a:byte(i)
+        for j = 1, lb do
+            local cost = (ca == b:byte(j)) and 0 or 1
+            local m = prev[j] + 1
+            local ins = cur[j - 1] + 1
+            local sub = prev[j - 1] + cost
+            if ins < m then m = ins end
+            if sub < m then m = sub end
+            cur[j] = m
+        end
+        prev = cur
+    end
+    return prev[lb]
+end
+
+-- Best similarity between the query and any single word of the name.
+-- 1 - distance/length: "setalxic" vs "setalcix" is 2 edits over 8 chars = 0.75.
+-- firstOnly skips words that do not start with the query's first letter, which
+-- is the difference between scanning 72k names and scanning the few hundred that
+-- could possibly match; a mistyped first letter falls back to the full scan.
+local function fuzzyWordScore(term, name, firstOnly)
+    local best = 0
+    local slack = math.max(2, math.floor(#term * 0.4))
+    local firstByte = term:byte(1)
+    for w in name:gmatch("%S+") do
+        if (not firstOnly) or w:byte(1) == firstByte then
+            if math.abs(#w - #term) <= slack then
+                local sim = 1 - editDistance(term, w) / math.max(#term, #w)
+                if sim > best then
+                    best = sim
+                    if best >= 0.999 then break end
+                end
             end
         end
-        if State.mode == "animation" then State.filteredAnims = result
-        else State.filteredEmotes = result end
+    end
+    return best
+end
+
+local FUZZY_WORD_MIN = 0.72
+
+-- Score one normalised name. nil = no match at all.
+local function matchName(term, name, allowFuzzy, firstOnly)
+    if term == "" then return 1 end
+    local pos = name:find(term, 1, true)
+    if pos then
+        return 200 + (pos == 1 and 50 or 0) - math.min(#name, 80) * 0.25
+    end
+    local tokens, n = {}, 0
+    for w in term:gmatch("%S+") do tokens[#tokens + 1] = w; n = n + 1 end
+    if n > 1 then
+        -- every word of the query has to land somewhere, in any order
+        local sum = 0
+        for _, w in ipairs(tokens) do
+            if name:find(w, 1, true) then
+                sum = sum + 1
+            elseif allowFuzzy then
+                local s = fuzzyWordScore(w, name, firstOnly)
+                if s < FUZZY_WORD_MIN then return nil end
+                sum = sum + s
+            else
+                return nil
+            end
+        end
+        return 100 * (sum / n)
+    end
+    if allowFuzzy then
+        local s = fuzzyWordScore(term, name, firstOnly)
+        if s >= FUZZY_WORD_MIN then return 100 * s end
+    end
+    return nil
+end
+
+-- ============ SEARCH ============ --
+searchItems = function(term)
+    local source = State.mode == "animation" and State.animsData or State.emotesData
+    local raw = tostring(term or ""):lower()
+    local q = normName(raw)
+    local mode = State.mode
+    State.searchToken = State.searchToken + 1
+    local token = State.searchToken
+
+    local function publish(list)
+        if State.searchToken ~= token or State.mode ~= mode then return end
+        if mode == "animation" then State.filteredAnims = list
+        else State.filteredEmotes = list end
+        State.normalListCacheVersion = -1
+        State.currentPage = 1
+        State.cacheDirty = true
+        refreshGrid()
     end
 
-    State.normalListCacheVersion = -1
-    State.currentPage = 1
-    State.cacheDirty = true
-    refreshGrid()
+    if q == "" then publish(source); return end
+
+    -- ID: exact first, then a prefix scan so a partial id still finds it
+    if q:match("^%d+$") then
+        local exact, prefixed = {}, {}
+        for i = 1, #source do
+            local ids = tostring(source[i].id)
+            if ids == q then exact[1] = source[i] break end
+            if ids:sub(1, #q) == q and #prefixed < 200 then prefixed[#prefixed + 1] = source[i] end
+        end
+        if #exact > 0 then publish(exact) return end
+        if #prefixed > 0 then publish(prefixed) return end
+    end
+
+    -- Pass 1: substring on the raw lowercase name, ranked so starts-with wins
+    -- and short names beat long ones.
+    local hits = {}
+    for i = 1, #source do
+        local item = source[i]
+        local lc = lowerName(item)
+        local pos = lc:find(raw, 1, true)
+        if pos then
+            hits[#hits + 1] = {item = item, score = 200 + (pos == 1 and 50 or 0) - #lc * 0.25}
+        end
+    end
+    if #hits > 0 then
+        table.sort(hits, function(a, b) return a.score > b.score end)
+        local out = {}
+        for i = 1, math.min(#hits, 400) do out[i] = hits[i].item end
+        publish(out)
+        return
+    end
+
+    -- Pass 2: nothing contained the query, so scan for the nearest name. Chunked
+    -- off the frame so the menu keeps painting, and abandoned the moment another
+    -- keystroke starts a new search. The first-letter filter makes the common
+    -- typo cheap; a mistyped first letter retries with the filter off.
+    spawnTask(function()
+        local function scan(firstOnly)
+            local found = {}
+            for i = 1, #source do
+                local item = source[i]
+                local s = matchName(q, normalName(item), true, firstOnly)
+                if s then found[#found + 1] = {item = item, score = s, len = #item.__nc} end
+                if i % 4000 == 0 then
+                    task.wait()
+                    if State.searchToken ~= token then return nil end
+                end
+            end
+            return found
+        end
+        local found = scan(true)
+        if not found then return end
+        if #found == 0 then
+            found = scan(false)
+            if not found then return end
+        end
+        if State.searchToken ~= token then return end
+        table.sort(found, function(a, b)
+            if math.abs(a.score - b.score) > 0.01 then return a.score > b.score end
+            return a.len < b.len
+        end)
+        local out = {}
+        for i = 1, math.min(#found, 300) do out[i] = found[i].item end
+        publish(out)
+    end)
 end
 
 -- ============ PAGE NAV ============ --
@@ -1766,18 +1937,33 @@ local function renderPicker()
 end
 
 local function rebuildPickerList(term)
-    term = (term or ""):lower()
+    local raw = tostring(term or ""):lower()
+    local q = normName(raw)
     pickerItems = {}
     local src = State.animsData
-    if term == "" then
+    if q == "" then
         for i = 1, #src do pickerItems[i] = src[i] end
-    elseif term:match("^%d+$") then
+    elseif q:match("^%d+$") then
         for i = 1, #src do
-            if tostring(src[i].id) == term then pickerItems[#pickerItems + 1] = src[i] end
+            if tostring(src[i].id):sub(1, #q) == q then pickerItems[#pickerItems + 1] = src[i] end
         end
     else
         for i = 1, #src do
-            if tostring(src[i].name):lower():find(term, 1, true) then pickerItems[#pickerItems + 1] = src[i] end
+            if lowerName(src[i]):find(raw, 1, true) then pickerItems[#pickerItems + 1] = src[i] end
+        end
+        if #pickerItems == 0 then
+            -- nothing contained the query; show the nearest bundle names instead
+            -- of an empty box, same rule the main search uses
+            local scored = {}
+            for i = 1, #src do
+                local s = matchName(q, normalName(src[i]), true)
+                if s then scored[#scored + 1] = {item = src[i], score = s, len = #src[i].__nc} end
+            end
+            table.sort(scored, function(a, b)
+                if math.abs(a.score - b.score) > 0.01 then return a.score > b.score end
+                return a.len < b.len
+            end)
+            for i = 1, math.min(#scored, 300) do pickerItems[i] = scored[i].item end
         end
     end
     PickerScroll.CanvasPosition = Vector2.new(0, 0)
@@ -1997,6 +2183,11 @@ local function fetchEmotes()
     State.isLoadingEmotes = false
     State.normalListCacheVersion = -1
     State.cacheDirty = true
+    -- a fetch landing mid-search must re-apply the query, or the grid snaps back
+    -- to the full list underneath the term still sitting in the box
+    if type(SearchBar) == "Instance" and SearchBar.Text ~= "" then
+        pcall(function() searchItems(SearchBar.Text) end)
+    end
 end
 
 local function fetchAnims()
@@ -2016,6 +2207,9 @@ local function fetchAnims()
     State.isLoadingAnims = false
     State.normalListCacheVersion = -1
     State.cacheDirty = true
+    if type(SearchBar) == "Instance" and SearchBar.Text ~= "" then
+        pcall(function() searchItems(SearchBar.Text) end)
+    end
 end
 
 -- ============ SHOW / HIDE ============ --
