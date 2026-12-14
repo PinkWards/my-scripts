@@ -37,6 +37,7 @@ local CONFIG = {
     AutoHopEnabled = false,    -- AFK tab: hop to a fresh server after a full sweep finds none of your selected rarities here
     RouteMode = "x",           -- "x" = the two corner diagonals + double bottom pass | "sweep" = serpentine
     RouteFill = true,          -- after the X legs, serpentine any zone the cross missed
+    RouteCover = 850,          -- studs: drop a stop already covered by a kept one (0 = every marker)
     StreamSettle = 1.5,        -- seconds without a new wild before a stop counts as fully streamed
     DwellMin = 3,              -- seconds to hold at a stop even if nothing is streaming
     HopMinStay = 60,           -- seconds in a server before a dry sweep is allowed to hop
@@ -124,6 +125,7 @@ local function saveEspConfig()
             AfkExploreMinRarities = CONFIG.AfkExploreMinRarities,
             RouteMode = CONFIG.RouteMode,
             RouteFill = CONFIG.RouteFill,
+            RouteCover = CONFIG.RouteCover,
             StreamSettle = CONFIG.StreamSettle,
             DwellMin = CONFIG.DwellMin,
             HopMinStay = CONFIG.HopMinStay,
@@ -202,6 +204,9 @@ local function loadEspConfig()
     end
     if data.RouteMode == "x" or data.RouteMode == "sweep" then CONFIG.RouteMode = data.RouteMode end
     if type(data.RouteFill) == "boolean" then CONFIG.RouteFill = data.RouteFill end
+    if type(data.RouteCover) == "number" then
+        CONFIG.RouteCover = math.clamp(data.RouteCover, 0, 2000)
+    end
     if type(data.StreamSettle) == "number" then
         CONFIG.StreamSettle = math.clamp(data.StreamSettle, 0.5, 5)
     end
@@ -1586,6 +1591,25 @@ end
 
 local route, routeModeBuilt = nil, nil
 
+-- The markers are packed far tighter than the streaming radius (48 of them,
+-- 355 studs between neighbours, against a 1024-stud stream). Visiting every
+-- one of them is the same coverage bought ten times over, so a stop is kept
+-- only when nothing already kept is within RouteCover of it. The survivors
+-- stay in route order, so the shape of the pattern is preserved.
+local function reduceToCoverage(zones, order, radius)
+    if radius <= 0 or #order == 0 then return order end
+    local kept = {}
+    for _, i in ipairs(order) do
+        local z = zones[i]
+        local covered = false
+        for _, k in ipairs(kept) do
+            if (z.pos - zones[k].pos).Magnitude < radius then covered = true break end
+        end
+        if not covered then kept[#kept + 1] = i end
+    end
+    return kept
+end
+
 local function buildRoute()
     local zones = getAfkZones()
     if #zones == 0 then return nil end
@@ -1604,6 +1628,8 @@ local function buildRoute()
             if not seen[i] then flat[#flat + 1] = i end
         end
     end
+    local markers = #flat
+    flat = reduceToCoverage(zones, flat, tonumber(CONFIG.RouteCover) or 0)
     route, routeModeBuilt = flat, CONFIG.RouteMode
     local minX, maxX, minZ, maxZ = routeBounds(zones)
     local function nearestName(px, pz)
@@ -1614,8 +1640,8 @@ local function buildRoute()
         end
         return best
     end
-    print(string.format("[SunlitESP] route %s: %d legs, %d stops, map %.0f x %.0f studs",
-        CONFIG.RouteMode, #legs, #route, maxX - minX, maxZ - minZ))
+    print(string.format("[SunlitESP] route %s: %d stops from %d markers, map %.0f x %.0f studs",
+        CONFIG.RouteMode, #route, markers, maxX - minX, maxZ - minZ))
     -- Which marker anchors each arm. If these read wrong for the drawn map the
     -- whole pattern is mirrored, and the fix is the level of the Z compare in
     -- routeBounds, not the route logic.
@@ -2486,6 +2512,19 @@ local function buildGui()
         Value = CONFIG.RouteFill,
         Callback = function(state)
             CONFIG.RouteFill = state
+            route = nil
+            afk.routeCursor = 0
+            saveEspConfig()
+        end,
+    })
+
+    afkTab:Slider({
+        Title = "Route Cover (studs)",
+        Desc = "Skip a stop already within this of a kept one; streaming radius is 1024",
+        Value = {Min = 0, Max = 2000, Default = CONFIG.RouteCover},
+        Step = 50,
+        Callback = function(value)
+            CONFIG.RouteCover = value
             route = nil
             afk.routeCursor = 0
             saveEspConfig()
