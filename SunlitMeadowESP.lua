@@ -43,6 +43,12 @@ local CONFIG = {
     HopMinStay = 60,           -- seconds in a server before a dry sweep is allowed to hop
     HopSweepFresh = 90,        -- a sweep older than this is stale evidence: roam again first
     SecretOnly = false,        -- hunt profile: Secret horses only, roam + hop forced on
+    -- Job ledger. Every server this script has stood in is recorded, and the
+    -- hop picker refuses all of them -- so "a different server" is a filter on
+    -- a list of real ids, not a hope that TeleportService cooperates.
+    HopSeen = {},              -- array of job ids already visited/attempted (capped)
+    LastJobId = nil,           -- the job we were in when the last hop fired
+    PendingHop = false,        -- last action was a hop; verified on the next load
     FpsBooster = true,         -- AFK roaming perf: 30fps cap, shadows/effects off, light stream sweep, distant horses de-animated (all restored on toggle-off)
     AfkExploreMinRarities = {Epic = true, Legendary = true, Mythic = true, Divine = true, Secret = true, Luminous = true, Event = true, Exclusive = true, Developer = true}, -- Highest mode: keep exploring until one of these tiers is around (empty = any)
     LassoFollowDist = 14,      -- studs to hold from the horse while it runs (snap range is 28)
@@ -130,6 +136,9 @@ local function saveEspConfig()
             DwellMin = CONFIG.DwellMin,
             HopMinStay = CONFIG.HopMinStay,
             SecretOnly = CONFIG.SecretOnly,
+            HopSeen = CONFIG.HopSeen,
+            LastJobId = CONFIG.LastJobId,
+            PendingHop = CONFIG.PendingHop,
         }))
     end)
 end
@@ -217,6 +226,15 @@ local function loadEspConfig()
         CONFIG.HopMinStay = math.clamp(data.HopMinStay, 15, 600)
     end
     if type(data.SecretOnly) == "boolean" then CONFIG.SecretOnly = data.SecretOnly end
+    if type(data.HopSeen) == "table" then
+        local list = {}
+        for _, id in ipairs(data.HopSeen) do
+            if type(id) == "string" and #id > 8 and #list < 80 then list[#list + 1] = id end
+        end
+        CONFIG.HopSeen = list
+    end
+    if type(data.LastJobId) == "string" and #data.LastJobId > 8 then CONFIG.LastJobId = data.LastJobId end
+    if type(data.PendingHop) == "boolean" then CONFIG.PendingHop = data.PendingHop end
 end
 
 loadEspConfig()
@@ -1763,26 +1781,83 @@ local function wildHuntIncoming()
     return false
 end
 
-local function freshServerJobId()
-    if type(game.HttpGet) ~= "function" then return nil end
-    local url = string.format(
-        "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100", game.PlaceId)
-    local ok, body = pcall(function() return game:HttpGet(url) end)
-    if not ok or type(body) ~= "string" or #body < 16 then return nil end
-    local okDecode, data = pcall(function() return HttpService:JSONDecode(body) end)
-    if not okDecode or type(data) ~= "table" or type(data.data) ~= "table" then return nil end
-    local best, bestScore = nil, -math.huge
-    for _, s in ipairs(data.data) do
-        if type(s) == "table" and type(s.id) == "string" and s.id ~= game.JobId then
-            local playing = tonumber(s.playing) or 0
-            local maxP = tonumber(s.maxPlayers) or 0
-            if maxP > playing then
-                local score = (maxP - playing) * 100 - playing
-                if score > bestScore then bestScore, best = score, s.id end
+-- ============ JOB LEDGER ============ --
+-- Every server this script has stood in is recorded, and the hop picker
+-- refuses all of them. "A different server" is then a filter over real ids
+-- rather than a hope that TeleportService cooperates.
+local hopSeenSet = nil
+
+local function hopLedger()
+    if hopSeenSet then return hopSeenSet end
+    hopSeenSet = {}
+    for _, id in ipairs(CONFIG.HopSeen) do hopSeenSet[id] = true end
+    return hopSeenSet
+end
+
+-- Returns true the first time a job is recorded. A repeat is not an error --
+-- rejoining a server by hand is legal -- it just never counts as fresh.
+local function markJobSeen(id)
+    if type(id) ~= "string" or #id < 8 then return false end
+    local set = hopLedger()
+    if set[id] then return false end
+    set[id] = true
+    table.insert(CONFIG.HopSeen, id)
+    while #CONFIG.HopSeen > 60 do table.remove(CONFIG.HopSeen, 1) end
+    return true
+end
+
+local function jobIsSeen(id)
+    return hopLedger()[id] == true
+end
+
+-- Both orders are merged: Asc surfaces the quiet/new instances, Desc the busy
+-- ones, and either can come back empty depending on the place.
+local function serverPool()
+    local pool, seen = {}, {}
+    for _, order in ipairs({"Asc", "Desc"}) do
+        local url = string.format(
+            "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&excludeFullGames=true&limit=100",
+            game.PlaceId, order)
+        local ok, body = pcall(function() return game:HttpGet(url) end)
+        if ok and type(body) == "string" and #body > 16 then
+            local okDecode, data = pcall(function() return HttpService:JSONDecode(body) end)
+            if okDecode and type(data) == "table" and type(data.data) == "table" then
+                for _, s in ipairs(data.data) do
+                    if type(s) == "table" and type(s.id) == "string" and #s.id > 8 and not seen[s.id] then
+                        seen[s.id] = true
+                        pool[#pool + 1] = s
+                    end
+                end
             end
         end
     end
-    return best
+    return pool
+end
+
+-- Returns jobId, reason it could not pick one, candidate count. Every
+-- rejection is a hard filter: current job, the job we just left, and anything
+-- already in the ledger.
+local function freshServerJobId()
+    if type(game.HttpGet) ~= "function" then return nil, "HttpGet unavailable" end
+    local pool = serverPool()
+    if #pool == 0 then return nil, "server list returned nothing" end
+    local current = game.JobId
+    local best, bestScore, candidates = nil, -math.huge, 0
+    for _, s in ipairs(pool) do
+        local playing = tonumber(s.playing) or 0
+        local maxP = tonumber(s.maxPlayers) or 0
+        if s.id ~= current and s.id ~= CONFIG.LastJobId and not jobIsSeen(s.id) and maxP > playing then
+            candidates = candidates + 1
+            -- emptier wins, and an empty server wins hardest: a wild
+            -- population nobody has walked over yet
+            local score = (maxP - playing) * 100 - playing * 3
+            if score > bestScore then bestScore, best = score, s.id end
+        end
+    end
+    if not best then
+        return nil, string.format("all %d listed servers are already in the ledger", #pool)
+    end
+    return best, nil, candidates
 end
 
 -- The script has to come back on its own after the hop. queue_on_teleport is
@@ -1803,32 +1878,115 @@ local function queueRerunOnJoin()
     return false
 end
 
+-- Teleport, strongest targeting first. TeleportOptions.ServerInstanceId is the
+-- only path that names an exact instance through the modern API;
+-- TeleportToPlaceInstance is the legacy equivalent. Plain Teleport() cannot
+-- name a job at all, so it is the last resort -- and its result is verified on
+-- the far side rather than trusted here.
+--
+-- hopInFlight: a successful TeleportAsync/Teleport does not stop the script
+-- instantly -- the process keeps ticking for seconds while the handshake runs.
+-- Without this flag the AFK loop re-fires hopServer every 250 ms in that gap,
+-- which is why the same job id used to print over and over.
+local hopInFlight = false
+
 local function hopServer(reason)
-    saveEspConfig()
-    local job = freshServerJobId()
+    if hopInFlight then return false end
+    local job, why, candidates = freshServerJobId()
     local queued = queueRerunOnJoin()
-    print(string.format("[SunlitESP] %s -> %s%s",
-        reason or "hop",
-        job and ("job " .. job:sub(1, 8)) or "random server (no server list)",
-        queued and " (re-run queued)" or " (autoexec loader resumes on join)"))
-    local TS = game:GetService("TeleportService")
-    local ok, err = false, nil
     if job then
-        ok, err = pcall(function() return TS:TeleportToPlaceInstance(game.PlaceId, job, player) end)
+        print(string.format("[SunlitESP] %s -> job %s (%d fresh candidates, %d in ledger)%s",
+            tostring(reason or "hop"), job:sub(1, 8), candidates or 0, #CONFIG.HopSeen,
+            queued and " (re-run queued)" or " (autoexec loader resumes on join)"))
+    else
+        print(string.format("[SunlitESP] %s -> random server (%s)%s",
+            tostring(reason or "hop"), tostring(why),
+            queued and " (re-run queued)" or " (autoexec loader resumes on join)"))
     end
-    if not ok then
-        ok, err = pcall(function() return TS:Teleport(game.PlaceId, player) end)
+    -- Recorded before leaving, not after: if the teleport kills the script,
+    -- the next load still knows which job it came from and that a hop is owed.
+    CONFIG.LastJobId = game.JobId
+    CONFIG.PendingHop = true
+    markJobSeen(game.JobId)
+    saveEspConfig()
+
+    local TS = game:GetService("TeleportService")
+    local attempts = {}
+    if job then
+        if type(TS.TeleportAsync) == "function" then
+            attempts[#attempts + 1] = function()
+                local opts = Instance.new("TeleportOptions")
+                opts.ServerInstanceId = job
+                return TS:TeleportAsync(game.PlaceId, {player}, opts)
+            end
+        end
+        attempts[#attempts + 1] = function()
+            return TS:TeleportToPlaceInstance(game.PlaceId, job, player)
+        end
     end
-    if not ok then
-        print("[SunlitESP] hop failed: " .. tostring(err))
-        return false
+    attempts[#attempts + 1] = function() return TS:Teleport(game.PlaceId, player) end
+
+    local lastErr = nil
+    hopInFlight = true
+    for _, attempt in ipairs(attempts) do
+        local ok, err = pcall(attempt)
+        if ok then return true end
+        lastErr = err
     end
+    hopInFlight = false
+    print("[SunlitESP] hop failed: " .. tostring(lastErr))
+    CONFIG.PendingHop = false
+    saveEspConfig()
+    return false
+end
+
+-- Runs once per load. Records where we actually are, and if the last action
+-- was a hop that handed back the job we just left (TeleportService is free to
+-- do exactly that), hops again immediately -- with that job now in the ledger,
+-- so the retry cannot pick it a second time.
+local function verifyLanding()
+    local here = game.JobId
+    if type(here) ~= "string" or #here < 8 then return false end
+    local from = CONFIG.LastJobId
+    local owed = CONFIG.PendingHop
+    CONFIG.PendingHop = false
+    CONFIG.LastJobId = nil
+    if owed and from and here == from then
+        markJobSeen(here)
+        saveEspConfig()
+        print("[SunlitESP] hop landed back in the same job " .. here:sub(1, 8) .. " - hopping again")
+        return hopServer("same job returned")
+    end
+    local wasNew = markJobSeen(here)
+    saveEspConfig()
+    print(string.format("[SunlitESP] server %s%s (%d in ledger)",
+        here:sub(1, 8), wasNew and " (new)" or " (revisited)", #CONFIG.HopSeen))
     return true
+end
+
+local function hopLedgerInfo()
+    local here = game.JobId
+    local fresh, why, candidates = freshServerJobId()
+    return string.format("here=%s seen=%s ledger=%d fresh=%s candidates=%s%s",
+        here:sub(1, 8), tostring(jobIsSeen(here)), #CONFIG.HopSeen,
+        fresh and fresh:sub(1, 8) or "none", tostring(candidates),
+        fresh and "" or (" (" .. tostring(why) .. ")"))
+end
+
+local function resetHopLedger()
+    CONFIG.HopSeen = {}
+    hopSeenSet = nil
+    hopLedger()
+    markJobSeen(game.JobId)
+    saveEspConfig()
+    print("[SunlitESP] hop ledger reset - current server kept as visited")
+    return #CONFIG.HopSeen
 end
 
 local function maybeAutoHop()
     if not CONFIG.AutoHopEnabled then return end
     if game.PlaceId ~= 78513108392366 then return end
+    if hopInFlight then return end -- a teleport is already in handshake
     if afk.catchId then return end -- never interrupt a catch in progress
     local now = os.clock()
     if hopSessionStart == 0 then hopSessionStart = now end
@@ -1849,7 +2007,10 @@ local function maybeAutoHop()
     if pickAfkTarget(root) ~= nil then return end
     if wildHuntIncoming() then return end -- Wild Hunt imminent/active: stay for it
     if not hopServer("full sweep, no " .. tostring(target) .. " here") then
-        nextHopAt = now + 60
+        -- Nothing fresh in the public list. Waiting is correct: re-teleporting
+        -- into a ledger job is the one outcome this whole path exists to avoid.
+        nextHopAt = now + 120
+        return
     end
 end
 
@@ -2209,6 +2370,8 @@ local API = {
     secretFarm = function(on) return applySecretProfile(on ~= false) end,
     setRouteMode = function(mode) return setRouteMode(mode) end,
     hopNow = function() return hopServer("manual hop") end,
+    hopLedgerInfo = function() return hopLedgerInfo() end,
+    resetHopLedger = function() return resetHopLedger() end,
     routeInfo = function()
         local idxs = buildRoute()
         return string.format("mode=%s fill=%s stops=%d cursor=%d swept=%s",
@@ -2624,6 +2787,28 @@ local function buildGui()
     })
 
     afkTab:Button({
+        Title = "Hop Now",
+        Icon = "forward",
+        Desc = "Leave for a job the ledger has never seen, ignoring the sweep gate",
+        Callback = function()
+            local info = hopLedgerInfo()
+            print("[SunlitESP] " .. info)
+            if not hopServer("manual hop") then
+                print("[SunlitESP] manual hop refused - see the line above for the reason")
+            end
+        end,
+    })
+
+    afkTab:Button({
+        Title = "Reset Hop Ledger",
+        Icon = "rotate-ccw",
+        Desc = "Forget every visited server except this one (re-allows old jobs)",
+        Callback = function()
+            print(string.format("[SunlitESP] ledger cleared, %d entries remain", resetHopLedger()))
+        end,
+    })
+
+    afkTab:Button({
         Title = "AFK Status (console)",
         Icon = "activity",
         Callback = function() print("[SunlitESP] " .. afkStatus()) end,
@@ -2808,6 +2993,10 @@ Runtime.scanThread = task.spawn(function()
         task.wait(CONFIG.ScanInterval)
     end
 end)
+
+-- Recorded before any loop runs, so the job we are standing in can never be a
+-- hop candidate later, and a hop that returned us here is caught immediately.
+verifyLanding()
 
 Runtime.afkThread = task.spawn(function()
     while Runtime.alive do
