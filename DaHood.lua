@@ -65,6 +65,23 @@ local CONFIG = {
     BuyDelay = 0.28,            -- seconds between clicks
     BuyAuto = false,            -- re-buy whenever a wishlist shelf is in range
 
+    -- Shop ESP: glows the shelves you can buy from, sorted by distance because
+    -- Roblox renders ~31 Highlights at once. Guns and ammo green, food pink.
+    ShopEsp = true,
+    ShopEspGuns = true,
+    ShopEspAmmo = true,
+    ShopEspFood = true,
+    ShopEspArmor = false,
+    ShopEspOther = false,
+    ShopEspLabels = true,
+    ShopEspLabelDist = 200,     -- studs for the name/price tag
+    ShopEspMaxHighlights = 28,  -- engine cap is ~31 simultaneous highlights
+    ShopEspGunColor = "#00FF78",
+    ShopEspAmmoColor = "#00FF78",
+    ShopEspFoodColor = "#FF9AC8",
+    ShopEspArmorColor = "#8AB4FF",
+    ShopEspOtherColor = "#FFFFFF",
+
     -- ESP
     EspEnabled = true,
     EspBoxes = true,
@@ -586,6 +603,167 @@ spawnTask(function()
     end
 end)
 
+-- ============ SHOP ESP (where to buy) ============
+-- Every shelf model gets a Highlight in its category colour, nearest first.
+-- Roblox draws at most ~31 Highlights at once, so only the closest N are kept
+-- lit; the rest are cleared every cycle. Tags carry name, price and distance.
+local SHOP_GUNS = {
+    AK47 = true, AR = true, AUG = true, Deagle = true, ["Double-Barrel SG"] = true,
+    ["Drum-Shotgun"] = true, DrumGun = true, Flamethrower = true, Flintlock = true,
+    Glock = true, GrenadeLauncher = true, LMG = true, P90 = true, RPG = true,
+    Revolver = true, Rifle = true, Shotgun = true, SilencerAR = true, Silencer = true,
+    SMG = true, TacticalShotgun = true, ["Money Gun"] = true,
+}
+local SHOP_FOOD = {
+    Chicken = true, Cranberry = true, ["Da Milk"] = true, Donut = true, Hamburger = true,
+    HotDog = true, IceCream = true, Lemonade = true, Lettuce = true, Meat = true,
+    Pizza = true, Popcorn = true, Popsicle = true, ["Starblox Latte"] = true,
+    BloxyCola = true, FoodsCart = true, Taco = true,
+}
+local function shopCategory(name)
+    local lower = name:lower()
+    if lower:find("ammo", 1, true) then return "ammo" end
+    if SHOP_GUNS[name] or lower:find("gun", 1, true) then return "gun" end
+    if SHOP_FOOD[name] or lower:find("burger", 1, true) or lower:find("donut", 1, true)
+        or lower:find("taco", 1, true) then return "food" end
+    if lower:find("armor", 1, true) then return "armor" end
+    return "other"
+end
+local function colorFromHex(hex, fallback)
+    hex = tostring(hex or ""):gsub("#", "")
+    if #hex < 6 then return fallback end
+    local r = tonumber(hex:sub(1, 2), 16)
+    local g = tonumber(hex:sub(3, 4), 16)
+    local b = tonumber(hex:sub(5, 6), 16)
+    if not (r and g and b) then return fallback end
+    return Color3.fromRGB(r, g, b)
+end
+local function shopCategoryOn(cat)
+    if cat == "gun" then return CONFIG.ShopEspGuns
+    elseif cat == "ammo" then return CONFIG.ShopEspAmmo
+    elseif cat == "food" then return CONFIG.ShopEspFood
+    elseif cat == "armor" then return CONFIG.ShopEspArmor end
+    return CONFIG.ShopEspOther
+end
+local function shopCategoryColor(cat)
+    if cat == "gun" then return colorFromHex(CONFIG.ShopEspGunColor, Color3.fromRGB(0, 255, 120))
+    elseif cat == "ammo" then return colorFromHex(CONFIG.ShopEspAmmoColor, Color3.fromRGB(0, 255, 120))
+    elseif cat == "food" then return colorFromHex(CONFIG.ShopEspFoodColor, Color3.fromRGB(255, 154, 200))
+    elseif cat == "armor" then return colorFromHex(CONFIG.ShopEspArmorColor, Color3.fromRGB(138, 180, 255)) end
+    return colorFromHex(CONFIG.ShopEspOtherColor, Color3.fromRGB(255, 255, 255))
+end
+local shopLabels = setmetatable({}, {__mode = "k"})
+
+local function shopLabelFor(model)
+    local d = shopLabels[model]
+    if d then return d end
+    if not (Drawing and Drawing.new) then return nil end
+    local ok, txt = pcall(function()
+        local t = Drawing.new("Text")
+        t.Size = 13
+        t.Center = true
+        t.Outline = true
+        t.Visible = false
+        return t
+    end)
+    if not ok or not txt then return nil end
+    shopLabels[model] = txt
+    return txt
+end
+
+local function shopEspTeardown()
+    local shop = shopRoot()
+    if shop then
+        for _, model in ipairs(shop:GetChildren()) do
+            local h = model:FindFirstChild("__DaHoodGlow")
+            if h then pcall(function() h:Destroy() end) end
+        end
+    end
+    for _, txt in pairs(shopLabels) do
+        if txt and txt.Remove then pcall(function() txt:Remove() end) end
+    end
+    shopLabels = setmetatable({}, {__mode = "k"})
+end
+
+spawnTask(function()
+    while Runtime.alive do
+        local shop = shopRoot()
+        local myRoot = rootOf(LP)
+        local camera = workspace.CurrentCamera
+        if shop and myRoot and camera then
+            local picks = {}
+            for _, model in ipairs(shop:GetChildren()) do
+                local name, price = parseShopName(model.Name)
+                if name then
+                    local cat = shopCategory(name)
+                    if shopCategoryOn(cat) then
+                        local anchor = anchorOf(model)
+                        if anchor then
+                            picks[#picks + 1] = {
+                                model = model, anchor = anchor, cat = cat,
+                                name = name, price = price,
+                                dist = (anchor.Position - myRoot.Position).Magnitude,
+                            }
+                        end
+                    end
+                end
+            end
+            table.sort(picks, function(a, b) return a.dist < b.dist end)
+            local cap = math.max(1, math.min(tonumber(CONFIG.ShopEspMaxHighlights) or 28, 31))
+            local lit = {}
+            for i, p in ipairs(picks) do
+                if i > cap or not CONFIG.ShopEsp then
+                    local h = p.model:FindFirstChild("__DaHoodGlow")
+                    if h then pcall(function() h:Destroy() end) end
+                else
+                    local h = p.model:FindFirstChild("__DaHoodGlow")
+                    if not (h and h.ClassName == "Highlight") then
+                        if h then pcall(function() h:Destroy() end) end
+                        h = Instance.new("Highlight")
+                        h.Name = "__DaHoodGlow"
+                        h.Adornee = p.model
+                        h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                        h.FillTransparency = 0.62
+                        h.OutlineTransparency = 0.05
+                        h.Parent = p.model
+                    end
+                    local col = shopCategoryColor(p.cat)
+                    h.FillColor = col
+                    h.OutlineColor = col
+                    h.Enabled = true
+                    lit[p.model] = true
+                    local txt = shopLabelFor(p.model)
+                    if txt then
+                        if CONFIG.ShopEspLabels and p.dist <= (tonumber(CONFIG.ShopEspLabelDist) or 200) then
+                            local okV, sp = pcall(function() return camera:WorldToViewportPoint(p.anchor.Position + Vector3.new(0, 1.6, 0)) end)
+                            if okV and sp and sp.Z > 0 then
+                                txt.Visible = true
+                                txt.Position = Vector2.new(sp.X, sp.Y)
+                                txt.Color = col
+                                txt.Text = string.format("%s  $%d  [%d]", p.name, p.price or 0, math.floor(p.dist))
+                            else
+                                txt.Visible = false
+                            end
+                        else
+                            txt.Visible = false
+                        end
+                    end
+                end
+            end
+            -- shelves that stopped matching (sold out, filtered) lose the glow
+            for _, model in ipairs(shop:GetChildren()) do
+                if not lit[model] then
+                    local h = model:FindFirstChild("__DaHoodGlow")
+                    if h then pcall(function() h:Destroy() end) end
+                    local txt = shopLabels[model]
+                    if txt then txt.Visible = false end
+                end
+            end
+        end
+        task.wait(0.3)
+    end
+end)
+
 -- Keep the hit-redirect hook installed. require caches the module table, but a
 -- respawn or a game update can hand a fresh table out; re-checking is one
 -- table compare per second.
@@ -936,6 +1114,7 @@ local function shutdown()
     if guiWindow then pcall(function() guiWindow:Destroy() end) guiWindow = nil end
     for plr in pairs(espSets) do removeEsp(plr) end
     if silentRing then pcall(function() silentRing:Remove() end) silentRing = nil end
+    pcall(shopEspTeardown)
     -- Put the gun module back the way it was found.
     if GunHandler and gunShootHook and gunShootOriginal and GunHandler.shoot == gunShootHook then
         pcall(function() GunHandler.shoot = gunShootOriginal end)
@@ -1150,6 +1329,61 @@ local function buildGui()
             local n, msg = buyOnce()
             print("[DaHood] buy: " .. tostring(msg))
         end,
+    })
+
+    shop:Section({Title = "Shop ESP (where to buy)"})
+    shop:Toggle({
+        Title = "Highlight Shelves",
+        Desc = "Glow the buyable shelves through walls, nearest first",
+        Value = CONFIG.ShopEsp,
+        Callback = function(s) CONFIG.ShopEsp = s saveConfig() end,
+    })
+    shop:Toggle({Title = "Guns", Value = CONFIG.ShopEspGuns,
+        Callback = function(s) CONFIG.ShopEspGuns = s saveConfig() end})
+    shop:Toggle({Title = "Ammo", Value = CONFIG.ShopEspAmmo,
+        Callback = function(s) CONFIG.ShopEspAmmo = s saveConfig() end})
+    shop:Toggle({Title = "Food", Value = CONFIG.ShopEspFood,
+        Callback = function(s) CONFIG.ShopEspFood = s saveConfig() end})
+    shop:Toggle({Title = "Armor", Value = CONFIG.ShopEspArmor,
+        Callback = function(s) CONFIG.ShopEspArmor = s saveConfig() end})
+    shop:Toggle({Title = "Everything Else", Value = CONFIG.ShopEspOther,
+        Callback = function(s) CONFIG.ShopEspOther = s saveConfig() end})
+    shop:Toggle({
+        Title = "Name / Price / Distance Tag",
+        Desc = "Text above each lit shelf inside the tag distance",
+        Value = CONFIG.ShopEspLabels,
+        Callback = function(s) CONFIG.ShopEspLabels = s saveConfig() end,
+    })
+    shop:Slider({
+        Title = "Tag Distance (studs)",
+        Value = {Min = 20, Max = 600, Default = CONFIG.ShopEspLabelDist}, Step = 10,
+        Callback = function(v) CONFIG.ShopEspLabelDist = v saveConfig() end,
+    })
+    shop:Slider({
+        Title = "Max Lit Shelves", Desc = "Roblox draws ~31 Highlights at once",
+        Value = {Min = 5, Max = 31, Default = CONFIG.ShopEspMaxHighlights}, Step = 1,
+        Callback = function(v) CONFIG.ShopEspMaxHighlights = v saveConfig() end,
+    })
+    shop:Colorpicker({
+        Title = "Gun Colour", Default = colorFromHex(CONFIG.ShopEspGunColor, Color3.fromRGB(0, 255, 120)),
+        Callback = function(c) CONFIG.ShopEspGunColor = "#" .. c:ToHex() saveConfig() end,
+    })
+    shop:Colorpicker({
+        Title = "Ammo Colour", Default = colorFromHex(CONFIG.ShopEspAmmoColor, Color3.fromRGB(0, 255, 120)),
+        Callback = function(c) CONFIG.ShopEspAmmoColor = "#" .. c:ToHex() saveConfig() end,
+    })
+    shop:Colorpicker({
+        Title = "Food Colour", Desc = "Default is light pink",
+        Default = colorFromHex(CONFIG.ShopEspFoodColor, Color3.fromRGB(255, 154, 200)),
+        Callback = function(c) CONFIG.ShopEspFoodColor = "#" .. c:ToHex() saveConfig() end,
+    })
+    shop:Colorpicker({
+        Title = "Armor Colour", Default = colorFromHex(CONFIG.ShopEspArmorColor, Color3.fromRGB(138, 180, 255)),
+        Callback = function(c) CONFIG.ShopEspArmorColor = "#" .. c:ToHex() saveConfig() end,
+    })
+    shop:Colorpicker({
+        Title = "Other Colour", Default = colorFromHex(CONFIG.ShopEspOtherColor, Color3.fromRGB(255, 255, 255)),
+        Callback = function(c) CONFIG.ShopEspOtherColor = "#" .. c:ToHex() saveConfig() end,
     })
 
     local move = window:Tab({Title = "Movement", Icon = "wind"})
