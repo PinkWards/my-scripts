@@ -136,6 +136,7 @@ local stats = {
     lastWarnAt = 0,
     freezes = 0,
     bodySkips = 0,   -- parts refused because they belong to somebody's rig
+    bodyUnstuck = 0, -- anchored rig parts we cleared on another player
 }
 
 local cached = {char = nil, hum = nil, root = nil}
@@ -361,6 +362,35 @@ end
 
 local function looseGhostedCount()
     return looseGhostedNum
+end
+
+-- Stuck-body release. `Anchored` written from a LocalScript does not replicate,
+-- so any part of ANOTHER player's rig that is anchored on our client and is not
+-- held by our own pin registry is a leftover: a previous instance of this
+-- script, another script, or an old build that did not have the humanoid guard.
+-- Nobody releases those -- the owner does not know they exist and the fresh
+-- registry has no record -- so the player stays pinned at one spot while the
+-- server keeps walking them. That is exactly the "frozen player" report.
+-- Clearing it is local-only and cannot affect the real world.
+local lastBodyRelease = 0
+
+local function releaseStuckBodies()
+    local cleared = 0
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player then
+            local c = p.Character
+            if c then
+                for _, d in ipairs(c:GetDescendants()) do
+                    if d:IsA("BasePart") and d.Anchored and not frozenParts[d] then
+                        pcall(function() d.Anchored = false end)
+                        cleared = cleared + 1
+                    end
+                end
+            end
+        end
+    end
+    stats.bodyUnstuck = stats.bodyUnstuck + cleared
+    return cleared
 end
 
 local charSetCache, charSetAt = nil, 0
@@ -951,6 +981,11 @@ local function onHeartbeat()
         drainGhostQueue(60)
     end
 
+    if (os.clock() - lastBodyRelease) >= 2 then
+        lastBodyRelease = os.clock()
+        releaseStuckBodies()
+    end
+
     local myChar, hum, root = getLocal()
     if not root or not root.Parent or not hum or hum.Health <= 0 then
         lastSafe = nil
@@ -1244,11 +1279,11 @@ local API = {
     end,
     stats = function()
         return string.format(
-            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d",
+            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d",
             tostring(CONFIG.Enabled), stats.blocks, stats.lastBlockKind,
             tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil),
             tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount(),
-            looseMaxSpeed, looseScanParts, stats.freezes, stats.bodySkips)
+            looseMaxSpeed, looseScanParts, stats.freezes, stats.bodySkips, stats.bodyUnstuck)
     end,
     -- injects a fake fling spike into your own root; the next heartbeat
     -- should roll it back and bump the block counter
@@ -1289,4 +1324,8 @@ end
 
 sweepGhostPlayers()
 drainGhostQueueFully() -- apply at load rather than over the next few seconds
+local clearedAtLoad = releaseStuckBodies() -- clear pins left by a previous instance
+if clearedAtLoad > 0 then
+    print(string.format("[AntiFling] released %d anchored body parts left by a previous run", clearedAtLoad))
+end
 print("[AntiFling] loaded - spikes blocked, players ghosted, world physics untouched | F9 toggle | getgenv().AntiFling.stats()")
