@@ -109,6 +109,9 @@ local CONFIG = {
     -- pushing it, so velocity tiers are blind to it. Measured live: 375 studs
     -- in one heartbeat at a root velocity of 1 stud/s.
     TeleportGuardDistance = 60,  -- one-heartbeat move that velocity cannot explain
+    TeleportGuardHardDistance = 90, -- above this, blocked even with nobody near:
+                                    -- measured live at 437, 333 and 116 studs from
+                                    -- a fling script that teleports you directly
     TeleportGuardMaxVel = 80,    -- ...with root velocity under this: external CFrame
     TeleportHoldTime = 0.4,      -- re-anchor window after a block (fling loops retry)
 
@@ -145,6 +148,7 @@ local stats = {
     bodySkips = 0,   -- parts refused because they belong to somebody's rig
     bodyUnstuck = 0, -- anchored rig parts we cleared on another player
     ghostReassert = 0, -- solid rig parts put back to non-collidable
+    lastReject = "none", -- why the last spike was NOT blocked
 }
 
 local cached = {char = nil, hum = nil, root = nil}
@@ -1119,7 +1123,20 @@ local function onHeartbeat()
             if extremeSince == 0 then extremeSince = nowX end
             lastExtremeAt = nowX
             if (nowX - extremeSince) > CONFIG.SelfSpeedExemptAfter then
-                selfMoveUntil = nowX + CONFIG.SelfSpeedExemptAfter
+                -- The exemption used to be granted to any speed held over the
+                -- caps for half a second, which is exactly what a successful
+                -- fling looks like once it has you: the spike fires, the speed
+                -- persists, and half a second later the guard stands down and
+                -- lets the rest of the throw through. It is meant for a flight
+                -- script, which HOLDS a steady speed, so require the last two
+                -- frames to agree within 15% before granting it -- and only
+                -- when Flashback is actually installed.
+                local curMag = vel.Magnitude
+                local prevMag = prevVel and prevVel.Magnitude or 0
+                if G.__FlashbackActive ~= nil and prevMag > 0
+                    and math.abs(curMag - prevMag) <= curMag * 0.15 then
+                    selfMoveUntil = nowX + CONFIG.SelfSpeedExemptAfter
+                end
             end
         elseif (os.clock() - lastExtremeAt) > 0.15 then
             -- span gaps from our own rollbacks zeroing velocity between
@@ -1144,6 +1161,13 @@ local function onHeartbeat()
             warn(string.format("[AntiFling] blocked %s spike vel=%s armed=%s blocks=%d",
                 kind, tostring(vel), tostring(armed), stats.blocks))
         end
+    end
+
+    -- why the last spike was allowed through. Without this the stats say
+    -- "blocks=0" and nothing else, which is what made the last three rounds of
+    -- this take a live recorder to diagnose.
+    local function noteReject(why)
+        stats.lastReject = why
     end
 
     -- CFrame/weld displacement guard: your position jumped far more than
@@ -1173,24 +1197,40 @@ local function onHeartbeat()
     -- guard below waits for two consecutive frames, which is correct for a weld
     -- drag (it pulls every frame) and useless here -- the fling lands once, the
     -- attacker vanishes, and there is no second frame to catch.
-    if isJump and lastSafe and jumpDelta > CONFIG.TeleportGuardDistance
-        and vel.Magnitude < CONFIG.TeleportGuardMaxVel
-        and os.clock() >= teleportGuardOff
-        and (os.clock() <= armedUntil or os.clock() <= suspectNearUntil)
-        and not flashbackOn and os.clock() > selfMoveUntil
-        and not hum.Sit and hum.Health > 0 then
-        noteBlock("teleport")
-        local safeVel = clampVelocity(lastSafe.vel,
-            CONFIG.MaxHorizontalSpeed, CONFIG.MaxUpSpeed, CONFIG.MaxDownSpeed)
-        root.AssemblyLinearVelocity = safeVel
-        root.AssemblyAngularVelocity = clampAngular(lastSafe.ang, CONFIG.MaxAngularSpeed)
-        root.CFrame = lastSafe.cframe
-        teleportHoldCF = lastSafe.cframe
-        teleportHoldUntil = os.clock() + CONFIG.TeleportHoldTime
-        prevVel = safeVel
-        jumpStreak = 0
-        prevJumpPos, prevJumpAt = root.Position, os.clock()
-        return
+    if isJump and jumpDelta > CONFIG.TeleportGuardDistance
+        and vel.Magnitude < CONFIG.TeleportGuardMaxVel then
+        local nowT = os.clock()
+        local threatNear = (nowT <= armedUntil or nowT <= suspectNearUntil)
+        local blocksIt = jumpDelta > CONFIG.TeleportGuardHardDistance
+            or (jumpDelta > CONFIG.TeleportGuardDistance and threatNear)
+        if not blocksIt then
+            noteReject(string.format("teleport-%.0f-no-threat", jumpDelta))
+        elseif not lastSafe then
+            noteReject("teleport-no-anchor")
+        elseif nowT < teleportGuardOff then
+            noteReject("teleport-allowed")
+        elseif flashbackOn then
+            noteReject("teleport-flashback")
+        elseif nowT <= selfMoveUntil then
+            noteReject("teleport-selfmove")
+        elseif hum.Sit then
+            noteReject("teleport-seated")
+        elseif hum.Health <= 0 then
+            noteReject("teleport-dead")
+        else
+            noteBlock("teleport")
+            local safeVel = clampVelocity(lastSafe.vel,
+                CONFIG.MaxHorizontalSpeed, CONFIG.MaxUpSpeed, CONFIG.MaxDownSpeed)
+            root.AssemblyLinearVelocity = safeVel
+            root.AssemblyAngularVelocity = clampAngular(lastSafe.ang, CONFIG.MaxAngularSpeed)
+            root.CFrame = lastSafe.cframe
+            teleportHoldCF = lastSafe.cframe
+            teleportHoldUntil = nowT + CONFIG.TeleportHoldTime
+            prevVel = safeVel
+            jumpStreak = 0
+            prevJumpPos, prevJumpAt = root.Position, os.clock()
+            return
+        end
     end
     if isJump and suspectNear then
         jumpStreak = jumpStreak + 1
@@ -1265,15 +1305,23 @@ local function onHeartbeat()
         extremeKind = "delta"
     end
 
-    if extremeKind and lastSafe and os.clock() > selfMoveUntil and not flashbackOn then
-        noteBlock(extremeKind)
-        local safeVel = clampVelocity(lastSafe.vel,
-            CONFIG.MaxHorizontalSpeed, CONFIG.MaxUpSpeed, CONFIG.MaxDownSpeed)
-        root.AssemblyLinearVelocity = safeVel
-        root.AssemblyAngularVelocity = clampAngular(lastSafe.ang, CONFIG.MaxAngularSpeed)
-        root.CFrame = lastSafe.cframe
-        prevVel = safeVel
-        return
+    if extremeKind then
+        if not lastSafe then
+            noteReject("tier1-no-anchor")
+        elseif flashbackOn then
+            noteReject("tier1-flashback")
+        elseif os.clock() <= selfMoveUntil then
+            noteReject("tier1-selfmove")
+        else
+            noteBlock(extremeKind)
+            local safeVel = clampVelocity(lastSafe.vel,
+                CONFIG.MaxHorizontalSpeed, CONFIG.MaxUpSpeed, CONFIG.MaxDownSpeed)
+            root.AssemblyLinearVelocity = safeVel
+            root.AssemblyAngularVelocity = clampAngular(lastSafe.ang, CONFIG.MaxAngularSpeed)
+            root.CFrame = lastSafe.cframe
+            prevVel = safeVel
+            return
+        end
     end
 
     -- tier 2 (armed): suspicious while a fast player is near. Clamp in place
@@ -1369,12 +1417,12 @@ local API = {
     end,
     stats = function()
         return string.format(
-            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d",
+            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s",
             tostring(CONFIG.Enabled), stats.blocks, stats.lastBlockKind,
             tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil),
             tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount(),
             looseMaxSpeed, looseScanParts, stats.freezes, stats.bodySkips, stats.bodyUnstuck,
-            stats.ghostReassert)
+            stats.ghostReassert, stats.lastReject)
     end,
     -- injects a fake fling spike into your own root; the next heartbeat
     -- should roll it back and bump the block counter
