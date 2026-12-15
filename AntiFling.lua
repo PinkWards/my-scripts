@@ -105,6 +105,13 @@ local CONFIG = {
     -- impulse -- spikes still block instantly, sustained speed is left alone
     SelfSpeedExemptAfter = 0.5,
 
+    -- single-frame teleport guard: a body-fling moves your root instead of
+    -- pushing it, so velocity tiers are blind to it. Measured live: 375 studs
+    -- in one heartbeat at a root velocity of 1 stud/s.
+    TeleportGuardDistance = 60,  -- one-heartbeat move that velocity cannot explain
+    TeleportGuardMaxVel = 80,    -- ...with root velocity under this: external CFrame
+    TeleportHoldTime = 0.4,      -- re-anchor window after a block (fling loops retry)
+
     Verbose = true,
 }
 
@@ -137,6 +144,7 @@ local stats = {
     freezes = 0,
     bodySkips = 0,   -- parts refused because they belong to somebody's rig
     bodyUnstuck = 0, -- anchored rig parts we cleared on another player
+    ghostReassert = 0, -- solid rig parts put back to non-collidable
 }
 
 local cached = {char = nil, hum = nil, root = nil}
@@ -148,6 +156,8 @@ local lastForeignRootCF = setmetatable({}, {__mode = "k"}) -- player -> {cf=, at
 local prevJumpPos, prevJumpAt = nil, nil -- last heartbeat root position/time for the jump guard
 local jumpStreak = 0 -- consecutive unexplained displacement frames under suspicion
 local extremeSince, lastExtremeAt, selfMoveUntil = 0, 0, 0 -- sustained-over-caps tracking for the Flashback exemption
+local teleportHoldCF, teleportHoldUntil = nil, 0 -- anchor kept after a blocked teleport
+local teleportGuardOff = 0 -- self-teleport escape: AntiFling.allowTeleport(sec)
 -- (freeze-pin has no player-side state: the pin lives on the looseGhosted record)
 
 -- ============ PLAYERS-ONLY GHOST ============ --
@@ -263,6 +273,35 @@ end
 -- where the user is waiting for the result anyway)
 local function drainGhostQueueFully()
     while drainGhostQueue(400) > 0 do end
+end
+
+-- Re-assert ghosting on rigs close enough to touch you. The sweep's "already
+-- ghosted" fast path was a trust model: a body-fling script sets CanCollide
+-- back on its own parts (character property writes replicate), and once that
+-- happened nothing ever looked again. Only rigs within 40 studs are re-checked,
+-- so the cost is one or two characters at 10 Hz.
+local lastCloseGhost = 0
+
+local function reassertCloseGhosts(myPos)
+    for _, other in ipairs(Players:GetPlayers()) do
+        if other ~= player and other.Character then
+            local r = other.Character:FindFirstChild("HumanoidRootPart")
+            if r and (r.Position - myPos).Magnitude < 40 then
+                for _, d in ipairs(other.Character:GetDescendants()) do
+                    if d:IsA("BasePart") and (d.CanCollide or d.CanTouch) then
+                        if not ghosted[d] then
+                            ghosted[d] = {collide = d.CanCollide, touch = d.CanTouch}
+                        end
+                        pcall(function()
+                            d.CanCollide = false
+                            d.CanTouch = false
+                        end)
+                        stats.ghostReassert = stats.ghostReassert + 1
+                    end
+                end
+            end
+        end
+    end
 end
 
 local function ghostedCount()
@@ -849,6 +888,7 @@ local function getLocal()
         extremeSince = 0
         lastExtremeAt = 0
         selfMoveUntil = 0
+        teleportHoldCF, teleportHoldUntil = nil, 0
     end
     if not cached.root and char then
         cached.hum = char:FindFirstChildOfClass("Humanoid")
@@ -996,6 +1036,30 @@ local function onHeartbeat()
     -- seated handling lives below the scan/jump guard now, so ghosting,
     -- dodging, and weld-displacement protection apply while seated too
 
+    -- Re-anchor window after a blocked teleport. Fling scripts retry in a loop,
+    -- so sitting still for 0.4 s beats losing the exchange and being thrown 400
+    -- studs again. Only a LARGE displacement is corrected: walking normally
+    -- during the window is left alone.
+    if teleportHoldUntil > 0 then
+        if os.clock() < teleportHoldUntil and teleportHoldCF then
+            if (root.Position - teleportHoldCF.Position).Magnitude > 8 then
+                root.CFrame = teleportHoldCF
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.AssemblyAngularVelocity = Vector3.zero
+                stats.blocks = stats.blocks + 1
+                stats.lastBlockKind = "teleport-hold"
+                prevJumpPos, prevJumpAt = teleportHoldCF.Position, os.clock()
+            end
+        else
+            teleportHoldUntil, teleportHoldCF = 0, nil
+        end
+    end
+
+    if CONFIG.GhostPlayers and (os.clock() - lastCloseGhost) >= 0.1 then
+        lastCloseGhost = os.clock()
+        reassertCloseGhosts(root.Position)
+    end
+
     if CONFIG.FreezeEnabled then
         -- 2 Hz instead of every frame: sethiddenproperty is an executor call
         -- that crosses into the client's protected layer, and the radius takes
@@ -1091,16 +1155,42 @@ local function onHeartbeat()
     -- teleport and resyncs, a weld drag jumps every frame and rolls back
     -- to the anchor held from before the sequence.
     local suspectNear = (os.clock() <= suspectNearUntil or looseGhostedCount() > 0) and not flashbackOn
-    local isJump = false
+    local isJump, jumpDelta = false, 0
     if prevJumpPos and prevJumpAt then
         local jdt = os.clock() - prevJumpAt
         if jdt > 0.001 and jdt < 0.25 then
-            local jumpDelta = (root.Position - prevJumpPos).Magnitude
+            jumpDelta = (root.Position - prevJumpPos).Magnitude
             if jumpDelta > CONFIG.JumpMinDelta
                 and (jumpDelta / jdt - vel.Magnitude) > CONFIG.JumpUnexplainedRate then
                 isJump = true
             end
         end
+    end
+
+    -- Single-frame teleport guard. A body-fling does not push you, it moves you:
+    -- root velocity stays near zero, so every tier above reads a perfectly
+    -- normal frame while 375 studs of position change go unnoticed. The streak
+    -- guard below waits for two consecutive frames, which is correct for a weld
+    -- drag (it pulls every frame) and useless here -- the fling lands once, the
+    -- attacker vanishes, and there is no second frame to catch.
+    if isJump and lastSafe and jumpDelta > CONFIG.TeleportGuardDistance
+        and vel.Magnitude < CONFIG.TeleportGuardMaxVel
+        and os.clock() >= teleportGuardOff
+        and (os.clock() <= armedUntil or os.clock() <= suspectNearUntil)
+        and not flashbackOn and os.clock() > selfMoveUntil
+        and not hum.Sit and hum.Health > 0 then
+        noteBlock("teleport")
+        local safeVel = clampVelocity(lastSafe.vel,
+            CONFIG.MaxHorizontalSpeed, CONFIG.MaxUpSpeed, CONFIG.MaxDownSpeed)
+        root.AssemblyLinearVelocity = safeVel
+        root.AssemblyAngularVelocity = clampAngular(lastSafe.ang, CONFIG.MaxAngularSpeed)
+        root.CFrame = lastSafe.cframe
+        teleportHoldCF = lastSafe.cframe
+        teleportHoldUntil = os.clock() + CONFIG.TeleportHoldTime
+        prevVel = safeVel
+        jumpStreak = 0
+        prevJumpPos, prevJumpAt = root.Position, os.clock()
+        return
     end
     if isJump and suspectNear then
         jumpStreak = jumpStreak + 1
@@ -1279,11 +1369,12 @@ local API = {
     end,
     stats = function()
         return string.format(
-            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d",
+            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d",
             tostring(CONFIG.Enabled), stats.blocks, stats.lastBlockKind,
             tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil),
             tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount(),
-            looseMaxSpeed, looseScanParts, stats.freezes, stats.bodySkips, stats.bodyUnstuck)
+            looseMaxSpeed, looseScanParts, stats.freezes, stats.bodySkips, stats.bodyUnstuck,
+            stats.ghostReassert)
     end,
     -- injects a fake fling spike into your own root; the next heartbeat
     -- should roll it back and bump the block counter
@@ -1293,6 +1384,15 @@ local API = {
         print("[AntiFling] self-test: injecting 600 stud/s spike, watching for rollback")
         root.AssemblyLinearVelocity = Vector3.new(600, 250, 0)
         root.AssemblyAngularVelocity = Vector3.new(0, 40, 0)
+    end,
+    -- the teleport guard stops large single-frame CFrame moves, which is what a
+    -- body-fling does -- but that is also what a self-teleport script does. Call
+    -- this before a goto/teleport command and the guard stands down for a few
+    -- seconds: AntiFling.allowTeleport(3)
+    allowTeleport = function(seconds)
+        teleportGuardOff = os.clock() + (tonumber(seconds) or 3)
+        teleportHoldCF, teleportHoldUntil = nil, 0
+        return teleportGuardOff
     end,
 }
 
