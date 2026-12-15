@@ -281,6 +281,7 @@ local lastLooseScan = 0
 local lastFreezeScan = 0
 local lastStaleSweep = 0
 local lastHoldAt = 0
+local lastSimClaim = 0
 local simClaimed = false
 local origSimRadius = nil
 
@@ -744,7 +745,8 @@ local function freezeScan(myChar, myRoot)
     if not freezeParams then
         freezeParams = OverlapParams.new()
         freezeParams.FilterType = Enum.RaycastFilterType.Exclude
-        freezeParams.MaxParts = 2048
+        freezeParams.MaxParts = 600 -- was 2048: the per-part root loop below is
+                                    -- the cost, and a debris field filled it
     end
     freezeParams.FilterDescendantsInstances = {myChar}
     local ok, parts = pcall(function()
@@ -772,15 +774,25 @@ local function freezeScan(myChar, myRoot)
     end
 
     local frozenCount = frozenCountNum
+    -- squared distances: this loop ran Vector3 subtraction plus a square root
+    -- per part per root at 4 Hz over a full box, which in a debris field was
+    -- tens of thousands of vector temporaries a second
+    local fr2 = CONFIG.FreezeRadius * CONFIG.FreezeRadius
+    local myPos = myRoot.Position
 
     for _, part in ipairs(parts) do
         if part.Parent and not part.Anchored and not frozenParts[part] and not ghosted[part]
             and frozenCount < CONFIG.FreezeMaxParts and not isCharPart(part) then
-            local nearPlayer = false
-            for _, rp in ipairs(roots) do
-                if (part.Position - rp).Magnitude < CONFIG.FreezeRadius then
-                    nearPlayer = true
-                    break
+            local pp = part.Position
+            local dx, dy, dz = pp.X - myPos.X, pp.Y - myPos.Y, pp.Z - myPos.Z
+            local nearPlayer = (dx * dx + dy * dy + dz * dz) < fr2
+            if not nearPlayer then
+                for _, rp in ipairs(roots) do
+                    dx, dy, dz = pp.X - rp.X, pp.Y - rp.Y, pp.Z - rp.Z
+                    if (dx * dx + dy * dy + dz * dz) < fr2 then
+                        nearPlayer = true
+                        break
+                    end
                 end
             end
             if nearPlayer then
@@ -950,7 +962,14 @@ local function onHeartbeat()
     -- dodging, and weld-displacement protection apply while seated too
 
     if CONFIG.FreezeEnabled then
-        applySimClaim(root)
+        -- 2 Hz instead of every frame: sethiddenproperty is an executor call
+        -- that crosses into the client's protected layer, and the radius takes
+        -- seconds to decay -- reasserting it 60x a second was pure waste
+        local nowSim = os.clock()
+        if (nowSim - lastSimClaim) >= 0.5 then
+            lastSimClaim = nowSim
+            applySimClaim(root)
+        end
     end
     updateArmed(root)
     if CONFIG.LoosePartGuard then
@@ -1014,7 +1033,7 @@ local function onHeartbeat()
     -- kicks) look exactly like weld displacement / spikes -- stand the
     -- velocity tiers and jump guard down while C is held. Ghosting and
     -- freeze-pin stay on; they never move the player.
-    local flashbackOn = getgenv().__FlashbackActive == true
+    local flashbackOn = G.__FlashbackActive == true
 
     local function noteBlock(kind)
         stats.blocks = stats.blocks + 1
