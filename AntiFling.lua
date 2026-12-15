@@ -113,10 +113,20 @@ local CONFIG = {
     -- pushing it, so velocity tiers are blind to it. Measured live: 375 studs
     -- in one heartbeat at a root velocity of 1 stud/s.
     TeleportGuardDistance = 60,  -- one-heartbeat move that velocity cannot explain
-    TeleportGuardHardDistance = 90, -- above this, blocked even with nobody near:
-                                    -- measured live at 437, 333 and 116 studs from
-                                    -- a fling script that teleports you directly
-    TeleportGuardMaxVel = 80,    -- ...with root velocity under this: external CFrame
+                                 -- (isJump already proves velocity cannot explain it,
+                                 --  so a falling player is covered too -- the old
+                                 --  velocity cap above silently skipped them)
+    -- Real teleports are ONE move: the round-start portal, an Infinite Yield
+    -- goto, a lift. Fling scripts teleport you in a loop. So the first external
+    -- move is always allowed and only the repeat is taken back. This is what
+    -- stops the guard from fighting the game itself -- it was blocking the
+    -- waiting-area -> map teleport and leaving the player stuck in the lobby.
+    TeleportRepeatWindow = 1.5,  -- moves closer together than this are one run
+    TeleportGuardNearRadius = 15, -- body-fling: a rider this close plants you
+    TeleportGuardNearSpeed = 30,  -- ...and only while that rider is actually fast.
+                                  -- The lobby crowd at round start is stationary;
+                                  -- the game's map teleport must pass through it.
+    TeleportThreatRadius = 60,   -- repeat is suspicious only with someone around
     TeleportHoldTime = 0.4,      -- re-anchor window after a block (fling loops retry)
 
     Verbose = true,
@@ -153,6 +163,7 @@ local stats = {
     bodyUnstuck = 0, -- anchored rig parts we cleared on another player
     ghostReassert = 0, -- solid rig parts put back to non-collidable
     lastReject = "none", -- why the last spike was NOT blocked
+    tpSeen = 0, -- big single-frame moves that reached the teleport guard
 }
 
 local cached = {char = nil, hum = nil, root = nil}
@@ -166,6 +177,10 @@ local jumpStreak = 0 -- consecutive unexplained displacement frames under suspic
 local extremeSince, lastExtremeAt, selfMoveUntil = 0, 0, 0 -- sustained-over-caps tracking for the Flashback exemption
 local teleportHoldCF, teleportHoldUntil = nil, 0 -- anchor kept after a blocked teleport
 local teleportGuardOff = 0 -- self-teleport escape: AntiFling.allowTeleport(sec)
+-- rolling run of external CFrame moves, so a legitimate one-shot teleport can be
+-- told apart from a fling loop that keeps throwing you
+local extStreakCount, extStreakAt = 0, 0
+local extStreakCF, extStreakVel, extStreakAng = nil, nil, nil
 -- (freeze-pin has no player-side state: the pin lives on the looseGhosted record)
 
 -- ============ PLAYERS-ONLY GHOST ============ --
@@ -897,6 +912,8 @@ local function getLocal()
         lastExtremeAt = 0
         selfMoveUntil = 0
         teleportHoldCF, teleportHoldUntil = nil, 0
+        extStreakCount, extStreakAt = 0, 0
+        extStreakCF, extStreakVel, extStreakAng = nil, nil, nil
     end
     if not cached.root and char then
         cached.hum = char:FindFirstChildOfClass("Humanoid")
@@ -1198,43 +1215,92 @@ local function onHeartbeat()
 
     -- Single-frame teleport guard. A body-fling does not push you, it moves you:
     -- root velocity stays near zero, so every tier above reads a perfectly
-    -- normal frame while 375 studs of position change go unnoticed. The streak
-    -- guard below waits for two consecutive frames, which is correct for a weld
-    -- drag (it pulls every frame) and useless here -- the fling lands once, the
-    -- attacker vanishes, and there is no second frame to catch.
-    if isJump and jumpDelta > CONFIG.TeleportGuardDistance
-        and vel.Magnitude < CONFIG.TeleportGuardMaxVel then
+    -- normal frame while hundreds of studs of position change go unnoticed.
+    --
+    -- It must not fight legitimate teleports, though: the round-start portal,
+    -- an Infinite Yield goto, a lift. Those are ONE move. A fling loop throws
+    -- you repeatedly. So the first external move is always allowed and only the
+    -- repeat in the same 1.5 s run is taken back -- unless a rider is inside 15
+    -- studs, which is a body-fling planting you and gets blocked on sight.
+    if isJump and jumpDelta > CONFIG.TeleportGuardDistance then
         local nowT = os.clock()
-        local threatNear = (nowT <= armedUntil or nowT <= suspectNearUntil)
-        local blocksIt = jumpDelta > CONFIG.TeleportGuardHardDistance
-            or (jumpDelta > CONFIG.TeleportGuardDistance and threatNear)
-        if not blocksIt then
-            noteReject(string.format("teleport-%.0f-no-threat", jumpDelta))
-        elseif not lastSafe then
-            noteReject("teleport-no-anchor")
-        elseif nowT < teleportGuardOff then
+        stats.tpSeen = stats.tpSeen + 1
+        if nowT < teleportGuardOff then
             noteReject("teleport-allowed")
+            extStreakCount = 0
         elseif flashbackOn then
             noteReject("teleport-flashback")
+            extStreakCount = 0
         elseif nowT <= selfMoveUntil then
             noteReject("teleport-selfmove")
+            extStreakCount = 0
         elseif hum.Sit then
             noteReject("teleport-seated")
+            extStreakCount = 0
         elseif hum.Health <= 0 then
             noteReject("teleport-dead")
+            extStreakCount = 0
+        elseif not lastSafe then
+            noteReject("teleport-no-anchor")
+            extStreakCount = 0
         else
-            noteBlock("teleport")
-            local safeVel = clampVelocity(lastSafe.vel,
-                CONFIG.MaxHorizontalSpeed, CONFIG.MaxUpSpeed, CONFIG.MaxDownSpeed)
-            root.AssemblyLinearVelocity = safeVel
-            root.AssemblyAngularVelocity = clampAngular(lastSafe.ang, CONFIG.MaxAngularSpeed)
-            root.CFrame = lastSafe.cframe
-            teleportHoldCF = lastSafe.cframe
-            teleportHoldUntil = nowT + CONFIG.TeleportHoldTime
-            prevVel = safeVel
-            jumpStreak = 0
-            prevJumpPos, prevJumpAt = root.Position, os.clock()
-            return
+            if (nowT - extStreakAt) > CONFIG.TeleportRepeatWindow then
+                extStreakCount = 0
+            end
+            extStreakAt = nowT
+            if extStreakCount == 0 then
+                -- first move of the run: remember where you were BEFORE it, so a
+                -- repeat can be rolled all the way back past both throws
+                extStreakCF, extStreakVel, extStreakAng =
+                    lastSafe.cframe, lastSafe.vel, lastSafe.ang
+            end
+            extStreakCount = extStreakCount + 1
+
+            -- distance to the closest other player, and how fast that body is
+            -- moving, only on a teleport frame. The speed matters: at round
+            -- start the lobby crowd stands around you and the game teleports you
+            -- to the map, which must not read as a body-fling.
+            local nearDist, nearSpeed = 1e9, 0
+            for _, other in ipairs(Players:GetPlayers()) do
+                if other ~= player and other.Character then
+                    local r = other.Character:FindFirstChild("HumanoidRootPart")
+                    if r then
+                        local d = (r.Position - root.Position).Magnitude
+                        if d < nearDist then
+                            nearDist = d
+                            nearSpeed = r.AssemblyLinearVelocity.Magnitude
+                        end
+                    end
+                end
+            end
+
+            local bodyFling = nearDist <= CONFIG.TeleportGuardNearRadius
+                and nearSpeed > CONFIG.TeleportGuardNearSpeed
+            local repeatFling = extStreakCount >= 2 and nearDist <= CONFIG.TeleportThreatRadius
+            -- four CFrame throws inside 1.5 s is not human input, whoever is around
+            local runFling = extStreakCount >= 4
+
+            if bodyFling or repeatFling or runFling then
+                noteBlock(bodyFling and "teleport-body"
+                    or (repeatFling and "teleport-repeat" or "teleport-run"))
+                local aCF = extStreakCF or lastSafe.cframe
+                local aVel = extStreakVel or lastSafe.vel
+                local aAng = extStreakAng or lastSafe.ang
+                local safeVel = clampVelocity(aVel,
+                    CONFIG.MaxHorizontalSpeed, CONFIG.MaxUpSpeed, CONFIG.MaxDownSpeed)
+                root.AssemblyLinearVelocity = safeVel
+                root.AssemblyAngularVelocity = clampAngular(aAng, CONFIG.MaxAngularSpeed)
+                root.CFrame = aCF
+                teleportHoldCF = aCF
+                teleportHoldUntil = nowT + CONFIG.TeleportHoldTime
+                prevVel = safeVel
+                jumpStreak = 0
+                extStreakCount, extStreakAt = 0, 0
+                extStreakCF, extStreakVel, extStreakAng = nil, nil, nil
+                prevJumpPos, prevJumpAt = root.Position, os.clock()
+                return
+            end
+            noteReject(string.format("teleport-allowed-first-%.0f", jumpDelta))
         end
     end
     if isJump and suspectNear then
@@ -1422,12 +1488,12 @@ local API = {
     end,
     stats = function()
         return string.format(
-            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s",
+            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s tpSeen=%d",
             tostring(CONFIG.Enabled), stats.blocks, stats.lastBlockKind,
             tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil),
             tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount(),
             looseMaxSpeed, looseScanParts, stats.freezes, stats.bodySkips, stats.bodyUnstuck,
-            stats.ghostReassert, stats.lastReject)
+            stats.ghostReassert, stats.lastReject, stats.tpSeen)
     end,
     -- internal state, for catching a live fling that went through. The stats
     -- string only says what happened; this says which window was standing open
