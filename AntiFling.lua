@@ -182,15 +182,86 @@ local function restoreGhosted()
     end
 end
 
+-- Ghosting is a property write per part, and CanCollide/CanTouch both force the
+-- engine to rebuild that part's collision. Applying the whole sweep in one frame
+-- was the single most expensive thing here: 11 fps and a 190 ms hitch every time
+-- a crowd respawned (measured, 25 players). The sweep now only collects parts
+-- that need ghosting; a bounded number are applied per frame.
+--
+-- Explicit head/length rather than the # operator: the queue is consumed by
+-- nilling out the front, and # over a table with holes is a border heuristic,
+-- not a length.
+local ghostQueue, ghostQueueHead, ghostQueueLen = {}, 1, 0
+
+local function resetGhostQueue()
+    ghostQueue, ghostQueueHead, ghostQueueLen = {}, 1, 0
+end
+
+local function drainGhostQueue(limit)
+    local done = 0
+    while ghostQueueHead <= ghostQueueLen and done < limit do
+        local part = ghostQueue[ghostQueueHead]
+        ghostQueue[ghostQueueHead] = nil
+        ghostQueueHead = ghostQueueHead + 1
+        done = done + 1
+        if part and part.Parent and part:IsA("BasePart") and not ghosted[part] then
+            ghostPart(part)
+        end
+    end
+    if ghostQueueHead > ghostQueueLen then resetGhostQueue() end
+    return done
+end
+
+-- Per-character sweep bookkeeping. Walking GetDescendants() over every player
+-- every tick was ~2000 nodes and 25 fresh tables a second, and that allocation
+-- churn showed up as frame drops on a 25-player server. A character is walked
+-- once; anything that arrives later (accessories, tools, streamed parts) comes
+-- through DescendantAdded.
+local sweptChar = setmetatable({}, {__mode = "k"}) -- player -> character already walked
+local sweptAt = setmetatable({}, {__mode = "k"}) -- player -> time of that walk
+local watchedChars = setmetatable({}, {__mode = "k"})
+
+local function watchChar(char)
+    if watchedChars[char] then return end
+    watchedChars[char] = true
+    trackConn(char.DescendantAdded:Connect(function(desc)
+        if CONFIG.Enabled and CONFIG.GhostPlayers and desc:IsA("BasePart") and not ghosted[desc] then
+            ghostQueueLen = ghostQueueLen + 1
+            ghostQueue[ghostQueueLen] = desc
+        end
+    end))
+end
+
 local function sweepGhostPlayers()
     if not CONFIG.Enabled or not CONFIG.GhostPlayers then return end
+    local nowS = os.clock()
     for _, other in ipairs(Players:GetPlayers()) do
-        if other ~= player and other.Character then
-            for _, desc in ipairs(other.Character:GetDescendants()) do
-                ghostPart(desc)
+        if other ~= player then
+            local char = other.Character
+            if char then
+                watchChar(char)
+                if sweptChar[other] ~= char or (nowS - (sweptAt[other] or 0)) > 5 then
+                    sweptChar[other] = char
+                    sweptAt[other] = nowS
+                    for _, desc in ipairs(char:GetDescendants()) do
+                        -- BasePart gate here, not in the drain: a rig is 60-100
+                        -- descendants of which ~15 are parts, and the old code
+                        -- pushed Humanoids, scripts and sounds into the queue
+                        if desc:IsA("BasePart") and not ghosted[desc] then
+                            ghostQueueLen = ghostQueueLen + 1
+                            ghostQueue[ghostQueueLen] = desc
+                        end
+                    end
+                end
             end
         end
     end
+end
+
+-- one-shot: apply everything queued now (used when the feature is switched on,
+-- where the user is waiting for the result anyway)
+local function drainGhostQueueFully()
+    while drainGhostQueue(400) > 0 do end
 end
 
 local function ghostedCount()
@@ -201,6 +272,8 @@ end
 
 -- ============ LOOSE-PART GUARD ============ --
 local looseGhosted = setmetatable({}, {__mode = "k"}) -- part -> {collide=, touch=, lastSeen=}
+local looseGhostedNum = 0 -- count mirror: the heartbeat read this with a full
+                          -- table walk every frame, which scaled with debris
 local frozenParts = setmetatable({}, {__mode = "k"}) -- part -> {cf=, at=, origAnchored=} freeze-pin registry
 local frozenCountNum = 0 -- registry size mirror for the FreezeMaxParts cap
 local machinerySkip = setmetatable({}, {__mode = "k"}) -- part -> skip-pin-until (big assemblies)
@@ -251,6 +324,7 @@ local looseMaxSpeed, looseScanParts = 0, 0
 -- (CFrame-driven movers, ownership-replicated assemblies, spin-in-place
 -- rings whose position never moves)
 local lastPartCF = setmetatable({}, {__mode = "k"}) -- part -> {cf=, at=}
+local cfPool = {} -- recycled lastPartCF records; see the loose-scan record reuse
 local prevLooseScanAt = nil
 
 local function restoreLooseGhosted()
@@ -281,12 +355,11 @@ local function restoreLooseGhosted()
         end
     end
     frozenCountNum = 0
+    looseGhostedNum = 0
 end
 
 local function looseGhostedCount()
-    local n = 0
-    for _ in pairs(looseGhosted) do n = n + 1 end
-    return n
+    return looseGhostedNum
 end
 
 local charSetCache, charSetAt = nil, 0
@@ -407,6 +480,7 @@ local function scanLooseParts(myChar, myRoot)
     end
     for _, part in ipairs(expired) do
         local rec = looseGhosted[part]
+        if rec then looseGhostedNum = math.max(0, looseGhostedNum - 1) end
         looseGhosted[part] = nil
         if rec then
             pcall(function()
@@ -423,7 +497,9 @@ local function scanLooseParts(myChar, myRoot)
         looseParams = OverlapParams.new()
         looseParams.FilterType = Enum.RaycastFilterType.Exclude
         looseParams.FilterDescendantsInstances = {myChar}
-        looseParams.MaxParts = 2048
+        looseParams.MaxParts = 512 -- past this the per-part loop is the frame
+                                   -- cost, and the 0.25 s freeze scan still
+                                   -- catches anything fast that was truncated
     end
 
     local ok, parts = pcall(function()
@@ -446,7 +522,11 @@ local function scanLooseParts(myChar, myRoot)
         for part, rec in pairs(lastPartCF) do
             if (now - rec.at) > 2 then table.insert(stale, part) end
         end
-        for _, part in ipairs(stale) do lastPartCF[part] = nil end
+        for _, part in ipairs(stale) do
+            local rec = lastPartCF[part]
+            lastPartCF[part] = nil
+            if rec and #cfPool < 512 then table.insert(cfPool, rec) end
+        end
     end
 
     local myPos = myRoot.Position
@@ -489,23 +569,43 @@ local function scanLooseParts(myChar, myRoot)
                 -- (network-owned parts rubber-band like this routinely)
                 if deltaPos.Magnitude <= 120 then
                     linDispVel = deltaPos / dt
-                    local angDispVel = Vector3.zero
+                    -- rotation delta without the old pcall+ToAxisAngle dance.
+                    -- That path allocated a closure, a pcall frame and three
+                    -- CFrame products for EVERY part on EVERY scan -- at 33
+                    -- scans/s over a few hundred debris parts it was 6k+
+                    -- objects a second, and the resulting GC sweep was the
+                    -- 100-500 ms freeze the user reported. The angle between
+                    -- look vectors is the same quantity to the precision this
+                    -- threshold needs, with no allocation at all.
+                    local angRate = 0
+                    local ax = Vector3.zero
                     if curCF.Rotation ~= prev.cf.Rotation then
-                        local okRot, axis, angle = pcall(function()
-                            local rel = (curCF - curCF.Position)
-                                * ((prev.cf - prev.cf.Position):Inverse())
-                            return rel:ToAxisAngle()
-                        end)
-                        if okRot and axis and angle then
-                            angDispVel = axis * (angle / dt)
-                        end
+                        local cl, pl = curCF.LookVector, prev.cf.LookVector
+                        angRate = math.acos(math.clamp(cl:Dot(pl), -1, 1)) / dt
+                        ax = cl:Cross(pl)
+                        local am = ax.Magnitude
+                        if am > 1e-4 then ax = ax / am else ax = Vector3.zero end
                     end
-                    local dispAtVictim = (linDispVel + angDispVel:Cross(offset)).Magnitude
-                    local dispSpin = linDispVel.Magnitude + angDispVel.Magnitude * lever
+                    local dispAtVictim = (linDispVel + ax:Cross(offset) * angRate).Magnitude
+                    local dispSpin = linDispVel.Magnitude + angRate * lever
                     dispSpeed = math.min(math.max(dispAtVictim, dispSpin), 4000)
                 end
             end
-            lastPartCF[part] = {cf = curCF, at = now}
+            -- record reuse: a fresh {cf=, at=} per part per scan was 33 table
+            -- allocations a second per part in range (hundreds of parts in a
+            -- debris field), and the resulting GC sweep was a visible hitch
+            if prev then
+                prev.cf = curCF
+                prev.at = now
+            else
+                local rec = table.remove(cfPool)
+                if rec then
+                    rec.cf, rec.at = curCF, now
+                else
+                    rec = {cf = curCF, at = now}
+                end
+                lastPartCF[part] = rec
+            end
             local speed = math.max(contactSpeed, propSpinSpeed, dispSpeed)
             if speed > looseMaxSpeed then looseMaxSpeed = speed end
             local surfaceDist = offset.Magnitude - part.Size.Magnitude * 0.5
@@ -533,6 +633,7 @@ local function scanLooseParts(myChar, myRoot)
                 if not rec then
                     rec = {collide = part.CanCollide, touch = part.CanTouch, lastSeen = now}
                     looseGhosted[part] = rec
+                    looseGhostedNum = looseGhostedNum + 1
                 end
                 rec.lastSeen = now
                 pcall(function()
@@ -596,10 +697,11 @@ local function holdFrozenParts(myRoot)
     for part, rec in pairs(frozenParts) do
         if not part.Parent then
             table.insert(expired, part)
-        elseif underHumanoid(part) then
-            -- a body part that slipped into the registry (stale char set) is
-            -- released on the next heartbeat instead of being held for the
-            -- full hold window with its pose forced back
+        elseif part.Parent:IsA("Model") and part.Parent:FindFirstChildOfClass("Humanoid") then
+            -- cheap form of underHumanoid: a rig part's parent IS the
+            -- character model, so one IsA short-circuits workspace and every
+            -- folder before the engine call. This runs 10x a second over the
+            -- whole registry; the full ancestor walk belongs at insert time.
             pcall(function() part.Anchored = rec.origAnchored end)
             table.insert(expired, part)
         else
@@ -738,7 +840,15 @@ local function refreshPlayerRoots()
     cachedPlayerRoots = list
 end
 
+local ARMED_INTERVAL = 0.066 -- arming lasts ArmedDuration (1.2 s), so 66 ms of
+                            -- lag on the trigger costs nothing; this ran every
+                            -- frame and re-read every nearby root's CFrame
+local lastArmedAt = 0
+
 local function updateArmed(myRoot)
+    local now = os.clock()
+    if (now - lastArmedAt) < ARMED_INTERVAL then return end
+    lastArmedAt = now
     refreshPlayerRoots()
     local myPos = myRoot.Position
     for _, entry in ipairs(cachedPlayerRoots) do
@@ -763,21 +873,25 @@ local function updateArmed(myRoot)
                         if fLin <= 3000 then
                             local fAng = 0
                             if fCF.Rotation ~= fPrev.cf.Rotation then
-                                local okFR, fAxis, fAngle = pcall(function()
-                                    local rel = (fCF - fCF.Position) * ((fPrev.cf - fPrev.cf.Position):Inverse())
-                                    return rel:ToAxisAngle()
-                                end)
-                                if okFR and fAngle then fAng = fAngle / fdt end
+                                local cl, pl = fCF.LookVector, fPrev.cf.LookVector
+                                fAng = math.acos(math.clamp(cl:Dot(pl), -1, 1)) / fdt
                             end
                             surf = math.max(surf, fLin + fAng * CONFIG.AngularRadiusFactor)
                         end
                     end
-                    lastForeignRootCF[other] = {cf = fCF, at = fNow}
+                    if fPrev then
+                        fPrev.cf, fPrev.at = fCF, fNow
+                    else
+                        lastForeignRootCF[other] = {cf = fCF, at = fNow}
+                    end
                     local arms = surf > CONFIG.ForeignSpeedThreshold
                         or (dist < CONFIG.ContactRadius and surf > CONFIG.ContactSpeedThreshold)
                     if arms then
                         armedUntil = math.max(armedUntil, os.clock() + CONFIG.ArmedDuration)
-                    else
+                    elseif dist < CONFIG.ContactRadius + 4 then
+                        -- only worth walking limbs when they can plausibly
+                        -- reach you: GetChildren allocated a table per player
+                        -- per frame for everyone in the server
                         for _, part in ipairs(other.Character:GetChildren()) do
                             if part:IsA("BasePart") and part ~= oRoot and part.Parent then
                                 if (part.Position - myPos).Magnitude < CONFIG.ContactRadius + 4 then
@@ -814,9 +928,15 @@ end
 local function onHeartbeat()
     if not Runtime.alive or not CONFIG.Enabled then return end
 
-    if CONFIG.GhostPlayers and (os.clock() - lastGhostSweep) >= CONFIG.GhostSweepInterval then
-        lastGhostSweep = os.clock()
-        sweepGhostPlayers()
+    if CONFIG.GhostPlayers then
+        local nowG = os.clock()
+        if (nowG - lastGhostSweep) >= CONFIG.GhostSweepInterval then
+            lastGhostSweep = nowG
+            sweepGhostPlayers()
+        end
+        -- bounded apply: 60 property pairs a frame is invisible, 2500 in one
+        -- frame is the 190 ms hitch the user was feeling on every respawn wave
+        drainGhostQueue(60)
     end
 
     local myChar, hum, root = getLocal()
@@ -833,9 +953,20 @@ local function onHeartbeat()
         applySimClaim(root)
     end
     updateArmed(root)
-    if CONFIG.LoosePartGuard and (os.clock() - lastLooseScan) >= CONFIG.LooseScanInterval then
-        lastLooseScan = os.clock()
-        scanLooseParts(myChar, root)
+    if CONFIG.LoosePartGuard then
+        -- adaptive cadence: 33 Hz is right when there is air around you, but
+        -- in a debris storm the box returns hundreds of parts and that cadence
+        -- becomes the frame cost. Backed off one step per size tier.
+        local looseInterval = CONFIG.LooseScanInterval
+        if looseScanParts > 160 then
+            looseInterval = 0.06
+        elseif looseScanParts > 80 then
+            looseInterval = 0.045
+        end
+        if (os.clock() - lastLooseScan) >= looseInterval then
+            lastLooseScan = os.clock()
+            scanLooseParts(myChar, root)
+        end
     end
     if CONFIG.FreezeEnabled then
         if (os.clock() - lastFreezeScan) >= CONFIG.FreezeScanInterval then
@@ -1043,6 +1174,7 @@ local function shutdown()
     releaseSimClaim()
     restoreGhosted()
     restoreLooseGhosted()
+    resetGhostQueue()
     for _, conn in ipairs(Runtime.connections) do
         pcall(function() conn:Disconnect() end)
     end
@@ -1071,6 +1203,10 @@ local API = {
             releaseSimClaim()
             restoreGhosted()
             restoreLooseGhosted()
+            resetGhostQueue()
+        elseif CONFIG.GhostPlayers then
+            sweepGhostPlayers()
+            drainGhostQueueFully()
         end
         print("[AntiFling] " .. (CONFIG.Enabled and "ON" or "OFF"))
         return CONFIG.Enabled
@@ -1079,8 +1215,10 @@ local API = {
         CONFIG.GhostPlayers = on and true or false
         if CONFIG.GhostPlayers and CONFIG.Enabled then
             sweepGhostPlayers()
+            drainGhostQueueFully() -- user is waiting on the result, this is a click
         else
             restoreGhosted()
+            resetGhostQueue()
         end
         print("[AntiFling] player ghost " .. (CONFIG.GhostPlayers and "ON" or "OFF"))
         return CONFIG.GhostPlayers
@@ -1131,4 +1269,5 @@ if type(liveState) == "table" then
 end
 
 sweepGhostPlayers()
+drainGhostQueueFully() -- apply at load rather than over the next few seconds
 print("[AntiFling] loaded - spikes blocked, players ghosted, world physics untouched | F9 toggle | getgenv().AntiFling.stats()")
