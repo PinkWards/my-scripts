@@ -135,6 +135,7 @@ local stats = {
     lastBlockVel = Vector3.zero,
     lastWarnAt = 0,
     freezes = 0,
+    bodySkips = 0,   -- parts refused because they belong to somebody's rig
 }
 
 local cached = {char = nil, hum = nil, root = nil}
@@ -300,10 +301,28 @@ local function buildCharSet()
     return charSet
 end
 
+-- Cache-free authority on "does this part belong to somebody's body".
+-- The set above is a 0.5 s snapshot of os.clock(), which on Windows is CPU
+-- time and can trail wall time badly on a loaded client. A rig that spawned
+-- inside that window is missing from the set, and in a place like Natural
+-- Disaster Survival somebody respawns every few seconds -- the fresh body then
+-- looked like loose debris and the whole assembly got pinned: one or two
+-- players visibly frozen at a spot while they kept walking (user report).
+-- A model with a Humanoid cannot be stale.
+local function underHumanoid(part)
+    local anc = part.Parent
+    while anc do
+        if anc:IsA("Model") and anc:FindFirstChildOfClass("Humanoid") then return true end
+        anc = anc.Parent
+    end
+    return false
+end
+
 local function isCharDescendant(part, charSet)
     local anc = part.Parent
     while anc do
         if charSet[anc] then return true end
+        if anc:IsA("Model") and anc:FindFirstChildOfClass("Humanoid") then return true end
         anc = anc.Parent
     end
     return false
@@ -316,7 +335,10 @@ local function tryPinPart(part, now, charSet)
     if not CONFIG.FreezeEnabled or not part.Parent or part.Anchored then return false end
     if frozenParts[part] or ghosted[part] then return false end
     if frozenCountNum >= CONFIG.FreezeMaxParts then return false end
-    if isCharDescendant(part, charSet) then return false end
+    if isCharDescendant(part, charSet) then
+        stats.bodySkips = stats.bodySkips + 1
+        return false
+    end
     local skipUntil = machinerySkip[part]
     if skipUntil and now < skipUntil then return false end
 
@@ -574,6 +596,12 @@ local function holdFrozenParts(myRoot)
     for part, rec in pairs(frozenParts) do
         if not part.Parent then
             table.insert(expired, part)
+        elseif underHumanoid(part) then
+            -- a body part that slipped into the registry (stale char set) is
+            -- released on the next heartbeat instead of being held for the
+            -- full hold window with its pose forced back
+            pcall(function() part.Anchored = rec.origAnchored end)
+            table.insert(expired, part)
         else
             local drifted = (part.Position - rec.cf.Position).Magnitude > 1
                 or not part.CFrame:FuzzyEq(rec.cf, 0.5)
@@ -635,6 +663,7 @@ local function freezeScan(myChar, myRoot)
         local anc = part.Parent
         while anc do
             if charSet[anc] then return true end
+            if anc:IsA("Model") and anc:FindFirstChildOfClass("Humanoid") then return true end
             anc = anc.Parent
         end
         return false
@@ -1058,11 +1087,11 @@ local API = {
     end,
     stats = function()
         return string.format(
-            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d",
+            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d",
             tostring(CONFIG.Enabled), stats.blocks, stats.lastBlockKind,
             tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil),
             tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount(),
-            looseMaxSpeed, looseScanParts, stats.freezes)
+            looseMaxSpeed, looseScanParts, stats.freezes, stats.bodySkips)
     end,
     -- injects a fake fling spike into your own root; the next heartbeat
     -- should roll it back and bump the block counter
