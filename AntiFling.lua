@@ -102,7 +102,11 @@ local CONFIG = {
 
     -- sustained-self-speed exemption: velocity over the caps held STEADY
     -- this long is your own movement script (Flashback fly), not a fling
-    -- impulse -- spikes still block instantly, sustained speed is left alone
+    -- impulse -- spikes still block instantly, sustained speed is left alone.
+    -- OFF by default: a fling that clamps your root at a steady 235 studs/s
+    -- reads exactly like a flight script, and this exemption is what let it
+    -- through. Turn it on only if you actually fly.
+    SelfSpeedExempt = false,
     SelfSpeedExemptAfter = 0.5,
 
     -- single-frame teleport guard: a body-fling moves your root instead of
@@ -1122,18 +1126,19 @@ local function onHeartbeat()
             local nowX = os.clock()
             if extremeSince == 0 then extremeSince = nowX end
             lastExtremeAt = nowX
-            if (nowX - extremeSince) > CONFIG.SelfSpeedExemptAfter then
-                -- The exemption used to be granted to any speed held over the
-                -- caps for half a second, which is exactly what a successful
-                -- fling looks like once it has you: the spike fires, the speed
-                -- persists, and half a second later the guard stands down and
-                -- lets the rest of the throw through. It is meant for a flight
-                -- script, which HOLDS a steady speed, so require the last two
-                -- frames to agree within 15% before granting it -- and only
-                -- when Flashback is actually installed.
+            if CONFIG.SelfSpeedExempt and (nowX - extremeSince) > CONFIG.SelfSpeedExemptAfter then
+                -- Off by default. When on, the exemption used to be granted to
+                -- any speed held over the caps for half a second, which is
+                -- exactly what a successful fling looks like once it has you:
+                -- the spike fires, the speed persists, and half a second later
+                -- the guard stood itself down and let the rest of the throw
+                -- through. It also gated on `G.__FlashbackActive ~= nil`, which
+                -- is true for `false` -- every client without Flashback passed
+                -- it. Now: opt-in, Flashback installed and idle (not false),
+                -- and the last two frames must agree within 15%.
                 local curMag = vel.Magnitude
                 local prevMag = prevVel and prevVel.Magnitude or 0
-                if G.__FlashbackActive ~= nil and prevMag > 0
+                if CONFIG.SelfSpeedExempt and G.__FlashbackActive == false and prevMag > 0
                     and math.abs(curMag - prevMag) <= curMag * 0.15 then
                     selfMoveUntil = nowX + CONFIG.SelfSpeedExemptAfter
                 end
@@ -1423,6 +1428,21 @@ local API = {
             tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount(),
             looseMaxSpeed, looseScanParts, stats.freezes, stats.bodySkips, stats.bodyUnstuck,
             stats.ghostReassert, stats.lastReject)
+    end,
+    -- internal state, for catching a live fling that went through. The stats
+    -- string only says what happened; this says which window was standing open
+    -- at the moment the guard read the frame.
+    debug = function()
+        local now = os.clock()
+        local _, hum, root = getLocal()
+        return string.format(
+            "now=%.2f extremeSince=%.2f selfMoveFor=%.2f armedFor=%.2f suspectNearFor=%.2f "
+                .. "teleportOffFor=%.2f anchor=%s flashback=%s sit=%s vel=%.0f",
+            now, extremeSince, math.max(0, selfMoveUntil - now),
+            math.max(0, armedUntil - now), math.max(0, suspectNearUntil - now),
+            math.max(0, teleportGuardOff - now), tostring(lastSafe ~= nil),
+            tostring(G.__FlashbackActive), tostring(hum and hum.Sit),
+            root and root.AssemblyLinearVelocity.Magnitude or -1)
     end,
     -- injects a fake fling spike into your own root; the next heartbeat
     -- should roll it back and bump the block counter
