@@ -77,10 +77,15 @@ local CONFIG = {
     -- your client before contact while your character stays put.
     FreezeEnabled = true,
     FreezeMinSize = 10,           -- part size diagonal under which no freeze (rain drops etc.)
-    FreezeRadius = 30,            -- center distance to ANY player (you or friends) that pins
+    FreezeRadius = 65,            -- center distance to ANY player (you or friends) that pins.
+                                  -- Was 30. Measured on the client in a debris field:
+                                  -- freeze on 66-70 fps, freeze off 54 fps with 295 ms
+                                  -- spikes -- anchoring debris is the single biggest win
+                                  -- near "a lot of unanchored parts", so the radius now
+                                  -- covers the field you are standing in, not just reach.
     FreezeMaxHold = 3,            -- seconds before a pinned part is checked for far-release
-    FreezeScanInterval = 0.25,    -- seconds between wide freeze scans
-    FreezeMaxParts = 400,         -- registry cap: stop pinning new parts past this
+    FreezeScanInterval = 0.18,    -- seconds between wide freeze scans (was 0.25)
+    FreezeMaxParts = 700,         -- registry cap: stop pinning new parts past this (was 400)
     SimClaimRadius = 120,         -- SimulationRadius for the ownership claim (100000 sims EVERYTHING = lag in debris fields; 120 covers pin/friend range)
     FreezeMaxAssemblyParts = 12,  -- assemblies bigger than this are map machinery (carousels, rides) -- never pinned
     FreezeMaxAssemblySpan = 90,   -- assembly bounding span over which pinning is skipped
@@ -164,6 +169,7 @@ local stats = {
     ghostReassert = 0, -- solid rig parts put back to non-collidable
     lastReject = "none", -- why the last spike was NOT blocked
     tpSeen = 0, -- big single-frame moves that reached the teleport guard
+    shieldHidden = 0, -- escape-menu clipping shields closed (mouse clicks freed)
 }
 
 local cached = {char = nil, hum = nil, root = nil}
@@ -1015,6 +1021,25 @@ local function updateArmed(myRoot)
     end
 end
 
+-- Escape-menu clipping shield. Roblox parks a full-screen TextButton named
+-- "Modal" inside CoreGui.SettingsShield; when it is left visible, every mouse
+-- button is eaten before the game sees it -- left and right click both dead
+-- while the cursor still moves and the keyboard still works. Seen live with
+-- GuiService.MenuIsOpen = false, so the menu itself was not open.
+local lastShieldCheck = 0
+local function hideSettingsShield()
+    local cg = G.CoreGui or game:GetService("CoreGui")
+    local shield = cg:FindFirstChild("SettingsShield")
+    if not shield then return end
+    local modal = shield:FindFirstChild("Modal")
+    if modal and modal:IsA("TextButton") and modal.Visible then
+        pcall(function() modal.Visible = false end)
+        if not modal.Visible then
+            stats.shieldHidden = stats.shieldHidden + 1
+        end
+    end
+end
+
 local function clampVelocity(vel, capH, capU, capD)
     local horiz = Vector3.new(vel.X, 0, vel.Z)
     local mag = horiz.Magnitude
@@ -1049,6 +1074,11 @@ local function onHeartbeat()
     if (os.clock() - lastBodyRelease) >= 2 then
         lastBodyRelease = os.clock()
         releaseStuckBodies()
+    end
+
+    if (os.clock() - lastShieldCheck) >= 1 then
+        lastShieldCheck = os.clock()
+        hideSettingsShield()
     end
 
     local myChar, hum, root = getLocal()
@@ -1488,12 +1518,12 @@ local API = {
     end,
     stats = function()
         return string.format(
-            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s tpSeen=%d",
+            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s tpSeen=%d shieldHidden=%d",
             tostring(CONFIG.Enabled), stats.blocks, stats.lastBlockKind,
             tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil),
             tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount(),
             looseMaxSpeed, looseScanParts, stats.freezes, stats.bodySkips, stats.bodyUnstuck,
-            stats.ghostReassert, stats.lastReject, stats.tpSeen)
+            stats.ghostReassert, stats.lastReject, stats.tpSeen, stats.shieldHidden)
     end,
     -- internal state, for catching a live fling that went through. The stats
     -- string only says what happened; this says which window was standing open
