@@ -90,6 +90,14 @@ local CONFIG = {
     FreezeMaxAssemblyParts = 12,  -- assemblies bigger than this are map machinery (carousels, rides) -- never pinned
     FreezeMaxAssemblySpan = 90,   -- assembly bounding span over which pinning is skipped
 
+    -- Writing Visible=false into Roblox's escape-menu clipping shield is NOT
+    -- safe: the CoreScript keeps its own state, the MenuContainer stays up and
+    -- a 840x593 Active ImageButton over the screen eats MouseButton1 while
+    -- letting MouseButton2 through. Leaving it alone. The real fix for a stuck
+    -- shield is a first-frame check that closes the whole thing only when
+    -- GuiService.MenuIsOpen is false, and never touches Modal.
+    HideSettingsShield = false,
+
     -- CFrame/weld displacement guard: position jumps far beyond what your
     -- velocity explains (attacker-welded assemblies replicate CFrame to
     -- you, not velocity). Only fires while armed with a suspect near --
@@ -1028,6 +1036,7 @@ end
 -- GuiService.MenuIsOpen = false, so the menu itself was not open.
 local lastShieldCheck = 0
 local function hideSettingsShield()
+    if not CONFIG.HideSettingsShield then return end
     local cg = G.CoreGui or game:GetService("CoreGui")
     local shield = cg:FindFirstChild("SettingsShield")
     if not shield then return end
