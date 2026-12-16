@@ -60,6 +60,8 @@ local CONFIG = {
     -- and whose velocity properties read ~0.
     LoosePartGuard = true,
     LooseScanInterval = 0.03,    -- seconds between spatial part scans
+    LooseQueryRefresh = 0.08,    -- reuse the last small-box result this long
+    LooseQueryMove = 6,          -- ...or until you have moved this far
     LooseArmSpeed = 60,          -- contact speed at your position that arms protection
     LooseGhostSpeed = 100,       -- contact speed that ghosts the part locally
     LooseCloseGhostSpeed = 50,   -- contact speed that ghosts when the part surface is within CloseGhostDistance
@@ -77,15 +79,22 @@ local CONFIG = {
     -- your client before contact while your character stays put.
     FreezeEnabled = true,
     FreezeMinSize = 10,           -- part size diagonal under which no freeze (rain drops etc.)
-    FreezeRadius = 65,            -- center distance to ANY player (you or friends) that pins.
-                                  -- Was 30. Measured on the client in a debris field:
-                                  -- freeze on 66-70 fps, freeze off 54 fps with 295 ms
-                                  -- spikes -- anchoring debris is the single biggest win
-                                  -- near "a lot of unanchored parts", so the radius now
-                                  -- covers the field you are standing in, not just reach.
+    FreezeRadius = 48,            -- center distance to ANY player (you or friends) that pins.
+                                  -- Was 65, was 30 before that. The wide box query is
+                                  -- the dominant cost in a built-up map (GetPartBoundsInBox
+                                  -- measured 133 ms at 130x90x130 with 300 parts in an NDS
+                                  -- house interior), and box volume scales with the square
+                                  -- of this. 48 keeps debris coverage and cuts the query
+                                  -- cost by more than half.
     FreezeMaxHold = 3,            -- seconds before a pinned part is checked for far-release
     FreezeScanInterval = 0.18,    -- seconds between wide freeze scans (was 0.25)
-    FreezeMaxParts = 700,         -- registry cap: stop pinning new parts past this (was 400)
+    FreezeQueryRefresh = 0.45,    -- reuse the last box result this long before re-querying
+    FreezeQueryMove = 14,         -- ...or until you have moved this far, whichever first
+    FreezeMaxParts = 420,         -- registry cap: stop pinning new parts past this
+    FreezePinsPerScan = 20,       -- pins allowed per scan. Each pin is a
+                                  -- GetConnectedParts plus four property writes;
+                                  -- a dense interior offers hundreds per scan and
+                                  -- unbounded pinning measured 1070 ms of CPU
     SimClaimRadius = 120,         -- SimulationRadius for the ownership claim (100000 sims EVERYTHING = lag in debris fields; 120 covers pin/friend range)
     FreezeMaxAssemblyParts = 12,  -- assemblies bigger than this are map machinery (carousels, rides) -- never pinned
     FreezeMaxAssemblySpan = 90,   -- assembly bounding span over which pinning is skipped
@@ -288,7 +297,7 @@ local function sweepGhostPlayers()
             local char = other.Character
             if char then
                 watchChar(char)
-                if sweptChar[other] ~= char or (nowS - (sweptAt[other] or 0)) > 5 then
+                if sweptChar[other] ~= char or (nowS - (sweptAt[other] or 0)) > 20 then
                     sweptChar[other] = char
                     sweptAt[other] = nowS
                     for _, desc in ipairs(char:GetDescendants()) do
@@ -324,16 +333,38 @@ local function reassertCloseGhosts(myPos)
         if other ~= player and other.Character then
             local r = other.Character:FindFirstChild("HumanoidRootPart")
             if r and (r.Position - myPos).Magnitude < 40 then
-                for _, d in ipairs(other.Character:GetDescendants()) do
-                    if d:IsA("BasePart") and (d.CanCollide or d.CanTouch) then
-                        if not ghosted[d] then
-                            ghosted[d] = {collide = d.CanCollide, touch = d.CanTouch}
+                -- direct children only. GetDescendants here measured 19.4 ms of
+                -- CPU at 10 Hz on this client (AntiFling.perf), which is a full
+                -- frame every time it ran -- the periodic stutter in the map.
+                -- A rig's own parts are children; an accessory carries its part
+                -- in a Handle child, so those are read one level down.
+                local parts = other.Character:GetChildren()
+                local n = #parts
+                for i = 1, n do
+                    local d = parts[i]
+                    if d:IsA("BasePart") then
+                        if d.CanCollide or d.CanTouch then
+                            if not ghosted[d] then
+                                ghosted[d] = {collide = d.CanCollide, touch = d.CanTouch}
+                            end
+                            pcall(function()
+                                d.CanCollide = false
+                                d.CanTouch = false
+                            end)
+                            stats.ghostReassert = stats.ghostReassert + 1
                         end
-                        pcall(function()
-                            d.CanCollide = false
-                            d.CanTouch = false
-                        end)
-                        stats.ghostReassert = stats.ghostReassert + 1
+                    elseif d:IsA("Model") then
+                        local h = d:FindFirstChild("Handle")
+                        if h and h:IsA("BasePart") and (h.CanCollide or h.CanTouch) then
+                            if not ghosted[h] then
+                                ghosted[h] = {collide = h.CanCollide, touch = h.CanTouch}
+                            end
+                            pcall(function()
+                                h.CanCollide = false
+                                h.CanTouch = false
+                            end)
+                            stats.ghostReassert = stats.ghostReassert + 1
+                        end
                     end
                 end
             end
@@ -397,6 +428,21 @@ local function releaseSimClaim()
 end
 local looseParams, looseParamsChar = nil, nil
 local looseMaxSpeed, looseScanParts = 0, 0
+local looseCachedParts, looseCachedAt, looseCachedPos = nil, 0, nil
+local freezeBoxParts = 0 -- last wide-scan box size, diagnostic
+
+-- rolling worst-case cost per section of the heartbeat, in CPU ms. os.clock()
+-- is CPU time on Windows, which is exactly what we want here: how much of the
+-- frame our own code ate. Reset on read via AntiFling.perf().
+local perf = {
+    ghostSweep = 0, ghostDrain = 0, release = 0, closeGhost = 0,
+    armed = 0, loose = 0, freeze = 0, hold = 0,
+    looseQuery = 0, freezeQuery = 0, looseWalk = 0, freezeWalk = 0,
+}
+local function mark(name, t0)
+    local d = os.clock() - t0
+    if d > perf[name] then perf[name] = d end
+end
 -- last scanned CFrame per part: linear + rotation displacement between
 -- scans gives a speed even for parts whose velocity properties read low
 -- (CFrame-driven movers, ownership-replicated assemblies, spin-in-place
@@ -456,10 +502,23 @@ local function releaseStuckBodies()
         if p ~= player then
             local c = p.Character
             if c then
-                for _, d in ipairs(c:GetDescendants()) do
-                    if d:IsA("BasePart") and d.Anchored and not frozenParts[d] then
-                        pcall(function() d.Anchored = false end)
-                        cleared = cleared + 1
+                -- direct children only: a rig's parts are children of the
+                -- character model. GetDescendants cost 12.9 ms of CPU on this
+                -- client every 2 s (measured with AntiFling.perf), which is a
+                -- frame and a half for a scan that almost never finds anything.
+                for _, d in ipairs(c:GetChildren()) do
+                    if d:IsA("BasePart") then
+                        if d.Anchored and not frozenParts[d] then
+                            pcall(function() d.Anchored = false end)
+                            cleared = cleared + 1
+                        end
+                    elseif d:IsA("Model") then
+                        local handle = d:FindFirstChild("Handle")
+                        if handle and handle:IsA("BasePart") and handle.Anchored
+                            and not frozenParts[handle] then
+                            pcall(function() handle.Anchored = false end)
+                            cleared = cleared + 1
+                        end
                     end
                 end
             end
@@ -515,28 +574,56 @@ local function tryPinPart(part, now, charSet)
     if not CONFIG.FreezeEnabled or not part.Parent or part.Anchored then return false end
     if frozenParts[part] or ghosted[part] then return false end
     if frozenCountNum >= CONFIG.FreezeMaxParts then return false end
+    -- FreezeMinSize existed in the config but was never read, so rain, sparks
+    -- and every pebble were candidates. A part smaller than this cannot carry
+    -- enough momentum to matter.
+    if part.Size.Magnitude < CONFIG.FreezeMinSize then return false end
     if isCharDescendant(part, charSet) then
         stats.bodySkips = stats.bodySkips + 1
         return false
     end
     local skipUntil = machinerySkip[part]
     if skipUntil and now < skipUntil then return false end
+    -- a rejected assembly is usually a whole welded model (a building, a
+    -- vehicle). Rejecting it once per part meant re-walking it for every
+    -- sibling in the box on every scan; the parent records it instead, so the
+    -- other 200 parts of that house cost one table lookup.
+    local par = part.Parent
+    if par then
+        local parentSkip = machinerySkip[par]
+        if parentSkip and now < parentSkip then return false end
+    end
 
     local toPin = {part}
-    local okConn, connected = pcall(function() return part:GetConnectedParts(true) end)
+    -- non-recursive: recursive connected-part walks deep assemblies and was the
+    -- expensive half of a scan that pinned hundreds of debris parts in one
+    -- frame (freeze=1070 ms measured with AntiFling.perf)
+    local okConn, connected = pcall(function() return part:GetConnectedParts(false) end)
     if okConn and connected then
         if #connected > CONFIG.FreezeMaxAssemblyParts then
             machinerySkip[part] = now + 2
+            if par then machinerySkip[par] = now + 2 end
             return false
         end
-        local mn, mx = part.Position, part.Position
+        -- scalar min/max: the Vector3.new pair per connected part was two
+        -- allocations per part per pin, and a rejected 40-part assembly made 80
+        -- of them for nothing
+        local mnx, mny, mnz = math.huge, math.huge, math.huge
+        local mxx, mxy, mxz = -math.huge, -math.huge, -math.huge
         for _, cp in ipairs(connected) do
-            mn = Vector3.new(math.min(mn.X, cp.Position.X), math.min(mn.Y, cp.Position.Y), math.min(mn.Z, cp.Position.Z))
-            mx = Vector3.new(math.max(mx.X, cp.Position.X), math.max(mx.Y, cp.Position.Y), math.max(mx.Z, cp.Position.Z))
+            local cpPos = cp.Position
+            if cpPos.X < mnx then mnx = cpPos.X end
+            if cpPos.Y < mny then mny = cpPos.Y end
+            if cpPos.Z < mnz then mnz = cpPos.Z end
+            if cpPos.X > mxx then mxx = cpPos.X end
+            if cpPos.Y > mxy then mxy = cpPos.Y end
+            if cpPos.Z > mxz then mxz = cpPos.Z end
             if cp ~= part then table.insert(toPin, cp) end
         end
-        if (mx - mn).Magnitude > CONFIG.FreezeMaxAssemblySpan then
+        local dx, dy, dz = mxx - mnx, mxy - mny, mxz - mnz
+        if math.sqrt(dx * dx + dy * dy + dz * dz) > CONFIG.FreezeMaxAssemblySpan then
             machinerySkip[part] = now + 2
+            if par then machinerySkip[par] = now + 2 end
             return false
         end
     end
@@ -604,17 +691,38 @@ local function scanLooseParts(myChar, myRoot)
         looseParams = OverlapParams.new()
         looseParams.FilterType = Enum.RaycastFilterType.Exclude
         looseParams.FilterDescendantsInstances = {myChar}
-        looseParams.MaxParts = 512 -- past this the per-part loop is the frame
-                                   -- cost, and the 0.25 s freeze scan still
-                                   -- catches anything fast that was truncated
+        looseParams.MaxParts = 96 -- was 256, then 512. The query allocates the
+                                  -- result table every scan and the box is walked
+                                  -- in full; 96 fast moves cover everything that
+                                  -- can reach you inside this box's 20-stud half
+                                  -- width. Measured 96.7 ms per query at n=98 in
+                                  -- an NDS house interior.
     end
 
-    local ok, parts = pcall(function()
-        return workspace:GetPartBoundsInBox(myRoot.CFrame, Vector3.new(48, 36, 48), looseParams)
-    end)
-    if not ok or type(parts) ~= "table" then return end
+    local looseParts
+    -- cache is only trusted in calm air. The moment anything is armed or was
+    -- fast last scan, every scan queries: a 200 stud/s part crosses this box
+    -- in 0.1 s and a cached list would let it pass unseen.
+    local calm = (now > armedUntil) and looseMaxSpeed < CONFIG.LooseArmSpeed
+    local movedLoose = looseCachedPos and (myRoot.Position - looseCachedPos).Magnitude or math.huge
+    if calm and looseCachedParts and movedLoose < CONFIG.LooseQueryMove
+        and (now - looseCachedAt) < CONFIG.LooseQueryRefresh then
+        looseParts = looseCachedParts
+    else
+        local tQuery = os.clock()
+        local okQ, fresh = pcall(function()
+            return workspace:GetPartBoundsInBox(myRoot.CFrame, Vector3.new(40, 30, 40), looseParams)
+        end)
+        mark("looseQuery", tQuery)
+        if not okQ or type(fresh) ~= "table" then return end
+        looseCachedParts, looseCachedAt = fresh, now
+        looseCachedPos = myRoot.Position
+        looseParts = fresh
+    end
 
-    looseScanParts = #parts
+    local tWalk = os.clock()
+
+    looseScanParts = #looseParts
     looseMaxSpeed = 0
     local dt = prevLooseScanAt and (now - prevLooseScanAt) or 0
     prevLooseScanAt = now
@@ -638,8 +746,11 @@ local function scanLooseParts(myChar, myRoot)
 
     local myPos = myRoot.Position
     local charSet = buildCharSet()
-    for _, part in ipairs(parts) do
-        if part.Parent and not ghosted[part] then
+    for _, part in ipairs(looseParts) do
+        -- anchored parts cannot be flung: no physics, no assembly to drag you.
+        -- Walking them was the bulk of this scan in a built-up map, where most
+        -- of the box is static geometry (16.7 ms of CPU at 20-33 Hz measured).
+        if part.Parent and not part.Anchored and not ghosted[part] then
             -- contact velocity at your position: linear part velocity plus the
             -- surface sweep from assembly spin, omega x (you - part centre).
             -- The box query already proves proximity by overlap, so no centre
@@ -776,6 +887,7 @@ local function scanLooseParts(myChar, myRoot)
             end
         end
     end
+    mark("looseWalk", tWalk)
 end
 
 -- ============ FREEZE-PIN (separate wide scan) ============
@@ -788,6 +900,10 @@ end
 -- toggle-off/shutdown. Local-only by necessity: only a part's network
 -- owner can replicate a freeze other players can see.
 local freezeParams = nil
+-- displacement-keyed result cache: the wide box is the most expensive query in
+-- this script, and the room around you changes far more slowly than the scan
+-- cadence assumed
+local freezeCachedParts, freezeCachedAt, freezeCachedPos = nil, 0, nil
 
 local function holdFrozenParts(myRoot)
     if not CONFIG.FreezeEnabled or not next(frozenParts) then return end
@@ -812,28 +928,36 @@ local function holdFrozenParts(myRoot)
             pcall(function() part.Anchored = rec.origAnchored end)
             table.insert(expired, part)
         else
-            local drifted = (part.Position - rec.cf.Position).Magnitude > 1
-                or not part.CFrame:FuzzyEq(rec.cf, 0.5)
-            local far = false
-            if drifted and #roots > 0 then
-                far = true
-                for _, rp in ipairs(roots) do
-                    if (part.Position - rp).Magnitude < CONFIG.FreezeRadius + 12 then
-                        far = false
-                        break
+            -- drift detection used to read part.CFrame and FuzzyEq it (a fresh
+            -- CFrame userdata plus a CFrame dot per part per heartbeat). The
+            -- only drift that matters is someone un-anchoring or moving the
+            -- part we already hold: a single Anchored read answers that, with
+            -- no allocation. FreezeMaxHold still bounds how long we keep it.
+            local drifted = not part.Anchored
+            local expiredHold = (now - rec.at) > CONFIG.FreezeMaxHold - 0.05
+            if expiredHold then
+                -- roots distance loop is only needed when a hold is about to
+                -- lapse. Running it for all 400 parts ten times a second was
+                -- 4000 Vector3 subtractions and Magnitudes a second for nothing.
+                local far = true
+                if #roots > 0 then
+                    for _, rp in ipairs(roots) do
+                        if (part.Position - rp).Magnitude < CONFIG.FreezeRadius + 12 then
+                            far = false
+                            break
+                        end
                     end
                 end
-            end
-            if (now - rec.at) > CONFIG.FreezeMaxHold and far then
-                pcall(function() part.Anchored = rec.origAnchored end)
-                table.insert(expired, part)
-            elseif (now - rec.at) > CONFIG.FreezeMaxHold then
-                rec.at = now -- still pinned near someone: extend the hold
-                pcall(function()
-                    part.Anchored = true
-                    part.CFrame = rec.cf
-                end)
-            elseif drifted or not part.Anchored then
+                if far then
+                    pcall(function() part.Anchored = rec.origAnchored end)
+                    table.insert(expired, part)
+                else
+                    rec.at = now -- still pinned near someone: extend the hold
+                    if drifted then
+                        pcall(function() part.Anchored = true end)
+                    end
+                end
+            elseif drifted then
                 pcall(function()
                     part.Anchored = true
                     part.CFrame = rec.cf
@@ -851,14 +975,36 @@ local function freezeScan(myChar, myRoot)
     if not freezeParams then
         freezeParams = OverlapParams.new()
         freezeParams.FilterType = Enum.RaycastFilterType.Exclude
-        freezeParams.MaxParts = 600 -- was 2048: the per-part root loop below is
-                                    -- the cost, and a debris field filled it
+        freezeParams.MaxParts = 160 -- was 600, then 300. Every returned part is
+                                    -- walked, and the query itself measured
+                                    -- 133 ms at 300 in an NDS house interior.
     end
-    freezeParams.FilterDescendantsInstances = {myChar}
-    local ok, parts = pcall(function()
-        return workspace:GetPartBoundsInBox(myRoot.CFrame, Vector3.new(110, 70, 110), freezeParams)
-    end)
-    if not ok or type(parts) ~= "table" then return end
+    -- Displacement-keyed cache: the box of parts around you does not change
+    -- between frames while you stand in a house, so re-querying 5.5 times a
+    -- second was pure waste. The list is reused until you move or the refresh
+    -- elapses; the pin walk below still runs every scan, so anything new is
+    -- caught on the next full query.
+    local moved = freezeCachedPos and (myRoot.Position - freezeCachedPos).Magnitude or math.huge
+    local parts
+    local calmFreeze = (now > armedUntil) and looseMaxSpeed < CONFIG.LooseArmSpeed
+    if calmFreeze and freezeCachedParts and moved < CONFIG.FreezeQueryMove
+        and (now - freezeCachedAt) < CONFIG.FreezeQueryRefresh then
+        parts = freezeCachedParts
+    else
+        freezeParams.FilterDescendantsInstances = {myChar}
+        freezeParams.MaxParts = 160
+        local tQuery = os.clock()
+        local ok, fresh = pcall(function()
+            return workspace:GetPartBoundsInBox(myRoot.CFrame, Vector3.new(CONFIG.FreezeRadius * 2, 70, CONFIG.FreezeRadius * 2), freezeParams)
+        end)
+        mark("freezeQuery", tQuery)
+        if not ok or type(fresh) ~= "table" then return end
+        freezeCachedParts, freezeCachedAt = fresh, now
+        freezeCachedPos = myRoot.Position
+        parts = fresh
+        freezeBoxParts = #fresh
+    end
+    local tWalk = os.clock()
 
     local charSet, roots = {}, {}
     for _, p in ipairs(Players:GetPlayers()) do
@@ -885,8 +1031,10 @@ local function freezeScan(myChar, myRoot)
     -- tens of thousands of vector temporaries a second
     local fr2 = CONFIG.FreezeRadius * CONFIG.FreezeRadius
     local myPos = myRoot.Position
+    local pinnedNow = 0 -- per-scan pin budget: pinning is the expensive half
 
     for _, part in ipairs(parts) do
+        if pinnedNow >= CONFIG.FreezePinsPerScan then break end
         if part.Parent and not part.Anchored and not frozenParts[part] and not ghosted[part]
             and frozenCount < CONFIG.FreezeMaxParts and not isCharPart(part) then
             local pp = part.Position
@@ -904,10 +1052,12 @@ local function freezeScan(myChar, myRoot)
             if nearPlayer then
                 if tryPinPart(part, now, charSet) then
                     frozenCount = frozenCountNum
+                    pinnedNow = pinnedNow + 1
                 end
             end
         end
     end
+    mark("freezeWalk", tWalk)
 end
 
 local function getLocal()
@@ -1073,16 +1223,22 @@ local function onHeartbeat()
         local nowG = os.clock()
         if (nowG - lastGhostSweep) >= CONFIG.GhostSweepInterval then
             lastGhostSweep = nowG
+            local t = os.clock()
             sweepGhostPlayers()
+            mark("ghostSweep", t)
         end
         -- bounded apply: 60 property pairs a frame is invisible, 2500 in one
         -- frame is the 190 ms hitch the user was feeling on every respawn wave
+        local td = os.clock()
         drainGhostQueue(60)
+        mark("ghostDrain", td)
     end
 
     if (os.clock() - lastBodyRelease) >= 2 then
         lastBodyRelease = os.clock()
+        local tb = os.clock()
         releaseStuckBodies()
+        mark("release", tb)
     end
 
     if (os.clock() - lastShieldCheck) >= 1 then
@@ -1121,7 +1277,9 @@ local function onHeartbeat()
 
     if CONFIG.GhostPlayers and (os.clock() - lastCloseGhost) >= 0.1 then
         lastCloseGhost = os.clock()
+        local tc = os.clock()
         reassertCloseGhosts(root.Position)
+        mark("closeGhost", tc)
     end
 
     if CONFIG.FreezeEnabled then
@@ -1134,30 +1292,38 @@ local function onHeartbeat()
             applySimClaim(root)
         end
     end
+    local ta = os.clock()
     updateArmed(root)
+    mark("armed", ta)
     if CONFIG.LoosePartGuard then
         -- adaptive cadence: 33 Hz is right when there is air around you, but
         -- in a debris storm the box returns hundreds of parts and that cadence
         -- becomes the frame cost. Backed off one step per size tier.
         local looseInterval = CONFIG.LooseScanInterval
-        if looseScanParts > 160 then
+        if looseScanParts > 72 then
             looseInterval = 0.06
-        elseif looseScanParts > 80 then
+        elseif looseScanParts > 40 then
             looseInterval = 0.045
         end
         if (os.clock() - lastLooseScan) >= looseInterval then
             lastLooseScan = os.clock()
+            local tl = os.clock()
             scanLooseParts(myChar, root)
+            mark("loose", tl)
         end
     end
     if CONFIG.FreezeEnabled then
         if (os.clock() - lastFreezeScan) >= CONFIG.FreezeScanInterval then
             lastFreezeScan = os.clock()
+            local tf = os.clock()
             freezeScan(myChar, root)
+            mark("freeze", tf)
         end
         if (os.clock() - lastHoldAt) >= 0.1 then
             lastHoldAt = os.clock()
+            local th = os.clock()
             holdFrozenParts(root)
+            mark("hold", th)
         end
     end
     local armed = os.clock() <= armedUntil
@@ -1548,6 +1714,21 @@ local API = {
             math.max(0, teleportGuardOff - now), tostring(lastSafe ~= nil),
             tostring(G.__FlashbackActive), tostring(hum and hum.Sit),
             root and root.AssemblyLinearVelocity.Magnitude or -1)
+    end,
+    -- worst-case CPU cost per heartbeat section since the last call, in ms.
+    -- This is how a periodic hitch gets named instead of guessed at: the one
+    -- number that spikes is the section eating the frame.
+    perf = function()
+        local s = string.format(
+            "ghostSweep=%.1f ghostDrain=%.1f release=%.1f closeGhost=%.1f armed=%.1f "
+                .. "loose=%.1f (q%.1f w%.1f n%d) freeze=%.1f (q%.1f w%.1f n%d) hold=%.1f",
+            perf.ghostSweep * 1000, perf.ghostDrain * 1000, perf.release * 1000,
+            perf.closeGhost * 1000, perf.armed * 1000,
+            perf.loose * 1000, perf.looseQuery * 1000, perf.looseWalk * 1000, looseScanParts,
+            perf.freeze * 1000, perf.freezeQuery * 1000, perf.freezeWalk * 1000, freezeBoxParts,
+            perf.hold * 1000)
+        for k in pairs(perf) do perf[k] = 0 end
+        return s
     end,
     -- injects a fake fling spike into your own root; the next heartbeat
     -- should roll it back and bump the block counter
