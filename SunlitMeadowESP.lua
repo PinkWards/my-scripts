@@ -2508,7 +2508,7 @@ local function buildGui()
     -- still answers FindFirstChild, which made every probe read the old build.
     if pg then
         for _, old in ipairs(pg:GetChildren()) do
-            if old:IsA("ScreenGui") and old.Name == "WindUI" then
+            if old:IsA("ScreenGui") and (old.Name == "WindUI" or old.Name:sub(1, 7) == "WindUI/") then
                 pcall(function() old:Destroy() end)
             end
         end
@@ -2545,16 +2545,26 @@ local function buildGui()
         -- no ToggleKey here: RightShift show/hide is handled by our own
         -- InputBegan handler below (WindUI's built-in toggle proved unreliable)
     })
-    -- The library ships DisplayOrder = -99999, which draws the window under the
-    -- game's own HUD. Lift it once it exists.
+    -- The library's four ScreenGuis all ship DisplayOrder = -99999 (window) and
+    -- 0 (dropdown/notif/tooltip). Lifting only the window to 100 drew the panel
+    -- OVER its own dropdown list: selecting a rarity showed the options behind
+    -- the window. Every container is lifted here so the dropdown (110) sits
+    -- above the window and tooltips above the dropdown.
     if pg then
-        local sg = pg:FindFirstChild("WindUI")
-        if sg and sg:IsA("ScreenGui") then
-            pcall(function()
-                sg.DisplayOrder = 100
-                sg.IgnoreGuiInset = true
-                sg.ResetOnSpawn = false
-            end)
+        local orders = {
+            ["WindUI"] = 100,
+            ["WindUI/Dropdowns"] = 110,
+            ["WindUI/Notifications"] = 115,
+            ["WindUI/Tooltips"] = 120,
+        }
+        for _, sg in ipairs(pg:GetChildren()) do
+            if sg:IsA("ScreenGui") and orders[sg.Name] then
+                pcall(function()
+                    sg.DisplayOrder = orders[sg.Name]
+                    sg.IgnoreGuiInset = true
+                    sg.ResetOnSpawn = false
+                end)
+            end
         end
     end
     guiWindow = window
