@@ -2489,6 +2489,37 @@ G.__SunlitESPShutdown = shutdown
 G.SunlitESP = API
 
 -- ============ MINI GUI (WindUI) ============ --
+-- WindUI's four ScreenGuis. Matching by these exact names is the only safe way
+-- to tell our own containers from Roblox's: some executors' gethui() is a
+-- private ScreenGui holding only what scripts put there, others return CoreGui
+-- itself, whose children include RobloxGui. Reparenting unknown ScreenGuis out
+-- of CoreGui rips the core input/menu/chat out of CoreGui and the client stops
+-- answering clicks (GUI and game alike).
+local GUI_CONTAINER_ORDERS = {
+    ["WindUI"] = 100,
+    ["WindUI/Dropdowns"] = 110,
+    ["WindUI/Notifications"] = 115,
+    ["WindUI/Tooltips"] = 120,
+}
+
+local function styleGuiContainers()
+    local pg = player:FindFirstChild("PlayerGui")
+    if not pg then return 0 end
+    local styled = 0
+    for _, sg in ipairs(pg:GetChildren()) do
+        local order = sg:IsA("ScreenGui") and GUI_CONTAINER_ORDERS[sg.Name] or nil
+        if order then
+            pcall(function()
+                sg.DisplayOrder = order
+                sg.IgnoreGuiInset = true
+                sg.ResetOnSpawn = false
+            end)
+            styled = styled + 1
+        end
+    end
+    return styled
+end
+
 local function buildGui()
     -- latest release first, raw dist fallback; HttpGet to github.com is
     -- intermittently unreachable, so retry across both hosts before giving up
@@ -2554,23 +2585,7 @@ local function buildGui()
     -- OVER its own dropdown list: selecting a rarity showed the options behind
     -- the window. Every container is lifted here so the dropdown (110) sits
     -- above the window and tooltips above the dropdown.
-    if pg then
-        local orders = {
-            ["WindUI"] = 100,
-            ["WindUI/Dropdowns"] = 110,
-            ["WindUI/Notifications"] = 115,
-            ["WindUI/Tooltips"] = 120,
-        }
-        for _, sg in ipairs(pg:GetChildren()) do
-            if sg:IsA("ScreenGui") and orders[sg.Name] then
-                pcall(function()
-                    sg.DisplayOrder = orders[sg.Name]
-                    sg.IgnoreGuiInset = true
-                    sg.ResetOnSpawn = false
-                end)
-            end
-        end
-    end
+    styleGuiContainers()
     guiWindow = window
     guiVisible = true
     -- WindUI's own minimize button closes the window without passing through
@@ -3017,8 +3032,13 @@ local function hudParent()
     return player:FindFirstChild("PlayerGui")
 end
 
--- Anything the UI library left inside that hidden container gets moved where
--- it can actually paint.
+-- WindUI resolves gethui() once while its chunk runs and parents its
+-- ScreenGuis there. When the temporary gethui swap above could not take
+-- (executor keeps gethui outside getgenv), they land in a container that may
+-- never draw. Move ONLY our four WindUI containers, matched by name. The old
+-- walk moved every ScreenGui child of gethui(); on executors whose gethui() is
+-- CoreGui itself that included CoreGui.RobloxGui, stripping Roblox's core
+-- input/menu/chat out of CoreGui and leaving clicks dead for the whole client.
 local function rehomeGuis()
     local pg = player:FindFirstChild("PlayerGui")
     if not pg or type(gethui) ~= "function" then return 0 end
@@ -3026,10 +3046,14 @@ local function rehomeGuis()
     if not ok or not src or src == pg then return 0 end
     local moved = 0
     for _, child in ipairs(src:GetChildren()) do
-        if child:IsA("ScreenGui") then
-            if pcall(function() child.Parent = pg end) then moved = moved + 1 end
+        if child:IsA("ScreenGui") and GUI_CONTAINER_ORDERS[child.Name]
+            and not child:IsDescendantOf(pg) then
+            if pcall(function() child.Parent = pg end) then
+                moved = moved + 1
+            end
         end
     end
+    if moved > 0 then styleGuiContainers() end
     return moved
 end
 
