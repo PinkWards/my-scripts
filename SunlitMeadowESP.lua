@@ -2201,15 +2201,19 @@ local function toggleGuiWindow()
     local now = os.clock()
     if (now - lastGuiToggleAt) < 0.25 then return guiVisible end
     lastGuiToggleAt = now
-    local ok = pcall(function() guiWindow:Toggle() end)
-    if ok then
-        guiVisible = not guiVisible
-    elseif guiVisible then
-        pcall(function() guiWindow:Close() end)
-        guiVisible = false
+    -- Ask the window which state it is in instead of flipping our own flag.
+    -- WindUI keeps its own `Closed` (its X button sets it without telling us),
+    -- so a local flip desyncs and then the tab-pane watchdog re-shows a window
+    -- that was closed: the titlebar and one row stay ghosted on screen with
+    -- the rest collapsed to zero height.
+    local closed = guiWindow.Closed
+    if type(closed) ~= "boolean" then closed = not guiVisible end
+    if closed then
+        local ok = pcall(function() guiWindow:Open() end)
+        if ok then guiVisible = true end
     else
-        pcall(function() guiWindow:Open() end)
-        guiVisible = true
+        local ok = pcall(function() guiWindow:Close() end)
+        if ok then guiVisible = false end
     end
     return guiVisible
 end
@@ -2569,6 +2573,13 @@ local function buildGui()
     end
     guiWindow = window
     guiVisible = true
+    -- WindUI's own minimize button closes the window without passing through
+    -- toggleGuiWindow(); mirror its state so the tab-pane watchdog stays off
+    -- while the window is hidden from either path.
+    pcall(function()
+        window:OnOpen(function() guiVisible = true end)
+        window:OnClose(function() guiVisible = false end)
+    end)
     local tab = window:Tab({Title = "Horse ESP", Icon = "eye"})
     -- Kept because the library's tab objects are the only handle that knows
     -- which pane is selected; the window object does not expose Tabs reliably.
@@ -3113,6 +3124,11 @@ end
 -- coordinates, and painted nothing. Walk the selected tab's parents upward and
 -- un-hide whatever is in the way.
 function ensureTabPane()
+    -- never repair visibility while the user has hidden the window: this walk
+    -- un-hides every wrapper up the chain, including the window containers
+    -- WindUI just hid, which leaves the titlebar and a row ghosted on screen
+    if not guiVisible then return 0 end
+    if guiWindow and guiWindow.Closed == true then return 0 end
     local fixed = 0
     local picked = nil
     for _, t in ipairs(guiTabs) do
