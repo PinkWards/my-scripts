@@ -43,6 +43,7 @@ local CONFIG = {
     HopMinStay = 60,           -- seconds in a server before a dry sweep is allowed to hop
     HopSweepFresh = 90,        -- a sweep older than this is stale evidence: roam again first
     SecretOnly = false,        -- hunt profile: Secret horses only, roam + hop forced on
+    WildHuntAuto = true,       -- Wild Hunt tab: travel on warning, work the rope/catch when it goes live
     -- Job ledger. Every server this script has stood in is recorded, and the
     -- hop picker refuses all of them -- so "a different server" is a filter on
     -- a list of real ids, not a hope that TeleportService cooperates.
@@ -154,6 +155,7 @@ local function saveEspConfig()
             HopSeen = CONFIG.HopSeen,
             LastJobId = CONFIG.LastJobId,
             PendingHop = CONFIG.PendingHop,
+            WildHuntAuto = CONFIG.WildHuntAuto,
         }))
     end)
 end
@@ -251,6 +253,7 @@ local function loadEspConfig()
     end
     if type(data.LastJobId) == "string" and #data.LastJobId > 8 then CONFIG.LastJobId = data.LastJobId end
     if type(data.PendingHop) == "boolean" then CONFIG.PendingHop = data.PendingHop end
+    if type(data.WildHuntAuto) == "boolean" then CONFIG.WildHuntAuto = data.WildHuntAuto end
     -- A persisted profile flag has to win over persisted sets. The GUI writes
     -- Rarities/AfkHuntRarities on its own and never touches SecretOnly, so the
     -- file could read "Secret only" while the sets held seven tiers -- the
@@ -1218,6 +1221,7 @@ local autoTpDropdown = nil
 local rarityDropdown = nil
 local huntDropdown = nil
 local exploreDropdown = nil
+local wildHuntLabel = nil
 
 local function turnAutoTpOff()
     CONFIG.AutoTpMode = "off"
@@ -1316,6 +1320,7 @@ local afk = {
     lassoAttempts = 0, lassoEquipped = false, lastPatAt = 0, catchStartedAt = 0,
     lastResult = nil, exploreIdx = 0, exploreArrivedAt = 0, exploreRetryAt = 0,
     routeCursor = 0, sweepDoneAt = nil, exploreWild = 0, exploreGrowAt = 0,
+    wildHuntCatch = false,
 }
 local afkBlacklist = {}
 
@@ -1375,6 +1380,7 @@ listenRemote("CatchEnd", function(cid, res)
         afk.chosenKey = nil
         afk.lassoEquipped = false
         afk.lassoAttempts = 0
+        afk.wildHuntCatch = false
     end
 end)
 
@@ -2057,14 +2063,185 @@ local function maybeAutoHop()
     end
 end
 
+-- ============ WILD HUNT AUTO ============ --
+-- The hourly co-op event: ReplicatedStorage.WildHunt carries Phase
+-- (idle/soon/active/tamed/escaped), NextAt/EndsAt on the server clock,
+-- Pos/Zone once published, and live Roped/Progress. The target is the
+-- WildMounts model tagged with the WildHunt attribute; catching uses the
+-- game's own LassoPrompt + chase + pat flow (the AFK path already drives it),
+-- so this block only travels to the event and feeds that horse into afkStep.
+local wildHunt = {
+    lastPhase = nil,
+    lastTravelAt = 0,
+}
+
+local function wildHuntFolder()
+    return ReplicatedStorage:FindFirstChild("WildHunt")
+end
+
+local function wildHuntHorse()
+    local world = workspace:FindFirstChild("World")
+    local mounts = world and world:FindFirstChild("WildMounts")
+    if not mounts then return nil end
+    for _, m in ipairs(mounts:GetChildren()) do
+        if m:IsA("Model") and m:GetAttribute("WildHunt") and m.PrimaryPart then
+            return m
+        end
+    end
+    return nil
+end
+
+local function wildHuntEntry(model)
+    if not model or not model.Parent then return nil end
+    local info, height = infoForWild(model, model:GetAttributes())
+    local mid = model:GetAttribute("MountId")
+    return {
+        model = model, key = model, kind = "wild", info = info, height = height,
+        mountId = mid and tostring(mid) or ("wh:" .. model.Name), wildHunt = true,
+    }
+end
+
+local function fmtHuntClock(sec)
+    sec = math.max(0, math.floor(tonumber(sec) or 0))
+    if sec >= 3600 then
+        return string.format("%d:%02d:%02d", math.floor(sec / 3600),
+            math.floor((sec % 3600) / 60), sec % 60)
+    end
+    return string.format("%d:%02d", math.floor(sec / 60), sec % 60)
+end
+
+local function wildHuntStatusText()
+    local wh = wildHuntFolder()
+    if not wh then return "Wild Hunt data not found in ReplicatedStorage" end
+    local phase = wh:GetAttribute("Phase") or "idle"
+    local now = workspace:GetServerTimeNow()
+    local nextAt = tonumber(wh:GetAttribute("NextAt")) or 0
+    local endsAt = tonumber(wh:GetAttribute("EndsAt")) or 0
+    local pos = wh:GetAttribute("Pos")
+    local zone = wh:GetAttribute("Zone")
+    local roped = tonumber(wh:GetAttribute("Roped")) or 0
+    local progress = tonumber(wh:GetAttribute("Progress")) or 0
+    local auto = CONFIG.WildHuntAuto and "ON" or "OFF"
+    local where = type(zone) == "string" and zone ~= "" and zone or ""
+    if typeof(pos) == "Vector3" then
+        local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+        if root then
+            local d = math.floor((pos - root.Position).Magnitude + 0.5)
+            where = (where ~= "" and (where .. " - ") or "") .. d .. " studs"
+        end
+    end
+    local suffix = where ~= "" and ("  |  " .. where) or ""
+    if phase == "soon" then
+        return string.format("Auto %s  |  INCOMING, appears in %s%s", auto, fmtHuntClock(nextAt - now), suffix)
+    elseif phase == "active" then
+        return string.format("Auto %s  |  ACTIVE, %s left  |  tamed %.0f%% - %d roped%s",
+            auto, fmtHuntClock(endsAt - now), math.clamp(progress, 0, 100), roped, suffix)
+    elseif phase == "tamed" then
+        return string.format("Auto %s  |  Tamed!  |  next in %s", auto, fmtHuntClock(nextAt - now))
+    elseif phase == "escaped" then
+        return string.format("Auto %s  |  It got away  |  next in %s", auto, fmtHuntClock(nextAt - now))
+    end
+    return string.format("Auto %s  |  Idle, next in %s", auto, fmtHuntClock(nextAt - now))
+end
+
+-- Fly to the event with the same stepped movement the ESP teleport uses.
+-- Stops 12 studs short and looks at Pos so the spawn never lands inside us.
+local function wildHuntTravelTo(pos, root, hum)
+    local char = player.Character
+    if not char or not root or not hum or hum.Health <= 0 then return false end
+    local away = root.Position - pos
+    away = Vector3.new(away.X, 0, away.Z)
+    local dir = away.Magnitude > 0.1 and away.Unit or Vector3.new(0, 0, -1)
+    local dest = Vector3.new(pos.X, pos.Y, pos.Z) + dir * 12 + Vector3.new(0, 3.5, 0)
+    if (dest - root.Position).Magnitude <= 8 then return false end
+    return steppedMoveTo(char, root, hum, dest, Vector3.new(pos.X, pos.Y + 2, pos.Z))
+end
+
+local function releaseWildHuntTarget()
+    if afk.targetEntry and afk.targetEntry.wildHunt and not afk.catchId then
+        afk.targetEntry = nil
+    end
+    if not afk.catchId then afk.wildHuntCatch = false end
+end
+
 local function afkStep()
     tryAutoClaim()
-    if not CONFIG.AfkEnabled then return end
     local char = player.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
     local hum = char and char:FindFirstChildOfClass("Humanoid")
-    if not root or not hum or hum.Health <= 0 or hum.Sit then return end
     local now = os.clock()
+
+    -- Wild Hunt runs even with the AFK farm switched off. It rides the same
+    -- target/lasso/pat/bond state machine below rather than a second copy.
+    local wildHuntLive = false
+    if CONFIG.WildHuntAuto then
+        local wh = wildHuntFolder()
+        local phase = wh and (wh:GetAttribute("Phase") or "idle") or "off"
+        if phase ~= wildHunt.lastPhase then
+            wildHunt.lastPhase = phase
+            if phase == "soon" then
+                local nextAt = tonumber(wh and wh:GetAttribute("NextAt")) or 0
+                print(string.format("[SunlitESP] Wild Hunt warning: appears in %s",
+                    fmtHuntClock(nextAt - workspace:GetServerTimeNow())))
+            elseif phase == "active" then
+                print("[SunlitESP] Wild Hunt ACTIVE - moving in to work the rope")
+            elseif phase == "tamed" then
+                print("[SunlitESP] Wild Hunt tamed")
+            elseif phase == "escaped" then
+                print("[SunlitESP] Wild Hunt escaped")
+            end
+        end
+        if wh and (phase == "active" or phase == "soon") and root and hum and hum.Health > 0 and not hum.Sit then
+            if phase == "active" and not afk.catchId then
+                local horse = wildHuntHorse()
+                if horse then
+                    local mid = tostring(horse:GetAttribute("MountId") or horse.Name)
+                    if (afkBlacklist[mid] or 0) <= now then
+                        local entry = wildHuntEntry(horse)
+                        if entry then
+                            if not afk.targetEntry or afk.targetEntry.model ~= horse then
+                                afk.targetEntry = entry
+                                afk.targetSince = now
+                                afk.lassoEquipped = false
+                                afk.lassoAttempts = 0
+                                afk.wildHuntCatch = true
+                                print(string.format("[SunlitESP] Wild Hunt target: %s (%s %s)",
+                                    horse.Name, tostring(entry.info.id), tostring(entry.info.breed)))
+                            end
+                            wildHuntLive = true
+                        end
+                    end
+                else
+                    -- horse not streamed in yet: wait at the published spot
+                    local pos = wh:GetAttribute("Pos")
+                    if typeof(pos) == "Vector3" and (now - wildHunt.lastTravelAt) >= 6 then
+                        wildHunt.lastTravelAt = now
+                        if (pos - root.Position).Magnitude > 30 then
+                            wildHuntTravelTo(pos, root, hum)
+                        end
+                    end
+                end
+            elseif phase == "soon" then
+                local pos = wh:GetAttribute("Pos")
+                if typeof(pos) == "Vector3" and (now - wildHunt.lastTravelAt) >= 6 then
+                    wildHunt.lastTravelAt = now
+                    if (pos - root.Position).Magnitude > 30 then
+                        wildHuntTravelTo(pos, root, hum)
+                    end
+                end
+            end
+        end
+        if phase ~= "active" and not afk.catchId then
+            if afk.targetEntry and afk.targetEntry.wildHunt then
+                afk.targetEntry = nil
+                afk.wildHuntCatch = false
+            end
+        end
+        if afk.wildHuntCatch and afk.catchId then wildHuntLive = true end
+    end
+
+    if not CONFIG.AfkEnabled and not wildHuntLive then return end
+    if not root or not hum or hum.Health <= 0 or hum.Sit then return end
 
     if afk.catchId then
         if (now - afk.catchStartedAt) > 180 then
@@ -2585,6 +2762,12 @@ local function buildGui()
     -- OVER its own dropdown list: selecting a rarity showed the options behind
     -- the window. Every container is lifted here so the dropdown (110) sits
     -- above the window and tooltips above the dropdown.
+    -- The root window Frame ships Active=true. Over its 620x440 rect that
+    -- swallows right-mouse input, so holding right-click to orbit/roam in
+    -- third person does nothing while the panel covers the cursor. Release
+    -- only the root: buttons, scroll frames and drag handles keep their own
+    -- Active flags and still take clicks.
+    pcall(function() window.UIElements.Main.Active = false end)
     styleGuiContainers()
     guiWindow = window
     guiVisible = true
@@ -3006,6 +3189,47 @@ local function buildGui()
         Callback = function() print("[SunlitESP] " .. afkStatus()) end,
     })
 
+    local wildHuntTab = window:Tab({Title = "Wild Hunt", Icon = "activity"})
+    guiTabs[#guiTabs + 1] = wildHuntTab
+
+    wildHuntTab:Toggle({
+        Title = "Auto Wild Hunt",
+        Desc = "Travels to the event on warning and works the rope/catch when it goes live",
+        Value = CONFIG.WildHuntAuto,
+        Callback = function(state)
+            CONFIG.WildHuntAuto = state
+            if not state then releaseWildHuntTarget() end
+            saveEspConfig()
+            print("[SunlitESP] Wild Hunt auto " .. (state and "ON" or "OFF"))
+        end,
+    })
+
+    wildHuntTab:Button({
+        Title = "Travel to Hunt Now",
+        Icon = "navigation",
+        Desc = "Moves to the event position once the game publishes it",
+        Callback = function()
+            local wh = wildHuntFolder()
+            local pos = wh and wh:GetAttribute("Pos")
+            if typeof(pos) ~= "Vector3" then
+                print("[SunlitESP] Wild Hunt position not published yet")
+                return
+            end
+            local char = player.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if root and hum then
+                wildHunt.lastTravelAt = os.clock()
+                wildHuntTravelTo(pos, root, hum)
+            end
+        end,
+    })
+
+    wildHuntLabel = wildHuntTab:Paragraph({
+        Title = "Status",
+        Desc = "Reading Wild Hunt...",
+    })
+
     print("[SunlitESP] mini GUI loaded (WindUI)")
 end
 
@@ -3214,6 +3438,12 @@ Runtime.hudThread = task.spawn(function()
     while Runtime.alive do
         local ok, err = pcall(refreshHud)
         if not ok then noteStepError("hud", err) end
+        if wildHuntLabel then
+            local okH, huntText = pcall(wildHuntStatusText)
+            if okH and type(huntText) == "string" then
+                pcall(function() wildHuntLabel:SetDesc(huntText) end)
+            end
+        end
         task.wait(0.25)
     end
 end)
