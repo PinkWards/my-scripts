@@ -56,9 +56,6 @@ local CONFIG = {
     -- so a name change does not slip someone through.
     WhitelistEnabled = true,
     Whitelist = {},
-    WhitelistEsp = true,
-    EspAllyColor = "#FFE066",   -- allies: yellow
-    EspEnemyColor = "#FF4040",  -- enemies: red
 
     -- Auto reload: the game's own AutoReload script calls
     -- MainEvent:FireServer("Reload", tool) when a magazine empties; same call,
@@ -93,16 +90,8 @@ local CONFIG = {
     ShopEspArmorColor = "#8AB4FF",
     ShopEspOtherColor = "#FFFFFF",
 
-    -- ESP
+    -- ESP: names only. White text with black outline above each player.
     EspEnabled = true,
-    EspBoxes = true,
-    EspNames = true,
-    EspHealth = true,
-    EspDistance = true,
-    EspTool = true,
-    EspTracers = false,
-    EspTracerThickness = 2,     -- pixels; 1 is hairline, 3 is chunky
-    EspChams = false,
     EspMaxDist = 2000,
 
     -- Fake macro movement: hold bind -> root velocity pushed along
@@ -122,9 +111,7 @@ local CONFIG = {
 local ConfigPath = "DaHood/Ollie.json"
 local LegacyConfigPath = "DaHood/Config.json"
 local KEEP_FROM_LEGACY = {
-    EspEnabled = true, EspBoxes = true, EspNames = true, EspHealth = true,
-    EspDistance = true, EspTool = true, EspTracers = true, EspChams = true,
-    EspMaxDist = true, BuyEnabled = true, BuyKey = true, BuyList = true,
+    EspEnabled = true, EspMaxDist = true, BuyEnabled = true, BuyKey = true, BuyList = true,
     BuyMaxPrice = true, BuyDelay = true, BuyAuto = true,
     MacroSpeedEnabled = true, MacroBind = true, MacroSpeedValue = true,
     CurrentPack = true,
@@ -142,14 +129,19 @@ end
 -- moving / jumping / macro-speed targets are led by their own velocity plus
 -- the measured network trip.
 -- v6 drops the building-glow experiment. Its keys go away and the shelf
--- highlight comes back off; the shop buyer is untouched.
-local CONFIG_VERSION = 6
+-- highlight comes back off; the shop buyer is untouched. v7 strips the full
+-- ESP - names only now, so box/health/tracer/cham keys and the ally/enemy
+-- colour keys are gone.
+local CONFIG_VERSION = 7
 local OBSOLETE_KEYS = {
     "SilentHitChance", "TargetRange", "TeamCheck",
     "AimlockEnabled", "AimlockBind", "AimlockPart", "AimlockSmoothness",
     "AimlockPrediction", "AimlockWallCheck", "AimlockRange", "AimlockShowCircle",
     "AutoReloadDelay",
     "ShopEspMode", "ShopBuildingRadius", "ShopBuildingMaxSize",
+    "EspBoxes", "EspNames", "EspHealth", "EspDistance", "EspTool",
+    "EspTracers", "EspTracerThickness", "EspChams",
+    "WhitelistEsp", "EspAllyColor", "EspEnemyColor",
 }
 -- Applied once, when a config from an older build is first loaded. The user's
 -- own values take over from the next save on.
@@ -1029,19 +1021,12 @@ spawnTask(function()
     end
 end)
 
--- ============ ESP ============
--- Two cadences share this loop. Geometry (box, tracer, positions) is per frame
--- because it tracks the camera; text and the health bar tick at 10 Hz because a
--- name 20 ms stale is invisible while a string.format per player per frame is
--- real garbage on a high-fps client. Static style (size, thickness, filled,
--- fixed colours) is written once when the set is created, and a dynamic
--- property is only pushed into the executor when its value actually changed.
-local ESP_ENEMY = Color3.fromRGB(255, 64, 64)
-local ESP_ALLY = Color3.fromRGB(255, 224, 102)
-local ESP_DIST_COL = Color3.fromRGB(200, 200, 200)
-local ESP_TOOL_COL = Color3.fromRGB(235, 235, 235)
-local ESP_HP_BG = Color3.fromRGB(30, 30, 30)
-local ESP_HP_FG = Color3.fromRGB(80, 255, 120)
+-- ============ ESP (names only) ============ --
+-- One Drawing.Text per player: white name, black executor outline, parked
+-- above the head. No boxes, bars, tracers, chams or distance tags. The text
+-- is rebuilt at 10 Hz so a KO tag lands quickly without a string.format per
+-- player per frame; position follows the camera every frame.
+local ESP_NAME_COLOR = Color3.fromRGB(255, 255, 255)
 local ESP_TEXT_HZ = 0.1
 
 local espSets = setmetatable({}, {__mode = "k"})
@@ -1049,57 +1034,29 @@ local espSets = setmetatable({}, {__mode = "k"})
 local function espSetFor(plr)
     local s = espSets[plr]
     if s then return s end
-    local function td(kind, setup)
-        local d = Drawing.new(kind)
-        d.Visible = false
-        if setup then pcall(setup, d) end
-        return d
-    end
-    s = {
-        box = td("Square", function(d) d.Thickness = 1 d.Filled = false end),
-        name = td("Text", function(d) d.Size = 14 d.Center = true d.Outline = true end),
-        tool = td("Text", function(d) d.Size = 12 d.Center = true d.Outline = true d.Color = ESP_TOOL_COL end),
-        dist = td("Text", function(d) d.Size = 13 d.Center = true d.Outline = true d.Color = ESP_DIST_COL end),
-        tracer = td("Line", function(d) d.Thickness = 2 d.Transparency = 0.7 end),
-        hpBg = td("Square", function(d) d.Filled = true d.Color = ESP_HP_BG end),
-        hpFg = td("Square", function(d) d.Filled = true d.Color = ESP_HP_FG end),
-        chams = nil,
-        colHex = nil, curCol = nil,
-        nameText = nil, toolText = nil, distText = nil, hpFrac = 1,
-        textAt = -1, tracerThick = nil,
-    }
+    local d = Drawing.new("Text")
+    d.Visible = false
+    d.Size = 14
+    d.Center = true
+    d.Outline = true
+    d.Color = ESP_NAME_COLOR
+    s = {name = d, nameText = nil, textAt = -1}
     espSets[plr] = s
     return s
 end
+
 local function removeEsp(plr)
     local s = espSets[plr]
     if not s then return end
-    for _, d in pairs(s) do
-        local t = type(d)
-        if t == "table" or t == "userdata" then
-            if typeof(d) == "Instance" then pcall(function() d:Destroy() end)
-            elseif d.Remove then pcall(function() d:Remove() end) end
-        end
-    end
+    if s.name and s.name.Remove then pcall(function() s.name:Remove() end) end
     espSets[plr] = nil
 end
--- Silent-aim ring: green while a target is held, red while the picker is empty.
+
+-- Silent-aim ring: thick, fully opaque, hue cycles with the wall clock.
 local silentRing = nil
 if Drawing and Drawing.new then
     local ok, ring = pcall(function() return Drawing.new("Circle") end)
     if ok and ring then silentRing = ring end
-end
-
--- Cached hex parse: the ESP reads these every frame per visible player.
-local colMemo = {}
-local function espColor(hex, fallback)
-    local key = tostring(hex or "")
-    local c = colMemo[key]
-    if not c then
-        c = colorFromHex(hex, fallback)
-        colMemo[key] = c
-    end
-    return c
 end
 
 -- Reused across frames instead of a fresh table per frame; the value is the
@@ -1109,34 +1066,26 @@ local espFrame = 0
 
 trackConn(RunService.RenderStepped:Connect(function()
     refreshSilentTarget()
+    local now = os.clock()
     if silentRing then
         local mode = CONFIG.SilentPriority or "Cursor"
         silentRing.Visible = CONFIG.SilentAim and CONFIG.SilentShowCircle and Runtime.alive and mode == "Cursor"
         if silentRing.Visible then
             silentRing.Position = UIS:GetMouseLocation()
             silentRing.Radius = CONFIG.SilentFov
-            silentRing.Thickness = 1
+            silentRing.Thickness = 3
             silentRing.Filled = false
-            silentRing.Transparency = 0.55
-            silentRing.Color = silentTarget and Color3.fromRGB(0, 255, 140) or Color3.fromRGB(255, 90, 90)
+            silentRing.Transparency = 1
+            silentRing.Color = Color3.fromHSV((now * 0.12) % 1, 0.85, 1)
         end
     end
     local myRoot = rootOf(LP)
     local camera = workspace.CurrentCamera
     if not myRoot or not camera then return end
     local vp = camera.ViewportSize
-    local screenMid = Vector2.new(vp.X / 2, vp.Y)
-    local now = os.clock()
-    local myPos = myRoot.Position
-
-    -- config read once per frame, not once per player per frame
     local espOn = CONFIG.EspEnabled
     local maxDist = CONFIG.EspMaxDist
-    local showBox, showName = CONFIG.EspBoxes, CONFIG.EspNames
-    local showTool, showDist = CONFIG.EspTool, CONFIG.EspDistance
-    local showHp, showTracer, showChams = CONFIG.EspHealth, CONFIG.EspTracers, CONFIG.EspChams
-    local tracerThick = math.clamp(tonumber(CONFIG.EspTracerThickness) or 2, 1, 6)
-
+    local myPos = myRoot.Position
     espFrame = espFrame + 1
     local frameId = espFrame
 
@@ -1150,124 +1099,23 @@ trackConn(RunService.RenderStepped:Connect(function()
                 if espOn and dist <= maxDist then
                     espSeen[plr] = frameId
                     local head = c:FindFirstChild("Head")
-                    local topPos = head and (head.Position + Vector3.new(0, 1.2, 0)) or (root.Position + Vector3.new(0, 3, 0))
-                    local botPos = root.Position + Vector3.new(0, -3, 0)
+                    local topPos = head and (head.Position + Vector3.new(0, 2.2, 0))
+                        or (root.Position + Vector3.new(0, 3.4, 0))
                     local vt = camera:WorldToViewportPoint(topPos)
-                    local vb = camera:WorldToViewportPoint(botPos)
-                    local onScreen = vt.Z > 0 and vb.Z > 0
-                        and vt.X > -100 and vt.X < vp.X + 100 and vt.Y > -100 and vt.Y < vp.Y + 100
                     local s = espSetFor(plr)
-                    if onScreen then
-                        local x1, y1 = math.min(vt.X, vb.X), math.min(vt.Y, vb.Y)
-                        local x2, y2 = math.max(vt.X, vb.X), math.max(vt.Y, vb.Y)
-                        local w = math.max((x2 - x1) * 0.9, 8)
-                        local cx = (x1 + x2) / 2
-                        local hgt = math.max(y2 - y1, 6)
-
-                        local ally = CONFIG.WhitelistEsp and wlHas(plr)
-                        local cfgHex = ally and CONFIG.EspAllyColor or CONFIG.EspEnemyColor
-                        if s.colHex ~= cfgHex then
-                            s.colHex = cfgHex
-                            local col = espColor(cfgHex, ally and ESP_ALLY or ESP_ENEMY)
-                            s.curCol = col
-                            s.box.Color = col
-                            s.name.Color = col
-                            s.tracer.Color = col
-                            if s.chams then s.chams.FillColor = col end
-                        end
-                        local col = s.curCol
-
-                        if showBox then
-                            s.box.Visible = true
-                            s.box.Position = Vector2.new(cx - w / 2, y1)
-                            s.box.Size = Vector2.new(w, hgt)
-                        elseif s.box.Visible then
-                            s.box.Visible = false
-                        end
-
-                        -- 10 Hz text pass: the only place a name, a tool or a
-                        -- distance string is ever built
+                    if vt.Z > 0 and vt.X > -80 and vt.X < vp.X + 80
+                        and vt.Y > -80 and vt.Y < vp.Y + 80 then
                         if (now - s.textAt) >= ESP_TEXT_HZ then
                             s.textAt = now
                             local nm = plr.Name
                             if isKO(plr) then nm = nm .. " [KO]" end
                             s.nameText = nm
-                            local tool = c:FindFirstChildOfClass("Tool")
-                            s.toolText = tool and tool.Name or nil
-                            s.distText = string.format("[%d]", math.floor(dist))
-                            s.hpFrac = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
                         end
-
-                        local cursorY = y1
-                        if showName then
-                            s.name.Visible = true
-                            if s.name.Text ~= s.nameText then s.name.Text = s.nameText end
-                            s.name.Position = Vector2.new(cx, cursorY - 18)
-                        elseif s.name.Visible then
-                            s.name.Visible = false
-                        end
-                        cursorY = cursorY - 18
-                        if showTool and s.toolText then
-                            cursorY = cursorY + 16
-                            s.tool.Visible = true
-                            if s.tool.Text ~= s.toolText then s.tool.Text = s.toolText end
-                            s.tool.Position = Vector2.new(cx, cursorY)
-                        elseif s.tool.Visible then
-                            s.tool.Visible = false
-                        end
-                        if showDist then
-                            s.dist.Visible = true
-                            if s.dist.Text ~= s.distText then s.dist.Text = s.distText end
-                            s.dist.Position = Vector2.new(cx, y2 + 4)
-                        elseif s.dist.Visible then
-                            s.dist.Visible = false
-                        end
-                        if showHp then
-                            local frac = s.hpFrac or 1
-                            s.hpBg.Visible = true
-                            s.hpBg.Position = Vector2.new(cx - w / 2 - 6, y1)
-                            s.hpBg.Size = Vector2.new(3, hgt)
-                            s.hpFg.Visible = true
-                            s.hpFg.Position = Vector2.new(cx - w / 2 - 6, y1 + hgt * (1 - frac))
-                            s.hpFg.Size = Vector2.new(3, math.max(hgt * frac, 0))
-                        else
-                            if s.hpBg.Visible then s.hpBg.Visible = false end
-                            if s.hpFg.Visible then s.hpFg.Visible = false end
-                        end
-                        if showTracer then
-                            s.tracer.Visible = true
-                            if s.tracerThick ~= tracerThick then
-                                s.tracerThick = tracerThick
-                                s.tracer.Thickness = tracerThick
-                            end
-                            s.tracer.From = screenMid
-                            s.tracer.To = Vector2.new(cx, (y1 + y2) / 2)
-                        elseif s.tracer.Visible then
-                            s.tracer.Visible = false
-                        end
-                        if showChams then
-                            if not s.chams or not s.chams.Parent then
-                                local h = Instance.new("Highlight")
-                                h.FillTransparency = 0.55
-                                h.OutlineTransparency = 0.1
-                                h.Parent = c
-                                s.chams = h
-                                h.FillColor = col
-                            end
-                        elseif s.chams then
-                            -- off means off: the old code left the Highlight lit
-                            if s.chams.Parent then pcall(function() s.chams:Destroy() end) end
-                            s.chams = nil
-                        end
-                    else
-                        -- behind the camera or off the edge: park the set
-                        if s.box.Visible then s.box.Visible = false end
-                        if s.name.Visible then s.name.Visible = false end
-                        if s.tool.Visible then s.tool.Visible = false end
-                        if s.dist.Visible then s.dist.Visible = false end
-                        if s.tracer.Visible then s.tracer.Visible = false end
-                        if s.hpBg.Visible then s.hpBg.Visible = false end
-                        if s.hpFg.Visible then s.hpFg.Visible = false end
+                        if s.name.Text ~= s.nameText then s.name.Text = s.nameText end
+                        s.name.Visible = true
+                        s.name.Position = Vector2.new(vt.X, vt.Y)
+                    elseif s.name.Visible then
+                        s.name.Visible = false
                     end
                 end
             end
@@ -1280,7 +1128,6 @@ trackConn(RunService.RenderStepped:Connect(function()
         end
     end
 end))
-
 -- ============ ANIMATIONS (pack swap + emote player) ============
 -- Pack technique (from public perm-animation scripts): write the pack's
 -- animation IDs straight into the character's Animate folders; the game
@@ -1666,7 +1513,7 @@ local function buildGui()
         Callback = function(s) CONFIG.SilentThroughWalls = s saveConfig() end,
     })
     combat:Toggle({
-        Title = "Show Silent FOV", Desc = "Ring at the cursor in Cursor mode (green = target held)",
+        Title = "Show Silent FOV", Desc = "Thick rainbow ring at the cursor in Cursor mode",
         Value = CONFIG.SilentShowCircle,
         Callback = function(s) CONFIG.SilentShowCircle = s saveConfig() end,
     })
@@ -1806,23 +1653,6 @@ local function buildGui()
             print("[DaHood] whitelist cleared")
         end,
     })
-    wl:Section({Title = "ESP colours"})
-    wl:Toggle({
-        Title = "Colour Whitelisted Players",
-        Desc = "Ticked players draw yellow; everyone else draws red",
-        Value = CONFIG.WhitelistEsp,
-        Callback = function(s) CONFIG.WhitelistEsp = s saveConfig() end,
-    })
-    wl:Colorpicker({
-        Title = "Ally Colour", Desc = "Default yellow",
-        Default = espColor(CONFIG.EspAllyColor, Color3.fromRGB(255, 224, 102)),
-        Callback = function(c) CONFIG.EspAllyColor = "#" .. c:ToHex() saveConfig() end,
-    })
-    wl:Colorpicker({
-        Title = "Enemy Colour", Desc = "Default red",
-        Default = espColor(CONFIG.EspEnemyColor, Color3.fromRGB(255, 64, 64)),
-        Callback = function(c) CONFIG.EspEnemyColor = "#" .. c:ToHex() saveConfig() end,
-    })
 
     local shop = window:Tab({Title = "Shop", Icon = "shopping-cart"})
     shop:Toggle({
@@ -1942,28 +1772,13 @@ local function buildGui()
     })
 
     local vis = window:Tab({Title = "Visuals", Icon = "eye"})
-    vis:Toggle({Title = "ESP Enabled", Value = CONFIG.EspEnabled,
+    vis:Toggle({Title = "ESP Enabled",
+        Desc = "Player names only: white text, black outline, over each head",
+        Value = CONFIG.EspEnabled,
         Callback = function(s) CONFIG.EspEnabled = s saveConfig() end})
-    vis:Toggle({Title = "Boxes", Value = CONFIG.EspBoxes,
-        Callback = function(s) CONFIG.EspBoxes = s saveConfig() end})
-    vis:Toggle({Title = "Names", Value = CONFIG.EspNames,
-        Callback = function(s) CONFIG.EspNames = s saveConfig() end})
-    vis:Toggle({Title = "Health Bars", Value = CONFIG.EspHealth,
-        Callback = function(s) CONFIG.EspHealth = s saveConfig() end})
-    vis:Toggle({Title = "Distance", Value = CONFIG.EspDistance,
-        Callback = function(s) CONFIG.EspDistance = s saveConfig() end})
-    vis:Toggle({Title = "Held Tool", Value = CONFIG.EspTool,
-        Callback = function(s) CONFIG.EspTool = s saveConfig() end})
-    vis:Toggle({Title = "Tracers", Value = CONFIG.EspTracers,
-        Callback = function(s) CONFIG.EspTracers = s saveConfig() end})
     vis:Slider({
-        Title = "Tracer Thickness", Value = {Min = 1, Max = 6, Default = CONFIG.EspTracerThickness}, Step = 1,
-        Callback = function(v) CONFIG.EspTracerThickness = v saveConfig() end,
-    })
-    vis:Toggle({Title = "Chams (Highlight)", Value = CONFIG.EspChams,
-        Callback = function(s) CONFIG.EspChams = s saveConfig() end})
-    vis:Slider({
-        Title = "ESP Max Distance", Value = {Min = 200, Max = 5000, Default = CONFIG.EspMaxDist}, Step = 100,
+        Title = "ESP Max Distance", Desc = "Studs; names beyond this are not drawn",
+        Value = {Min = 200, Max = 5000, Default = CONFIG.EspMaxDist}, Step = 100,
         Callback = function(v) CONFIG.EspMaxDist = v saveConfig() end,
     })
 
