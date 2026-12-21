@@ -31,6 +31,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UIS = game:GetService("UserInputService")
 local HS = game:GetService("HttpService")
+local RS = game:GetService("ReplicatedStorage")
 local LP = Players.LocalPlayer
 
 local CONFIG = {
@@ -50,6 +51,8 @@ local CONFIG = {
     SilentThroughWalls = true,  -- hand the module a Hit directly: skips raycast + Range
     SilentRange = 450,          -- studs, 0 = unlimited
     SilentShowCircle = true,
+    SilentJitter = 0.12,        -- studs; random offset around the target point (0 = exact center)
+    TeamCheck = true,           -- skip crew / fellow officers / ranked teammates (MainModule.CheckTeam)
 
     -- Whitelist: players silent aim must never pick. Stored per entry as
     -- {id=UserId, name=username, display=DisplayName}; UserId is what matches,
@@ -62,6 +65,7 @@ local CONFIG = {
     -- same gate, so the server treats it as a normal reload.
     AutoReload = true,
     AutoReloadCooldown = 0.75,  -- the game's own client uses 0.75s
+    AutoReloadAt = 0,           -- also reload when Ammo <= this (0 = only when empty)
 
     -- Shop: stands at the counter and buys the wishlist. The shelf is a
     -- server-side ClickDetector, so the click has to reach the engine: real
@@ -99,6 +103,25 @@ local CONFIG = {
     MacroSpeedEnabled = false,
     MacroBind = "Q",
     MacroSpeedValue = 310,
+    MacroGroundedOnly = true,  -- push only while on the ground (avoids the airborne speed check)
+
+    -- Triggerbot: fires the equipped gun while the silent-aim target sits inside
+    -- TriggerbotFov pixels of the cursor. Uses the gun's own Activated path.
+    Triggerbot = false,
+    TriggerbotFov = 45,         -- px around cursor; 0 = any picked target
+
+    -- Auto Stomp: the game's own Stomp remote on a KO'd enemy in range, plus
+    -- the grab-break stomp its E handler uses.
+    AutoStomp = true,
+    AutoStompRange = 8,         -- studs
+    AutoStompCooldown = 1.15,   -- seconds between stomps (the game's own E stomp is ~1.15s)
+
+    -- Auto Block: hold block while reloading or out of ammo with an enemy near.
+    AutoBlock = false,
+    AutoBlockRange = 80,        -- studs
+
+    -- Visual: clear the map fog locally (same effect as the game's MapFog off).
+    ClearFog = true,
 
     -- Animations
     CurrentPack = "Default",   -- pack name or "Default"
@@ -131,10 +154,11 @@ end
 -- v6 drops the building-glow experiment. Its keys go away and the shelf
 -- highlight comes back off; the shop buyer is untouched. v7 strips the full
 -- ESP - names only now, so box/health/tracer/cham keys and the ally/enemy
--- colour keys are gone.
-local CONFIG_VERSION = 7
+-- colour keys are gone. v8 adds legit/OP combat tools: aim jitter, team check,
+-- triggerbot, auto stomp, auto block, clear fog, early reload, grounded-only macro.
+local CONFIG_VERSION = 8
 local OBSOLETE_KEYS = {
-    "SilentHitChance", "TargetRange", "TeamCheck",
+    "SilentHitChance", "TargetRange",
     "AimlockEnabled", "AimlockBind", "AimlockPart", "AimlockSmoothness",
     "AimlockPrediction", "AimlockWallCheck", "AimlockRange", "AimlockShowCircle",
     "AutoReloadDelay",
@@ -224,6 +248,24 @@ local function isEnemy(plr)
     return plr ~= nil and plr ~= LP
 end
 
+-- MainModule (the game's own shared module) exposes CheckTeam: same crew,
+-- fellow officer, or same ranked team. Require lazily so a cold client still
+-- loads the script; the module table is cached by require.
+local MainModule = nil
+local function getMainModule()
+    if MainModule then return MainModule end
+    local ok, mod = pcall(require, RS:FindFirstChild("MainModule"))
+    if ok and type(mod) == "table" then MainModule = mod return mod end
+    return nil
+end
+local function isTeammate(plr)
+    if not CONFIG.TeamCheck or not plr or plr == LP then return false end
+    local mm = getMainModule()
+    if not mm or type(mm.CheckTeam) ~= "function" then return false end
+    local ok, same = pcall(mm.CheckTeam, LP, plr)
+    return ok and same == true
+end
+
 -- ============ WHITELIST ============
 -- Entries are {id=UserId, name=username, display=DisplayName}. UserId is what
 -- matches at runtime, so a display-name change cannot slip someone through;
@@ -285,7 +327,7 @@ local function selectTarget(partName, mode, fovPx, maxRange, needLOS)
     local cap = (maxRange and maxRange > 0) and maxRange or math.huge
     local best, bestScore = nil, math.huge
     for _, plr in ipairs(Players:GetPlayers()) do
-        if isEnemy(plr) and not isKO(plr) and not wlBlocksAim(plr) then
+        if isEnemy(plr) and not isKO(plr) and not wlBlocksAim(plr) and not isTeammate(plr) then
             local char = plr.Character
             local hum = char and char:FindFirstChildOfClass("Humanoid")
             local part = aliveCharPart(plr, partName) or aliveCharPart(plr, "HumanoidRootPart")
@@ -344,12 +386,24 @@ end
 local function aimPointOf(part)
     local base = part.Position
     local lead = leadSeconds()
-    if lead <= 0 then return base end
-    local point = base + (part.AssemblyLinearVelocity * lead)
-    local cap = tonumber(CONFIG.SilentMaxLead) or 0
-    local delta = point - base
-    if cap > 0 and delta.Magnitude > cap then
-        point = base + delta.Unit * cap
+    local point = base
+    if lead > 0 then
+        point = base + (part.AssemblyLinearVelocity * lead)
+        local cap = tonumber(CONFIG.SilentMaxLead) or 0
+        local delta = point - base
+        if cap > 0 and delta.Magnitude > cap then
+            point = base + delta.Unit * cap
+        end
+    end
+    -- Humanised jitter: a random offset inside a small sphere around the aim
+    -- point. Every shot/pellet gets its own offset, so hit patterns are not
+    -- pixel-identical and a shotgun blast still lands but not all on one point.
+    local jitter = tonumber(CONFIG.SilentJitter) or 0
+    if jitter > 0 then
+        local u = math.random() * 2 - 1
+        local a = math.random() * math.pi * 2
+        local s = math.sqrt(math.max(0, 1 - u * u))
+        point = point + Vector3.new(s * math.cos(a), u, s * math.sin(a)) * (jitter * math.random())
     end
     return point
 end
@@ -366,6 +420,7 @@ local function stickyValid(t, now)
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if not (char and hum and hum.Health > 0 and t.part and t.part.Parent) then return false end
     if wlBlocksAim(t.player) then return false end
+    if isTeammate(t.player) then return false end
     if not t.part:IsDescendantOf(char) then return false end
     local myRoot = rootOf(LP)
     if not myRoot then return false end
@@ -502,6 +557,7 @@ trackConn(RunService.RenderStepped:Connect(function()
     local root = char and char:FindFirstChild("HumanoidRootPart")
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if not root or not hum or hum.Health <= 0 then return end
+    if CONFIG.MacroGroundedOnly and hum.FloorMaterial == Enum.Material.Air then return end
     local md = hum.MoveDirection
     if md.Magnitude < 0.1 then return end
     local flat = Vector3.new(md.X, 0, md.Z)
@@ -537,13 +593,297 @@ spawnTask(function()
             local char = LP.Character
             local tool = char and char:FindFirstChildWhichIsA("Tool")
             local ammo = tool and tool:FindFirstChild("Ammo")
-            if ammo and tonumber(ammo.Value) == 0 then
+            local threshold = tonumber(CONFIG.AutoReloadAt) or 0
+            if ammo and tonumber(ammo.Value) <= threshold then
                 if reloadTool(tool) then
                     print("[DaHood] auto reload: " .. tostring(tool.Name))
                 end
             end
         end
         task.wait(0.1)
+    end
+end)
+
+-- ============ TRIGGERBOT (auto shoot) ============
+-- The equipped gun's own client listens to Tool.Activated and runs the full
+-- normal shot path (getCanShoot, shotgunSpread, shoot, ShootGun remote). We
+-- only pull the trigger: when the silent-aim target sits inside the trigger
+-- radius of the cursor, call Activate() on the gun. Semi-auto guns fire once
+-- per Activated, so we re-pull at the gun's ShootingCooldown; automatic guns
+-- (GunClientAutomaticShotgun) loop from one Activated until Deactivated, so
+-- there we press once and hold until the target leaves. The gun client still
+-- enforces its own cooldown, ammo and state gates, so nothing is bypassed -
+-- this is auto-click, not a custom shot packet.
+local triggerHeldTool = nil
+local triggerLastPull = 0
+local function isAutomaticTool(tool)
+    if not tool then return false end
+    for _, d in ipairs(tool:GetChildren()) do
+        if d:IsA("LocalScript") and d.Name:find("Automatic") then return true end
+    end
+    return false
+end
+spawnTask(function()
+    while Runtime.alive do
+        local want = false
+        local tool = nil
+        if CONFIG.Triggerbot and CONFIG.SilentAim then
+            local char = LP.Character
+            tool = char and char:FindFirstChildWhichIsA("Tool")
+            local ammo = tool and tool:FindFirstChild("Ammo")
+            local be = char and char:FindFirstChild("BodyEffects")
+            local target = refreshSilentTarget()
+            if tool and ammo and target and target.part and target.part.Parent
+                and tonumber(ammo.Value) > 0 then
+                local stateOk = true
+                if be then
+                    local ko = be:FindFirstChild("K.O")
+                    local dead = be:FindFirstChild("Dead")
+                    if (ko and ko.Value == true) or (dead and dead.Value == true) then stateOk = false end
+                end
+                if stateOk then
+                    local fov = tonumber(CONFIG.TriggerbotFov) or 45
+                    if fov <= 0 then
+                        want = true
+                    else
+                        local camera = workspace.CurrentCamera
+                        if camera then
+                            local okV, sp = pcall(function() return camera:WorldToViewportPoint(target.part.Position) end)
+                            if okV and sp and sp.Z > 0 then
+                                local mousePos = UIS:GetMouseLocation()
+                                want = (Vector2.new(sp.X, sp.Y) - mousePos).Magnitude <= fov
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if want and tool and tool:FindFirstChild("Ammo") then
+            if triggerHeldTool ~= tool then
+                -- target acquired (or weapon swapped): press once
+                if triggerHeldTool then pcall(function() triggerHeldTool:Deactivate() end) end
+                pcall(function() tool:Activate() end)
+                triggerHeldTool = tool
+                triggerLastPull = os.clock()
+            elseif not isAutomaticTool(tool) then
+                local cdVal = tool:FindFirstChild("ShootingCooldown")
+                local cd = tonumber(cdVal and cdVal.Value) or 0.1
+                if os.clock() - triggerLastPull >= cd then
+                    pcall(function() tool:Activate() end)
+                    triggerLastPull = os.clock()
+                end
+            end
+        elseif triggerHeldTool then
+            pcall(function() triggerHeldTool:Deactivate() end)
+            triggerHeldTool = nil
+        end
+        task.wait(0.03)
+    end
+end)
+
+-- ============ AUTO STOMP ============
+-- Same remote the game's own E stomp uses: MainEvent:FireServer("Stomp").
+-- Ground stomp: only when our BodyEffects passes MainModule.Activate (not
+-- cuff/attacking/KO/grabbed/reload/forcefield) and a KO'd enemy is in range.
+-- Grab break: Grabbed.Value with GRABBING_CONSTRAINT.BindableE, no Activate
+-- gate - that is exactly the game's own escape branch.
+local lastStompAt = 0
+local lastGrabBreakAt = 0
+local autoStompLast = "none"
+local function grabBreakable(be)
+    local grabbed = be and be:FindFirstChild("Grabbed")
+    local v = grabbed and grabbed.Value
+    if v and v:FindFirstChild("GRABBING_CONSTRAINT") then
+        return v.GRABBING_CONSTRAINT:FindFirstChild("BindableE") ~= nil
+    end
+    return false
+end
+local function findKoEnemyNear(range)
+    local myRoot = rootOf(LP)
+    if not myRoot then return nil end
+    local best, bestD = nil, math.huge
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if isEnemy(plr) and isKO(plr) and not isTeammate(plr) then
+            local char = plr.Character
+            local be = char and char:FindFirstChild("BodyEffects")
+            local dead = be and be:FindFirstChild("Dead")
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if root and not (dead and dead.Value == true) then
+                -- the game's own stomp is a downward ray from our feet, so a
+                -- target on a roof or balcony is not stompable: same floor only
+                local d = (root.Position - myRoot.Position).Magnitude
+                if d <= range and math.abs(root.Position.Y - myRoot.Position.Y) <= 6 and d < bestD then
+                    best, bestD = plr, d
+                end
+            end
+        end
+    end
+    return best, bestD
+end
+spawnTask(function()
+    while Runtime.alive do
+        if CONFIG.AutoStomp then
+            local now = os.clock()
+            local char = LP.Character
+            local be = char and char:FindFirstChild("BodyEffects")
+            if be then
+                local ko = be:FindFirstChild("K.O")
+                local dead = be:FindFirstChild("Dead")
+                if not (ko and ko.Value == true) and not (dead and dead.Value == true) then
+                    local mainEvent = RS:FindFirstChild("MainEvent")
+                    if mainEvent then
+                        -- Grab break first: the game's own E handler fires at
+                        -- once (no windup) when GRABBING_CONSTRAINT.BindableE is
+                        -- present, so it must not wait behind the stomp cooldown.
+                        if grabBreakable(be) then
+                            if now - lastGrabBreakAt >= 0.5 then
+                                pcall(function() mainEvent:FireServer("Stomp") end)
+                                lastGrabBreakAt = now
+                                autoStompLast = "grab-break"
+                            end
+                        else
+                            local cooldown = tonumber(CONFIG.AutoStompCooldown) or 1.15
+                            if now - lastStompAt >= cooldown then
+                                local target, dist = findKoEnemyNear(tonumber(CONFIG.AutoStompRange) or 8)
+                                if target then
+                                    local mm = getMainModule()
+                                    local canAct = true
+                                    if mm and type(mm.Activate) == "function" then
+                                        local ok, res = pcall(mm.Activate, be)
+                                        canAct = ok and res == true
+                                    end
+                                    if canAct then
+                                        pcall(function() mainEvent:FireServer("Stomp") end)
+                                        lastStompAt = now
+                                        autoStompLast = string.format("ko:%s@%.0f", target.Name, dist or 0)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        task.wait(0.12)
+    end
+end)
+
+-- ============ AUTO BLOCK ============
+-- Same remote the F key uses: MainEvent:FireServer("Block", true/false). Only
+-- holds block while reloading or out of ammo with an enemy inside the trigger
+-- range, and only releases the block it started itself.
+local autoBlocking = false
+local function sendBlock(on)
+    local mainEvent = RS:FindFirstChild("MainEvent")
+    if not mainEvent then return false end
+    local ok = pcall(function() mainEvent:FireServer("Block", on and true or false) end)
+    return ok
+end
+spawnTask(function()
+    while Runtime.alive do
+        local want = false
+        if CONFIG.AutoBlock then
+            local char = LP.Character
+            local be = char and char:FindFirstChild("BodyEffects")
+            local tool = char and char:FindFirstChildWhichIsA("Tool")
+            local ammo = tool and tool:FindFirstChild("Ammo")
+            if be then
+                local ko = be:FindFirstChild("K.O")
+                local dead = be:FindFirstChild("Dead")
+                if not (ko and ko.Value == true) and not (dead and dead.Value == true) then
+                    local reloading = be:FindFirstChild("Reload") and be.Reload.Value == true
+                    local empty = ammo ~= nil and tonumber(ammo.Value) <= 0
+                    if reloading or empty then
+                        local myRoot = rootOf(LP)
+                        local range = tonumber(CONFIG.AutoBlockRange) or 80
+                        if myRoot then
+                            for _, plr in ipairs(Players:GetPlayers()) do
+                                if plr ~= LP and not isTeammate(plr) then
+                                    local r = rootOf(plr)
+                                    local hum = humOf(plr)
+                                    if r and hum and hum.Health > 0 and not isKO(plr)
+                                        and (r.Position - myRoot.Position).Magnitude <= range then
+                                        want = true
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if want and not autoBlocking then
+            local char = LP.Character
+            local be = char and char:FindFirstChild("BodyEffects")
+            -- if the player is already blocking with F, leave their block alone
+            if be and not be:FindFirstChild("Block") then
+                if sendBlock(true) then autoBlocking = true end
+            end
+        elseif not want and autoBlocking then
+            sendBlock(false)
+            autoBlocking = false
+        end
+        task.wait(0.15)
+    end
+end)
+
+-- ============ CLEAR FOG ============
+-- Local-only override, the same Lighting values the game's own MapFog off uses
+-- (FogEnd 100000 + Atmosphere density/haze/glare 0). Restored on toggle off
+-- and on shutdown; re-applied each second in case the map resets it. The
+-- original values are parked on getgenv() so a reload reuses the real originals
+-- instead of capturing our own cleared 100000 as the "original".
+local fogSaved = nil
+local function restoreFog()
+    local saved = G.__DaHoodFogOrig or fogSaved
+    if not saved then return end
+    local lighting = game:GetService("Lighting")
+    pcall(function()
+        lighting.FogEnd = saved.fogEnd
+        lighting.FogStart = saved.fogStart
+        local atmo = saved.atmo
+        if atmo and atmo.Parent then
+            atmo.Density = saved.density
+            atmo.Haze = saved.haze
+            atmo.Glare = saved.glare
+        end
+    end)
+    fogSaved = nil
+    if G.__DaHoodFogOrig == saved then G.__DaHoodFogOrig = nil end
+end
+local function applyClearFog()
+    if not CONFIG.ClearFog then
+        restoreFog()
+        return
+    end
+    local lighting = game:GetService("Lighting")
+    if not fogSaved then
+        if type(G.__DaHoodFogOrig) ~= "table" then
+            local atmo = lighting:FindFirstChildOfClass("Atmosphere")
+            G.__DaHoodFogOrig = {
+                fogEnd = lighting.FogEnd, fogStart = lighting.FogStart,
+                atmo = atmo,
+                density = atmo and atmo.Density, haze = atmo and atmo.Haze, glare = atmo and atmo.Glare,
+            }
+        end
+        fogSaved = G.__DaHoodFogOrig
+    end
+    pcall(function()
+        if lighting.FogEnd < 100000 then lighting.FogEnd = 100000 end
+        local atmo = lighting:FindFirstChildOfClass("Atmosphere")
+        if atmo then
+            if atmo.Density ~= 0 then atmo.Density = 0 end
+            if atmo.Haze ~= 0 then atmo.Haze = 0 end
+            if atmo.Glare ~= 0 then atmo.Glare = 0 end
+        end
+    end)
+end
+applyClearFog()
+spawnTask(function()
+    while Runtime.alive do
+        if CONFIG.ClearFog then applyClearFog() end
+        task.wait(1)
     end
 end)
 
@@ -1277,6 +1617,9 @@ local function shutdown()
     if not Runtime.alive then return end
     Runtime.alive = false
     stopEmote()
+    if triggerHeldTool then pcall(function() triggerHeldTool:Deactivate() end) triggerHeldTool = nil end
+    if autoBlocking then sendBlock(false) autoBlocking = false end
+    restoreFog()
     -- restore stock animations if a pack is applied
     local char = LP.Character
     local anim = char and char:FindFirstChild("Animate")
@@ -1317,14 +1660,16 @@ local API = {
         local ammo = tool and tool:FindFirstChild("Ammo")
         local lead = leadSeconds()
         return string.format(
-            "silent=%s hooked=%s mode=%s part=%s fov=%s lead=%.2fs wl=%d target=%s | reload=%s busy=%s | gun=%s ammo=%s | buy=%s %s | pack=%s",
+            "silent=%s hooked=%s mode=%s part=%s fov=%s lead=%.2fs wl=%d target=%s | reload=%s busy=%s | gun=%s ammo=%s | buy=%s %s | pack=%s | tb=%s stomp=%s block=%s team=%s jitter=%s fog=%s",
             tostring(CONFIG.SilentAim), tostring(GunHandler ~= nil and GunHandler.shoot == gunShootHook),
             tostring(CONFIG.SilentPriority), tostring(CONFIG.SilentPart), tostring(CONFIG.SilentFov),
             lead, #(CONFIG.Whitelist or {}), st,
             tostring(CONFIG.AutoReload), tostring(reloading ~= nil and reloading.Value == true),
             tostring(tool and tool.Name), tostring(ammo and ammo.Value),
             tostring(CONFIG.BuyEnabled), BuyStats.last,
-            tostring(CONFIG.CurrentPack))
+            tostring(CONFIG.CurrentPack),
+            tostring(CONFIG.Triggerbot), tostring(CONFIG.AutoStomp), tostring(CONFIG.AutoBlock),
+            tostring(CONFIG.TeamCheck), tostring(CONFIG.SilentJitter), tostring(CONFIG.ClearFog))
     end,
     setSilent = function(on)
         CONFIG.SilentAim = on and true or false
@@ -1409,6 +1754,19 @@ local API = {
     applyPack = function(name) return applyPack(name) end,
     playEmote = function(id) return playEmote(id) end,
     stopEmote = function() return stopEmote() end,
+    stomp = function()
+        local mainEvent = RS:FindFirstChild("MainEvent")
+        if not mainEvent then return false end
+        local ok = pcall(function() mainEvent:FireServer("Stomp") end)
+        return ok
+    end,
+    block = function(on) return sendBlock(on and true or false) end,
+    setTriggerbot = function(on) CONFIG.Triggerbot = on and true or false saveConfig() return CONFIG.Triggerbot end,
+    setAutoBlock = function(on) CONFIG.AutoBlock = on and true or false saveConfig() return CONFIG.AutoBlock end,
+    setTeamCheck = function(on) CONFIG.TeamCheck = on and true or false saveConfig() return CONFIG.TeamCheck end,
+    setClearFog = function(on) CONFIG.ClearFog = on and true or false saveConfig() applyClearFog() return CONFIG.ClearFog end,
+    isTeammate = function(plr) return isTeammate(plr) end,
+    autoStompLast = function() return autoStompLast end,
 }
 G.__DaHoodShutdown = shutdown
 G.DaHood = API
@@ -1480,6 +1838,11 @@ local function buildGui()
         Value = {Min = 0, Max = 0.4, Default = CONFIG.SilentPrediction}, Step = 0.005,
         Callback = function(v) CONFIG.SilentPrediction = v saveConfig() end,
     })
+    combat:Slider({
+        Title = "Aim Jitter (studs)", Desc = "Random offset around the target point; 0 = exact center",
+        Value = {Min = 0, Max = 0.6, Default = CONFIG.SilentJitter}, Step = 0.02,
+        Callback = function(v) CONFIG.SilentJitter = v saveConfig() end,
+    })
     combat:Toggle({
         Title = "Adaptive Lead",
         Desc = "Add the measured network trip to the lead (half the round trip), capped at 0.25s",
@@ -1513,6 +1876,11 @@ local function buildGui()
         Callback = function(s) CONFIG.SilentThroughWalls = s saveConfig() end,
     })
     combat:Toggle({
+        Title = "Team Check", Desc = "Never pick crewmates, fellow officers or ranked teammates (MainModule.CheckTeam)",
+        Value = CONFIG.TeamCheck,
+        Callback = function(s) CONFIG.TeamCheck = s saveConfig() end,
+    })
+    combat:Toggle({
         Title = "Show Silent FOV", Desc = "Thick rainbow ring at the cursor in Cursor mode",
         Value = CONFIG.SilentShowCircle,
         Callback = function(s) CONFIG.SilentShowCircle = s saveConfig() end,
@@ -1527,6 +1895,49 @@ local function buildGui()
     combat:Slider({
         Title = "Reload Cooldown (s)", Value = {Min = 0.2, Max = 3, Default = CONFIG.AutoReloadCooldown}, Step = 0.05,
         Callback = function(v) CONFIG.AutoReloadCooldown = v saveConfig() end,
+    })
+    combat:Slider({
+        Title = "Reload At (rounds)", Desc = "0 = only when empty; N = reload when Ammo <= N",
+        Value = {Min = 0, Max = 8, Default = CONFIG.AutoReloadAt}, Step = 1,
+        Callback = function(v) CONFIG.AutoReloadAt = v saveConfig() end,
+    })
+    combat:Section({Title = "Triggerbot (auto shoot)"})
+    combat:Toggle({
+        Title = "Triggerbot",
+        Desc = "Pulls the trigger while the silent-aim target sits inside the trigger radius",
+        Value = CONFIG.Triggerbot,
+        Callback = function(s) CONFIG.Triggerbot = s saveConfig() end,
+    })
+    combat:Slider({
+        Title = "Trigger Radius (px)", Desc = "Cursor distance to target; 0 = any picked target",
+        Value = {Min = 0, Max = 400, Default = CONFIG.TriggerbotFov}, Step = 5,
+        Callback = function(v) CONFIG.TriggerbotFov = v saveConfig() end,
+    })
+    combat:Section({Title = "Auto Stomp"})
+    combat:Toggle({
+        Title = "Auto Stomp",
+        Desc = "Stomps KO'd enemies in range and breaks grabs with the game's own Stomp remote",
+        Value = CONFIG.AutoStomp,
+        Callback = function(s) CONFIG.AutoStomp = s saveConfig() end,
+    })
+    combat:Slider({
+        Title = "Stomp Range (studs)", Value = {Min = 3, Max = 15, Default = CONFIG.AutoStompRange}, Step = 1,
+        Callback = function(v) CONFIG.AutoStompRange = v saveConfig() end,
+    })
+    combat:Slider({
+        Title = "Stomp Cooldown (s)", Value = {Min = 0.4, Max = 2.5, Default = CONFIG.AutoStompCooldown}, Step = 0.05,
+        Callback = function(v) CONFIG.AutoStompCooldown = v saveConfig() end,
+    })
+    combat:Section({Title = "Auto Block"})
+    combat:Toggle({
+        Title = "Auto Block",
+        Desc = "Holds block while reloading or empty with an enemy nearby; releases when ready",
+        Value = CONFIG.AutoBlock,
+        Callback = function(s) CONFIG.AutoBlock = s saveConfig() end,
+    })
+    combat:Slider({
+        Title = "Block Trigger Range (studs)", Value = {Min = 20, Max = 200, Default = CONFIG.AutoBlockRange}, Step = 5,
+        Callback = function(v) CONFIG.AutoBlockRange = v saveConfig() end,
     })
 
     -- ---- Whitelist tab ----
@@ -1770,6 +2181,12 @@ local function buildGui()
         Title = "Macro Speed", Value = {Min = 20, Max = 400, Default = CONFIG.MacroSpeedValue}, Step = 1,
         Callback = function(v) CONFIG.MacroSpeedValue = v saveConfig() end,
     })
+    move:Toggle({
+        Title = "Grounded Only",
+        Desc = "Only push while on the ground - avoids the airborne speed check",
+        Value = CONFIG.MacroGroundedOnly,
+        Callback = function(s) CONFIG.MacroGroundedOnly = s saveConfig() end,
+    })
 
     local vis = window:Tab({Title = "Visuals", Icon = "eye"})
     vis:Toggle({Title = "ESP Enabled",
@@ -1780,6 +2197,12 @@ local function buildGui()
         Title = "ESP Max Distance", Desc = "Studs; names beyond this are not drawn",
         Value = {Min = 200, Max = 5000, Default = CONFIG.EspMaxDist}, Step = 100,
         Callback = function(v) CONFIG.EspMaxDist = v saveConfig() end,
+    })
+    vis:Toggle({
+        Title = "Clear Fog",
+        Desc = "Clears the map fog locally (same values as the game's MapFog off); restored on toggle off",
+        Value = CONFIG.ClearFog,
+        Callback = function(s) CONFIG.ClearFog = s saveConfig() applyClearFog() end,
     })
 
     local anims = window:Tab({Title = "Animations", Icon = "sparkles"})
@@ -1870,4 +2293,4 @@ trackConn(LP.CharacterAdded:Connect(function(char)
     end
 end))
 
-print("[DaHood] loaded (slim) - silent=" .. tostring(CONFIG.SilentPriority) .. " | getgenv().DaHood.stats()")
+print("[DaHood] loaded (slim) - silent=" .. tostring(CONFIG.SilentPriority) .. " jitter=" .. tostring(CONFIG.SilentJitter) .. " | getgenv().DaHood.stats()")
