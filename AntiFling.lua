@@ -10,6 +10,8 @@
 -- Tier 2 never touches your position, and only speed gains count as spikes,
 -- so landings, jumps, turns, and trips keep moving normally.
 -- Your root is network-owned by you, so the rollback is what the server sees.
+-- Storm mode: when a disaster unanchors the map, the ownership claim and the
+-- wide freeze scan stand down automatically so FPS does not collapse.
 --
 -- Toggle: F9. Manual test: getgenv().AntiFling.selfTest()
 -- Stats: getgenv().AntiFling.stats()
@@ -90,14 +92,36 @@ local CONFIG = {
     FreezeScanInterval = 0.18,    -- seconds between wide freeze scans (was 0.25)
     FreezeQueryRefresh = 0.45,    -- reuse the last box result this long before re-querying
     FreezeQueryMove = 14,         -- ...or until you have moved this far, whichever first
-    FreezeMaxParts = 420,         -- registry cap: stop pinning new parts past this
-    FreezePinsPerScan = 20,       -- pins allowed per scan. Each pin is a
-                                  -- GetConnectedParts plus four property writes;
-                                  -- a dense interior offers hundreds per scan and
-                                  -- unbounded pinning measured 1070 ms of CPU
-    SimClaimRadius = 120,         -- SimulationRadius for the ownership claim (100000 sims EVERYTHING = lag in debris fields; 120 covers pin/friend range)
+    FreezeMaxParts = 120,         -- registry cap: stop pinning new parts past this.
+                                  -- Was 420: the hold walk reads every entry at
+                                  -- 10 Hz, so 420 pins was 4200 property reads a
+                                  -- second in a debris field for no extra safety
+    FreezePinsPerScan = 4,        -- pins allowed per scan. Each pin is a
+                                  -- GetConnectedParts plus three property writes;
+                                  -- was 20, and 20 successful pins in one scan of
+                                  -- an NDS house interior measured tens of ms
+    SimClaimRadius = 64,          -- SimulationRadius for the ownership claim.
+                                  -- Every unanchored assembly inside this sphere
+                                  -- is simulated on THIS CPU, so it is also a
+                                  -- physics bill: 64 covers the 48-stud freeze
+                                  -- radius plus margin (was 120, twice the area)
     FreezeMaxAssemblyParts = 12,  -- assemblies bigger than this are map machinery (carousels, rides) -- never pinned
     FreezeMaxAssemblySpan = 90,   -- assembly bounding span over which pinning is skipped
+
+    -- storm mode: a disaster (tornado, earthquake, volcano) unanchors the map
+    -- and turns a handful of props into hundreds. Two systems then dominate
+    -- the frame: the ownership claim (this client simulates every unanchored
+    -- assembly inside SimClaimRadius) and the wide freeze scan/pin walk (a
+    -- 96x70x96 query plus a GetConnectedParts per candidate). Both stand down
+    -- automatically while the local box is full of unanchored parts. Ghosting,
+    -- velocity, teleport and player-ghost guards stay on -- ghosting is what
+    -- stops contact drag, and it costs two writes once per part.
+    StormMode = true,
+    StormEnterParts = 24,         -- unanchored parts in the loose box that arm storm mode
+    StormExitParts = 10,          -- ...and the count it must stay under to leave
+    StormExitDelay = 3,           -- seconds under StormExitParts before leaving
+    StormSimRadius = 24,          -- SimulationRadius in a storm: shed the debris field
+    StormLooseInterval = 0.08,    -- loose scan cadence in a storm (was 0.03)
 
     -- Writing Visible=false into Roblox's escape-menu clipping shield is NOT
     -- safe: the CoreScript keeps its own state, the MenuContainer stays up and
@@ -215,16 +239,25 @@ local extStreakCF, extStreakVel, extStreakAng = nil, nil, nil
 local ghosted = setmetatable({}, {__mode = "k"}) -- part -> {collide=, touch=}
 local lastGhostSweep = 0
 
+-- hoisted so the hot loops use pcall(fn, part) with no closure allocation per
+-- part: a closure per part per scan was GC churn in a debris field
+local function writeNoCollide(part)
+    part.CanCollide = false
+    part.CanTouch = false
+end
+
+local function writeCollide(part, collide, touch)
+    part.CanCollide = collide
+    part.CanTouch = touch
+end
+
 local function ghostPart(part)
     if not part:IsA("BasePart") then return end
     if ghosted[part] then return end -- trust the table: re-reading props per sweep was a measurable cost for zero gain
     if not ghosted[part] then
         ghosted[part] = {collide = part.CanCollide, touch = part.CanTouch}
     end
-    pcall(function()
-        part.CanCollide = false
-        part.CanTouch = false
-    end)
+    pcall(writeNoCollide, part)
 end
 
 local function restoreGhosted()
@@ -275,8 +308,13 @@ end
 -- once; anything that arrives later (accessories, tools, streamed parts) comes
 -- through DescendantAdded.
 local sweptChar = setmetatable({}, {__mode = "k"}) -- player -> character already walked
-local sweptAt = setmetatable({}, {__mode = "k"}) -- player -> time of that walk
 local watchedChars = setmetatable({}, {__mode = "k"})
+
+-- called when ghosting is switched off: restoreGhosted() clears the ghost
+-- table, so the next sweep must walk every character again
+local function resetGhostSweep()
+    sweptChar = setmetatable({}, {__mode = "k"})
+end
 
 local function watchChar(char)
     if watchedChars[char] then return end
@@ -291,15 +329,17 @@ end
 
 local function sweepGhostPlayers()
     if not CONFIG.Enabled or not CONFIG.GhostPlayers then return end
-    local nowS = os.clock()
     for _, other in ipairs(Players:GetPlayers()) do
         if other ~= player then
             local char = other.Character
             if char then
                 watchChar(char)
-                if sweptChar[other] ~= char or (nowS - (sweptAt[other] or 0)) > 20 then
+                -- walk each character once: DescendantAdded covers everything
+                -- that arrives later. The old 20 s re-walk walked a rig every
+                -- second across a 20-player server (14.8 ms worst here) for
+                -- parts the ghost table already held.
+                if sweptChar[other] ~= char then
                     sweptChar[other] = char
-                    sweptAt[other] = nowS
                     for _, desc in ipairs(char:GetDescendants()) do
                         -- BasePart gate here, not in the drain: a rig is 60-100
                         -- descendants of which ~15 are parts, and the old code
@@ -347,10 +387,7 @@ local function reassertCloseGhosts(myPos)
                             if not ghosted[d] then
                                 ghosted[d] = {collide = d.CanCollide, touch = d.CanTouch}
                             end
-                            pcall(function()
-                                d.CanCollide = false
-                                d.CanTouch = false
-                            end)
+                            pcall(writeNoCollide, d)
                             stats.ghostReassert = stats.ghostReassert + 1
                         end
                     elseif d:IsA("Model") then
@@ -359,10 +396,7 @@ local function reassertCloseGhosts(myPos)
                             if not ghosted[h] then
                                 ghosted[h] = {collide = h.CanCollide, touch = h.CanTouch}
                             end
-                            pcall(function()
-                                h.CanCollide = false
-                                h.CanTouch = false
-                            end)
+                            pcall(writeNoCollide, h)
                             stats.ghostReassert = stats.ghostReassert + 1
                         end
                     end
@@ -393,14 +427,14 @@ local lastSimClaim = 0
 local simClaimed = false
 local origSimRadius = nil
 
--- Ownership claim (the tornado script's own trick, mirrored): a huge
--- SimulationRadius + ReplicationFocus on our rootpart makes the server
--- assign auto-owned assemblies near us to OUR client. Then freeze-pin
--- replicates (everyone sees frozen parts), and the attacker's velocity
--- sets stop applying to parts near us. SetNetworkOwner itself is
--- server-only from clients (tested) -- this is the legitimate-grant path.
-local function applySimClaim(root)
-    if not root or type(sethiddenproperty) ~= "function" then return end
+-- Ownership claim (the tornado script's own trick, mirrored): a SimulationRadius
+-- + ReplicationFocus on our rootpart makes the server assign auto-owned
+-- assemblies near us to OUR client. Then freeze-pin replicates (everyone sees
+-- frozen parts), and the attacker's velocity sets stop applying to parts near
+-- us. SetNetworkOwner itself is server-only from clients (tested) -- this is
+-- the legitimate-grant path.
+local function applySimRadius(radius)
+    if type(sethiddenproperty) ~= "function" then return end
     if not simClaimed then
         if type(gethiddenproperty) == "function" then
             local ok, v = pcall(function() return gethiddenproperty(player, "SimulationRadius") end)
@@ -408,9 +442,14 @@ local function applySimClaim(root)
         end
         simClaimed = true
     end
-    -- reasserted every heartbeat: the effective radius decays/clamps on
-    -- its own (the tornado script does the same), a one-time set fades
-    pcall(function() return sethiddenproperty(player, "SimulationRadius", CONFIG.SimClaimRadius) end)
+    -- reasserted every 0.5 s: the effective radius decays/clamps on its own
+    -- (the tornado script does the same), a one-time set fades
+    pcall(function() return sethiddenproperty(player, "SimulationRadius", radius) end)
+end
+
+local function applySimClaim(root)
+    if type(sethiddenproperty) ~= "function" then return end
+    applySimRadius(CONFIG.SimClaimRadius)
     local okFocus = pcall(function() return player.ReplicationFocus end)
     if not okFocus or player.ReplicationFocus ~= root then
         pcall(function() player.ReplicationFocus = root end)
@@ -426,10 +465,86 @@ local function releaseSimClaim()
     end
     origSimRadius = nil
 end
+
+-- ============ STORM MODE ============
+-- A disaster unanchors the map, and the guard's per-part work stops scaling
+-- with a handful of props and starts scaling with hundreds. Storm mode is
+-- driven by the unanchored-part count in the loose box (calm maps read 2-6;
+-- a tornado reads dozens): while it is high, the wide freeze scan, pin walk and
+-- ownership claim are suspended and the loose scan backs off. The velocity,
+-- teleport, jump and player-ghost guards never change.
+local stormActive, stormSince, stormCalmSince = false, 0, 0
+local stormUnanchored = 0
+
+local function enterStorm(now)
+    stormActive, stormSince, stormCalmSince = true, now, 0
+    if CONFIG.FreezeEnabled then
+        -- shed the debris field immediately: waiting for the 0.5 s sim tick
+        -- would keep this client simulating it for another half second
+        applySimRadius(CONFIG.StormSimRadius)
+    end
+    if CONFIG.Verbose then
+        print(string.format("[AntiFling] storm mode ON (%d unanchored parts nearby) - freeze pin and sim claim paused", stormUnanchored))
+    end
+end
+
+local function exitStorm()
+    stormActive, stormSince, stormCalmSince = false, 0, 0
+    if CONFIG.FreezeEnabled then
+        applySimRadius(CONFIG.SimClaimRadius)
+    end
+    if CONFIG.Verbose then
+        print("[AntiFling] storm mode OFF - freeze pin and sim claim back on")
+    end
+end
+
+local function updateStorm(count, now)
+    stormUnanchored = count
+    if not CONFIG.StormMode then
+        if stormActive then exitStorm() end
+        return
+    end
+    if not stormActive then
+        if count >= CONFIG.StormEnterParts then enterStorm(now) end
+        return
+    end
+    if count <= CONFIG.StormExitParts then
+        if stormCalmSince == 0 then stormCalmSince = now end
+        if (now - stormCalmSince) >= CONFIG.StormExitDelay then exitStorm() end
+    else
+        stormCalmSince = 0
+    end
+end
+
+-- restore pins in bounded batches when a storm starts: un-anchoring hundreds
+-- of parts in one frame is its own hitch
+local function releaseFrozenBatch(limit)
+    local done = 0
+    for part, rec in pairs(frozenParts) do
+        if done >= limit then break end
+        frozenParts[part] = nil
+        frozenCountNum = math.max(0, frozenCountNum - 1)
+        done = done + 1
+        if part.Parent then
+            pcall(function() part.Anchored = rec.origAnchored end)
+        end
+    end
+    return done
+end
 local looseParams, looseParamsChar = nil, nil
 local looseMaxSpeed, looseScanParts = 0, 0
 local looseCachedParts, looseCachedAt, looseCachedPos = nil, 0, nil
 local freezeBoxParts = 0 -- last wide-scan box size, diagnostic
+
+-- Every player's character is excluded at the query level. A rig is 15-20
+-- parts, and in a 20-player server a few nearby rigs were most of the 96-part
+-- box result: the query, the walk and the storm counter all paid for parts the
+-- guard never touches (player ghosting handles them). Rebuilt with the player
+-- root cache at 2 Hz; the version stamp avoids reassigning the OverlapParams
+-- list every scan.
+local queryFilterChars = {}
+local queryFilterVersion = 0
+local looseFilterVersion, freezeFilterVersion = -1, -1
 
 -- rolling worst-case cost per section of the heartbeat, in CPU ms. os.clock()
 -- is CPU time on Windows, which is exactly what we want here: how much of the
@@ -571,6 +686,7 @@ end
 -- fast loose scan (near you, 0.03s cadence) and the wide freeze scan
 -- (near any player). Characters and big machinery assemblies are skipped.
 local function tryPinPart(part, now, charSet)
+    if stormActive then return false end
     if not CONFIG.FreezeEnabled or not part.Parent or part.Anchored then return false end
     if frozenParts[part] or ghosted[part] then return false end
     if frozenCountNum >= CONFIG.FreezeMaxParts then return false end
@@ -676,13 +792,8 @@ local function scanLooseParts(myChar, myRoot)
         local rec = looseGhosted[part]
         if rec then looseGhostedNum = math.max(0, looseGhostedNum - 1) end
         looseGhosted[part] = nil
-        if rec then
-            pcall(function()
-                if part.Parent then
-                    part.CanCollide = rec.collide
-                    part.CanTouch = rec.touch
-                end
-            end)
+        if rec and part.Parent then
+            pcall(writeCollide, part, rec.collide, rec.touch)
         end
     end
 
@@ -690,13 +801,17 @@ local function scanLooseParts(myChar, myRoot)
         looseParamsChar = myChar
         looseParams = OverlapParams.new()
         looseParams.FilterType = Enum.RaycastFilterType.Exclude
-        looseParams.FilterDescendantsInstances = {myChar}
         looseParams.MaxParts = 96 -- was 256, then 512. The query allocates the
                                   -- result table every scan and the box is walked
                                   -- in full; 96 fast moves cover everything that
                                   -- can reach you inside this box's 20-stud half
                                   -- width. Measured 96.7 ms per query at n=98 in
                                   -- an NDS house interior.
+        looseFilterVersion = -1
+    end
+    if looseFilterVersion ~= queryFilterVersion then
+        looseFilterVersion = queryFilterVersion
+        looseParams.FilterDescendantsInstances = queryFilterChars
     end
 
     local looseParts
@@ -726,6 +841,20 @@ local function scanLooseParts(myChar, myRoot)
     looseMaxSpeed = 0
     local dt = prevLooseScanAt and (now - prevLooseScanAt) or 0
     prevLooseScanAt = now
+
+    -- storm pressure: unanchored parts in this box. A calm map reads a handful;
+    -- a tornado or an earthquake aftermath reads dozens. Counted before the
+    -- walk so parts the ghost table already holds still count.
+    local unanchoredInBox = 0
+    for i = 1, #looseParts do
+        local p = looseParts[i]
+        -- ghosted parts include player rigs; a crowd of 20 standing still is
+        -- 300 unanchored parts and must never read as a storm
+        if p.Parent and not p.Anchored and not ghosted[p] then
+            unanchoredInBox = unanchoredInBox + 1
+        end
+    end
+    updateStorm(unanchoredInBox, now)
 
     -- forget parts not seen for a while, so a reappearing part's first
     -- displacement reads as new instead of a stale teleport spike
@@ -854,10 +983,14 @@ local function scanLooseParts(myChar, myRoot)
                     looseGhostedNum = looseGhostedNum + 1
                 end
                 rec.lastSeen = now
-                pcall(function()
-                    part.CanCollide = false
-                    part.CanTouch = false
-                end)
+                -- only write on transition. A tornado leaves this branch true
+                -- for every part in the box on every scan, and each write
+                -- rebuilds that part's collision in the engine: 96 parts x 2
+                -- writes x 10 scans/s was thousands of rebuilds a second for
+                -- a state that was already false.
+                if part.CanCollide or part.CanTouch then
+                    pcall(writeNoCollide, part)
+                end
             end
 
             -- freeze-pin fast path: unanchored parts near YOU pin at loose
@@ -868,7 +1001,12 @@ local function scanLooseParts(myChar, myRoot)
             -- at box edge (closest-approach check on their velocity path).
             if CONFIG.FreezeEnabled and not part.Anchored and not frozenParts[part] then
                 if offset.Magnitude < CONFIG.FreezeRadius then
-                    tryPinPart(part, now, charSet)
+                    -- only pin something actually moving: a stationary prop
+                    -- cannot reach you, and pinning every unanchored part in
+                    -- the box was 27 pins in 12 s of a calm map
+                    if speed >= CONFIG.LooseArmSpeed then
+                        tryPinPart(part, now, charSet)
+                    end
                 elseif speed > 300 then
                     local pv = dispLinVel.Magnitude > linVel.Magnitude and dispLinVel or linVel
                     local pvH = Vector3.new(pv.X, 0, pv.Z)
@@ -906,6 +1044,7 @@ local freezeParams = nil
 local freezeCachedParts, freezeCachedAt, freezeCachedPos = nil, 0, nil
 
 local function holdFrozenParts(myRoot)
+    if stormActive then return end
     if not CONFIG.FreezeEnabled or not next(frozenParts) then return end
     local now = os.clock()
     local roots = {}
@@ -970,6 +1109,7 @@ local function holdFrozenParts(myRoot)
 end
 
 local function freezeScan(myChar, myRoot)
+    if stormActive then return end
     if not CONFIG.Enabled or not CONFIG.FreezeEnabled then return end
     local now = os.clock()
     if not freezeParams then
@@ -978,6 +1118,7 @@ local function freezeScan(myChar, myRoot)
         freezeParams.MaxParts = 160 -- was 600, then 300. Every returned part is
                                     -- walked, and the query itself measured
                                     -- 133 ms at 300 in an NDS house interior.
+        freezeFilterVersion = -1
     end
     -- Displacement-keyed cache: the box of parts around you does not change
     -- between frames while you stand in a house, so re-querying 5.5 times a
@@ -991,7 +1132,10 @@ local function freezeScan(myChar, myRoot)
         and (now - freezeCachedAt) < CONFIG.FreezeQueryRefresh then
         parts = freezeCachedParts
     else
-        freezeParams.FilterDescendantsInstances = {myChar}
+        if freezeFilterVersion ~= queryFilterVersion then
+            freezeFilterVersion = queryFilterVersion
+            freezeParams.FilterDescendantsInstances = queryFilterChars
+        end
         freezeParams.MaxParts = 160
         local tQuery = os.clock()
         local ok, fresh = pcall(function()
@@ -1050,7 +1194,13 @@ local function freezeScan(myChar, myRoot)
                 end
             end
             if nearPlayer then
-                if tryPinPart(part, now, charSet) then
+                -- speed gate: a stationary or slow prop cannot reach anyone,
+                -- and pinning it was the bulk of this walk in a calm map
+                local pvMag = part.AssemblyLinearVelocity.Magnitude
+                if pvMag < CONFIG.LooseArmSpeed then
+                    pvMag = pvMag + part.AssemblyAngularVelocity.Magnitude * CONFIG.AngularRadiusFactor
+                end
+                if pvMag >= CONFIG.LooseArmSpeed and tryPinPart(part, now, charSet) then
                     frozenCount = frozenCountNum
                     pinnedNow = pinnedNow + 1
                 end
@@ -1102,18 +1252,24 @@ local function refreshPlayerRoots()
     if (now - lastRootsRefresh) < 0.5 then return end
     lastRootsRefresh = now
     local list = {}
+    local chars = {}
     for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= player and p.Character then
-            local r = p.Character:FindFirstChild("HumanoidRootPart")
-            if r then table.insert(list, {player = p, root = r}) end
+        if p.Character then
+            table.insert(chars, p.Character)
+            if p ~= player then
+                local r = p.Character:FindFirstChild("HumanoidRootPart")
+                if r then table.insert(list, {player = p, root = r}) end
+            end
         end
     end
     cachedPlayerRoots = list
+    queryFilterChars = chars
+    queryFilterVersion = queryFilterVersion + 1
 end
 
-local ARMED_INTERVAL = 0.066 -- arming lasts ArmedDuration (1.2 s), so 66 ms of
-                            -- lag on the trigger costs nothing; this ran every
-                            -- frame and re-read every nearby root's CFrame
+local ARMED_INTERVAL = 0.1 -- arming lasts ArmedDuration (1.2 s), so 100 ms of
+                          -- lag on the trigger costs nothing; this ran every
+                          -- frame and re-read every nearby root's CFrame
 local lastArmedAt = 0
 
 local function updateArmed(myRoot)
@@ -1232,10 +1388,11 @@ local function onHeartbeat()
             sweepGhostPlayers()
             mark("ghostSweep", t)
         end
-        -- bounded apply: 60 property pairs a frame is invisible, 2500 in one
-        -- frame is the 190 ms hitch the user was feeling on every respawn wave
+        -- bounded apply: 60 property pairs a frame measured 55.6 ms on this
+        -- laptop (each CanCollide/CanTouch write rebuilds the part's collision),
+        -- so the per-frame budget is 12
         local td = os.clock()
-        drainGhostQueue(60)
+        drainGhostQueue(12)
         mark("ghostDrain", td)
     end
 
@@ -1280,7 +1437,7 @@ local function onHeartbeat()
         end
     end
 
-    if CONFIG.GhostPlayers and (os.clock() - lastCloseGhost) >= 0.1 then
+    if CONFIG.GhostPlayers and (os.clock() - lastCloseGhost) >= 0.2 then
         lastCloseGhost = os.clock()
         local tc = os.clock()
         reassertCloseGhosts(root.Position)
@@ -1294,7 +1451,11 @@ local function onHeartbeat()
         local nowSim = os.clock()
         if (nowSim - lastSimClaim) >= 0.5 then
             lastSimClaim = nowSim
-            applySimClaim(root)
+            if stormActive then
+                applySimRadius(CONFIG.StormSimRadius)
+            else
+                applySimClaim(root)
+            end
         end
     end
     local ta = os.clock()
@@ -1305,7 +1466,9 @@ local function onHeartbeat()
         -- in a debris storm the box returns hundreds of parts and that cadence
         -- becomes the frame cost. Backed off one step per size tier.
         local looseInterval = CONFIG.LooseScanInterval
-        if looseScanParts > 72 then
+        if stormActive then
+            looseInterval = CONFIG.StormLooseInterval
+        elseif looseScanParts > 72 then
             looseInterval = 0.06
         elseif looseScanParts > 40 then
             looseInterval = 0.045
@@ -1318,17 +1481,27 @@ local function onHeartbeat()
         end
     end
     if CONFIG.FreezeEnabled then
-        if (os.clock() - lastFreezeScan) >= CONFIG.FreezeScanInterval then
-            lastFreezeScan = os.clock()
-            local tf = os.clock()
-            freezeScan(myChar, root)
-            mark("freeze", tf)
-        end
-        if (os.clock() - lastHoldAt) >= 0.1 then
-            lastHoldAt = os.clock()
-            local th = os.clock()
-            holdFrozenParts(root)
-            mark("hold", th)
+        if stormActive then
+            -- shed pins left over from before the storm, bounded so the
+            -- restore itself does not become the hitch
+            if frozenCountNum > 0 then
+                local tr = os.clock()
+                releaseFrozenBatch(40)
+                mark("hold", tr)
+            end
+        else
+            if (os.clock() - lastFreezeScan) >= CONFIG.FreezeScanInterval then
+                lastFreezeScan = os.clock()
+                local tf = os.clock()
+                freezeScan(myChar, root)
+                mark("freeze", tf)
+            end
+            if (os.clock() - lastHoldAt) >= 0.1 then
+                lastHoldAt = os.clock()
+                local th = os.clock()
+                holdFrozenParts(root)
+                mark("hold", th)
+            end
         end
     end
     local armed = os.clock() <= armedUntil
@@ -1675,6 +1848,7 @@ local API = {
         if not CONFIG.Enabled then
             releaseSimClaim()
             restoreGhosted()
+            resetGhostSweep()
             restoreLooseGhosted()
             resetGhostQueue()
         elseif CONFIG.GhostPlayers then
@@ -1691,6 +1865,7 @@ local API = {
             drainGhostQueueFully() -- user is waiting on the result, this is a click
         else
             restoreGhosted()
+            resetGhostSweep()
             resetGhostQueue()
         end
         print("[AntiFling] player ghost " .. (CONFIG.GhostPlayers and "ON" or "OFF"))
@@ -1698,12 +1873,13 @@ local API = {
     end,
     stats = function()
         return string.format(
-            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s tpSeen=%d shieldHidden=%d",
+            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s tpSeen=%d shieldHidden=%d storm=%s stormParts=%d",
             tostring(CONFIG.Enabled), stats.blocks, stats.lastBlockKind,
             tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil),
             tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount(),
             looseMaxSpeed, looseScanParts, stats.freezes, stats.bodySkips, stats.bodyUnstuck,
-            stats.ghostReassert, stats.lastReject, stats.tpSeen, stats.shieldHidden)
+            stats.ghostReassert, stats.lastReject, stats.tpSeen, stats.shieldHidden,
+            tostring(stormActive), stormUnanchored)
     end,
     -- internal state, for catching a live fling that went through. The stats
     -- string only says what happened; this says which window was standing open
@@ -1726,12 +1902,12 @@ local API = {
     perf = function()
         local s = string.format(
             "ghostSweep=%.1f ghostDrain=%.1f release=%.1f closeGhost=%.1f armed=%.1f "
-                .. "loose=%.1f (q%.1f w%.1f n%d) freeze=%.1f (q%.1f w%.1f n%d) hold=%.1f",
+                .. "loose=%.1f (q%.1f w%.1f n%d) freeze=%.1f (q%.1f w%.1f n%d) hold=%.1f storm=%s parts=%d",
             perf.ghostSweep * 1000, perf.ghostDrain * 1000, perf.release * 1000,
             perf.closeGhost * 1000, perf.armed * 1000,
             perf.loose * 1000, perf.looseQuery * 1000, perf.looseWalk * 1000, looseScanParts,
             perf.freeze * 1000, perf.freezeQuery * 1000, perf.freezeWalk * 1000, freezeBoxParts,
-            perf.hold * 1000)
+            perf.hold * 1000, tostring(stormActive), stormUnanchored)
         for k in pairs(perf) do perf[k] = 0 end
         return s
     end,
