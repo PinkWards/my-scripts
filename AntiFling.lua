@@ -1162,13 +1162,18 @@ local function updateArmed(myRoot)
                     elseif dist < CONFIG.ContactRadius + 4 then
                         -- only worth walking limbs when they can plausibly
                         -- reach you: GetChildren allocated a table per player
-                        -- per frame for everyone in the server
-                        for _, part in ipairs(other.Character:GetChildren()) do
-                            if part:IsA("BasePart") and part ~= oRoot and part.Parent then
-                                if (part.Position - myPos).Magnitude < CONFIG.ContactRadius + 4 then
-                                    if surfaceSpeed(part) > CONFIG.ForeignLimbSpeedThreshold then
-                                        armedUntil = math.max(armedUntil, os.clock() + CONFIG.ArmedDuration)
-                                        break
+                        -- per frame for everyone in the server. Re-check the
+                        -- live character: the 2 Hz root cache can outlive a
+                        -- death/respawn, leaving other.Character nil here.
+                        local otherChar = other.Character
+                        if otherChar and oRoot:IsDescendantOf(otherChar) then
+                            for _, part in ipairs(otherChar:GetChildren()) do
+                                if part:IsA("BasePart") and part ~= oRoot and part.Parent then
+                                    if (part.Position - myPos).Magnitude < CONFIG.ContactRadius + 4 then
+                                        if surfaceSpeed(part) > CONFIG.ForeignLimbSpeedThreshold then
+                                            armedUntil = math.max(armedUntil, os.clock() + CONFIG.ArmedDuration)
+                                            break
+                                        end
                                     end
                                 end
                             end
