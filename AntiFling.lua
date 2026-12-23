@@ -13,10 +13,13 @@
 -- so landings, jumps, turns, and trips keep moving normally.
 -- Your root is network-owned by you, so the rollback is what the server sees.
 -- Storm mode: when a disaster unanchors the map, the ownership claim and the
--- wide freeze scan stand down automatically so FPS does not collapse. Fast
--- parts (Super Ring Parts drives every unanchored part at ~1000 studs/s)
--- suspend that stand-down: the loose scan stays at 0.03 s, widens to a
--- 112x80x112 ghost box, and freeze-pin plus the full ownership claim stay on.
+-- wide freeze scan stand down automatically so FPS does not collapse. The
+-- small StormSimRadius claim stays in force even while slow hazards are being
+-- stopped or pinned, and the incoming scan uses the small calm box on a slower
+-- cadence. Fast parts (Super Ring Parts drives every unanchored part at ~1000
+-- studs/s horizontally/driven) suspend that stand-down: the loose scan stays
+-- at 0.03 s, widens to a 112x80x112 ghost box, and freeze-pin plus the full
+-- ownership claim stay on. Plain vertical free-fall debris is not an attack.
 -- Follower / incoming-part stop guard (tpua-style scripts, any disaster:
 -- Avalanche snow chunks, Volcano lava blocks, Acid Rain droplets): NO
 -- character teleports and NO noclip on stopped parts. Every unanchored part
@@ -24,16 +27,20 @@
 -- goal aimed at you, close and moving, or moving toward you is zeroed and
 -- stripped of driving movers. Only a freshly spawned unanchored HAZARD
 -- (snow/lava/acid/tpua block, never a map/world piece) is ever anchored solid
--- in place, and only while it is near YOU; hazard pins are released back to
--- gravity once you move away and are never placed near another player.
+-- in place, and only while it is near YOU; every hazard pin has a hard
+-- FreezeMaxHold deadline that is never extended, then drops to gravity and
+-- can be re-pinned after the release cooldown. Nothing inside the map
+-- containers (Island, Structure, Tower, WeatherMachine, WaterLevel,
+-- WeatherDome, Spawns, NPCs, ContentModel) is ever hazard-tagged, pinned,
+-- pushed or frozen, and hazards are never pinned near another player.
 -- Map slabs, houses, map debris, big assemblies and world geometry are NEVER
 -- anchored, pushed or frozen: map parts stopped from driving at you get their
 -- velocity zeroed and movers neutralised, then keep falling under gravity, so
 -- the map can never hang in the air. Other players are never frozen either:
 -- the freeze/stop scans target only your root. Ownership is claimed the Super
 -- Ring way around YOUR root (SimulationRadius=StopClaimRadius +
--- ReplicationFocus=root, reasserted while the guard is hot); it never uses
--- workspace focus.
+-- ReplicationFocus=root, reasserted while the guard is hot; StormSimRadius in
+-- a storm); it never uses workspace focus.
 --
 -- Toggle: F9. Manual test: getgenv().AntiFling.selfTest()
 -- Stats: getgenv().AntiFling.stats()
@@ -108,8 +115,11 @@ local CONFIG = {
                                   -- Only spawned hazards near YOUR root are
                                   -- ever pinned; map parts and other players
                                   -- are out of scope.
-    FreezeMaxHold = 3,            -- seconds a spawned hazard's far-release check runs;
-                                  -- near YOU it is held, away from you it drops
+    FreezeMaxHold = 3,            -- HARD max seconds any pin stays anchored:
+                                  -- never extended, then it always drops to
+                                  -- gravity and can be pinned again after the
+                                  -- release cooldown. This is the guarantee
+                                  -- that no pin can ever hang a part forever.
     FreezeReleaseCooldown = 1.0,  -- seconds a released pin is left to physics
                                   -- before it can be pinned again (unless a fast attack)
     FreezeScanInterval = 0.18,    -- seconds between wide freeze scans (was 0.25)
@@ -123,11 +133,11 @@ local CONFIG = {
                                   -- GetConnectedParts plus three property writes;
                                   -- was 20, and 20 successful pins in one scan of
                                   -- an NDS house interior measured tens of ms
-    SimClaimRadius = 64,          -- SimulationRadius for the ownership claim.
+    SimClaimRadius = 56,          -- SimulationRadius for the ownership claim.
                                   -- Every unanchored assembly inside this sphere
                                   -- is simulated on THIS CPU, so it is also a
-                                  -- physics bill: 64 covers the 48-stud freeze
-                                  -- radius plus margin (was 120, twice the area)
+                                  -- physics bill: 56 covers the 48-stud freeze
+                                  -- radius with margin (was 120, twice the area)
     FreezeMaxAssemblyParts = 12,  -- assemblies bigger than this are map machinery (carousels, rides) -- never pinned
     FreezeMaxAssemblySpan = 90,   -- assembly bounding span over which pinning is skipped
 
@@ -136,17 +146,23 @@ local CONFIG = {
     -- the frame: the ownership claim (this client simulates every unanchored
     -- assembly inside SimClaimRadius) and the wide freeze scan/pin walk (a
     -- 96x70x96 query plus a GetConnectedParts per candidate). Both stand down
-    -- automatically while the local box is full of SLOW unanchored parts.
-    -- Ghosting, velocity, teleport and player-ghost guards stay on, and a
-    -- fast attacker-driven field (Super Ring) suspends the stand-down (see
-    -- FastThreatSpeed below) so freeze-pin, the wide fast ghost scan and the
-    -- full claim stay on against it.
+    -- automatically while the local box is full of SLOW unanchored parts, and
+    -- slow hazard stops/pins never bring the wide claim back. Ghosting,
+    -- velocity, teleport and player-ghost guards stay on, and a real fast
+    -- attacker-driven field (Super Ring, horizontal/upward/spin speed, NOT
+    -- vertical free-fall) suspends the stand-down (see FastThreatSpeed below)
+    -- so freeze-pin, the wide fast ghost scan and the full claim stay on.
     StormMode = true,
     StormEnterParts = 24,         -- unanchored parts in the loose box that arm storm mode
     StormExitParts = 10,          -- ...and the count it must stay under to leave
     StormExitDelay = 3,           -- seconds under StormExitParts before leaving
-    StormSimRadius = 24,          -- SimulationRadius in a storm: shed the debris field
-    StormLooseInterval = 0.08,    -- loose scan cadence in a storm (was 0.03)
+    StormSimRadius = 24,          -- SimulationRadius in a storm: shed the debris field.
+                                  -- Kept even while slow hazards are pinned/stopped
+                                  -- (only a real fast attack raises it)
+    StormLooseInterval = 0.12,    -- loose scan cadence in a storm (was 0.03; 0.08 still hitched with hundreds of map parts)
+    StormStopInterval = 0.16,     -- incoming stop scan cadence in a storm (was 0.06);
+                                  -- storm also uses the small calm box, not the
+                                  -- 128x96x128 active box
 
     -- Super Ring Parts guard: the exploit drives every unanchored part at
     -- ~1000 studs/s around its user (part.Velocity = dir * strength every
@@ -157,6 +173,12 @@ local CONFIG = {
     -- 0.03 s again and widens to FastGuardRange so a 1000 stud/s part cannot
     -- cross unseen between scans; freeze-pin and the 64-stud claim come back.
     FastThreatSpeed = 300,        -- part speed (studs/s) that marks an attack
+    FastThreatHorizontal = 150,   -- horizontal speed needed to count that speed as
+                                  -- an attack. Plain vertical free-fall in a
+                                  -- disaster (map debris falling from the sky
+                                  -- island) is not an attack and must NOT
+                                  -- suspend storm stand-down or it re-creates
+                                  -- the full-claim lag the storm mode removes.
     FastGuardRange = 56,          -- half-width of the wide fast-part ghost box
     FastGuardHeight = 40,         -- half-height of that box
     FastGuardMaxParts = 320,      -- query cap for the wide box
@@ -179,36 +201,43 @@ local CONFIG = {
     -- while the guard is hot, the Super Ring trick, so the server makes this
     -- client the simulator and the hazard pin replicates.
     StopIncomingGuard = true,
-    StopInterval = 0.06,          -- seconds between incoming-part scans
-    StopRange = 80,               -- half-width of the active incoming-part box
-    StopHeight = 70,              -- half-height of the active box
-    StopCalmRange = 64,           -- smaller box while nothing is attacking
-    StopCalmHeight = 45,
-    StopMaxParts = 800,           -- query cap (was 280; Volcano fields exceed it)
+    StopInterval = 0.07,          -- seconds between incoming-part scans
+    StopRange = 64,               -- half-width of the active incoming-part box
+    StopHeight = 48,              -- half-height of the active box
+    StopCalmRange = 48,           -- smaller box while nothing is attacking
+    StopCalmHeight = 32,
+    StopMaxParts = 256,           -- query cap (was 800; every returned part is walked)
     StopMinSpeed = 4,             -- min speed (studs/s) stopped near you
     StopBigMinSpeed = 2,          -- ...for big hazard parts (lava blocks, snow chunks)
     StopHorizon = 1.5,            -- seconds ahead for closest-approach prediction
     StopBigSize = 12,             -- part diagonal that counts as a hazard block
     StopAimSize = 0.5,            -- min part diagonal checked for a BodyPosition
-    StopAimRange = 56,            -- surface distance within which that check runs
+    StopAimRange = 48,            -- surface distance within which that check runs
     StopAimRadius = 18,           -- BodyPosition goal within this of you = aimed at you
     StopCloseRadius = 18,         -- surface distance where any moving unanchored part is stopped
     StopPushClear = 12,           -- small hazards inside touching range are moved to this clearance
     StopPushMaxSize = 40,         -- only spawned hazards this small are pushed clear
                                   -- (map/world parts are never moved)
-    StopMaxHazardSize = 40,       -- parts bigger than this (map slabs, houses) are never touched
+    StopMaxHazardSize = 40,       -- parts bigger than this (map slabs, houses) are never hazard-tagged.
+                                  -- Map containers (Island/Structure/Tower/WeatherMachine) are
+                                  -- rejected by ancestry no matter their size, and only
+                                  -- parts spawned after load while unanchored qualify
     StopLockHold = 1.0,           -- seconds the active stop box stays after a stop
     StopPinHold = 1.0,            -- safety expiry for any non-hazard leftover pin;
                                   -- map parts are never pinned at all
     StopPinCooldown = 1.5,        -- seconds a released non-hazard leftover is left to physics
-    StopAlertHold = 2.0,          -- seconds stop guard stays hot after a stop (separate from fast-part alert so slow snow/lava stops no longer force the 33 Hz wide loose scan and full freeze scan in a storm)
-    StopPinsPerScan = 40,         -- pin attempts per scan (zero/neutralize unbounded)
-    StopClaimRadius = 150,        -- SimulationRadius around our root while hot:
-                                  -- covers the full 80/70/80 stop box (corner ~136 studs)
-                                  -- with margin; 320 made this client simulate every
-                                  -- unanchored part in a huge sphere in a debris storm
-    StopSpawnRange = 80,          -- legacy spawn-box values (hazard candidates
-    StopSpawnHeight = 70,         -- now promoted after the 2-heartbeat check)
+    StopAlertHold = 1.5,          -- seconds stop guard stays hot after a stop (separate from fast-part alert so slow snow/lava stops no longer force the 33 Hz wide loose scan and full freeze scan in a storm)
+    StopPinsPerScan = 8,          -- pin attempts per scan (each pin re-checks the assembly)
+    StopPinRange = 56,            -- only hazards this close (surface) are pinned by the stop guard
+    StopClaimRadius = 72,         -- SimulationRadius around our root while a fast
+                                  -- attack is hot or the stop guard is hot outside
+                                  -- a storm: covers the fast ghost box. In a storm
+                                  -- the claim is always StormSimRadius unless a
+                                  -- real fast attack is live (was 150-320:
+                                  -- simulating the whole debris storm on this
+                                  -- CPU was the lag)
+    StopSpawnRange = 64,          -- legacy spawn-box values (hazard candidates
+    StopSpawnHeight = 48,         -- now promoted after the 2-heartbeat check)
 
     -- Writing Visible=false into Roblox's escape-menu clipping shield is NOT
     -- safe: the CoreScript keeps its own state, the MenuContainer stays up and
@@ -565,10 +594,11 @@ end
 -- a tornado reads dozens): while it is high and slow, the wide freeze scan,
 -- pin walk and full ownership claim stand down and the loose scan backs off.
 -- The velocity, teleport, jump and player-ghost guards never change.
--- Fast parts are the exception: Super Ring Parts drives every unanchored part
--- at ~1000 studs/s, which also fills the box past StormEnterParts. Any fast
--- sighting arms FastAlertHold seconds of full defense (wide 33 Hz ghost box,
--- freeze-pin, full SimClaimRadius) even while storm mode is active.
+-- Fast parts are the exception: a real attack (Super Ring Parts drives every
+-- unanchored part at ~1000 studs/s horizontally/driven; plain vertical
+-- free-fall debris does NOT count) arms FastAlertHold seconds of full defense
+-- (wide 33 Hz ghost box, freeze-pin, full claim radius) even while storm mode
+-- is active. Slow hazard stops/pins never bring the wide storm claim back.
 local stormActive, stormSince, stormCalmSince = false, 0, 0
 local stormUnanchored = 0
 local fastAlertUntil = 0
@@ -580,15 +610,54 @@ local stopHazard = setmetatable({}, {__mode = "k"}) -- part -> true if it spawne
                                                       -- during play (lava/snow/acid/tpua block,
                                                       -- never a map piece unanchored by a disaster)
 local stopDriven = setmetatable({}, {__mode = "k"}) -- part -> true if a mover was found on it
+local stopNeutralized = setmetatable({}, {__mode = "k"}) -- part -> last mover neutralise
 local stopCooldown = setmetatable({}, {__mode = "k"}) -- part -> time before a released
-                                                       -- non-hazard pin may be touched again
+                                                       -- pin may be touched again
+
+-- Natural Disaster Survival's map lives under a handful of named workspace
+-- containers (Island terrain/ground, Structure buildings/props, Tower,
+-- WeatherMachine, plus the water/dome environment). Nothing inside them may
+-- ever be hazard-tagged, pinned, pushed or treated as a spawned hazard: when
+-- a disaster unanchors or re-streams a ground/rock chunk it is still map
+-- geometry and must fall under gravity, never hang anchored in the air.
+local MAP_CONTAINERS = {
+    Island = true,
+    Structure = true,
+    Tower = true,
+    WeatherMachine = true,
+    WaterLevel = true,
+    WeatherDome = true,
+    Spawns = true,
+    NPCs = true,
+    ContentModel = true,
+}
+local function isMapPart(part)
+    local anc = part.Parent
+    while anc and anc ~= workspace do
+        if MAP_CONTAINERS[anc.Name] then return true end
+        anc = anc.Parent
+    end
+    return false
+end
+
+-- Single authority on "is this a genuine freshly-spawned hazard". A stale tag
+-- on map geometry is dropped on sight, so no later path can pin/push it.
+local function isHazardPart(part)
+    if stopHazard[part] ~= true then return false end
+    if isMapPart(part) then
+        stopHazard[part] = nil
+        return false
+    end
+    return true
+end
 
 local function enterStorm(now)
     stormActive, stormSince, stormCalmSince = true, now, 0
-    if CONFIG.FreezeEnabled and now >= fastAlertUntil and now >= stopHotUntil then
+    if CONFIG.FreezeEnabled and now >= fastAlertUntil then
         -- shed the debris field immediately: waiting for the 0.5 s sim tick
         -- would keep this client simulating it for another half second.
-        -- A hot fast-part alert keeps the full claim radius instead.
+        -- Slow hazard pins / a hot stop guard must NOT hold the wide claim open
+        -- through a storm: only a real fast attack keeps the full radius.
         applySimRadius(CONFIG.StormSimRadius)
     end
     if CONFIG.Verbose then
@@ -600,7 +669,7 @@ local function exitStorm()
     stormActive, stormSince, stormCalmSince = false, 0, 0
     if CONFIG.FreezeEnabled then
         local now = os.clock()
-        if now < stopHotUntil or now < fastAlertUntil or stopPinnedNum > 0 then
+        if now < fastAlertUntil then
             applySimRadius(CONFIG.StopClaimRadius)
         else
             applySimRadius(CONFIG.SimClaimRadius)
@@ -639,9 +708,13 @@ local function releaseFrozenBatch(limit)
     local done = 0
     for part, rec in pairs(frozenParts) do
         if done >= limit then break end
-        if not rec.hazard then
+        if (not rec.hazard) or isMapPart(part) then
             frozenParts[part] = nil
             frozenCountNum = math.max(0, frozenCountNum - 1)
+            if rec.hazard then
+                stopHazardPins = math.max(0, stopHazardPins - 1)
+            end
+            stopHazard[part] = nil
             if stopPinned[part] then
                 stopPinned[part] = nil
                 stopPinnedNum = math.max(0, stopPinnedNum - 1)
@@ -844,6 +917,7 @@ local function isCharDescendant(part, charSet)
 end
 
 -- hoisted property writers: closures per part per pin/stop were GC churn
+local neutralizePartMovers -- forward declaration; defined below the pin helper
 local function pinPartProps(part, cf)
     part.Anchored = true
     part.AssemblyLinearVelocity = Vector3.zero
@@ -880,7 +954,8 @@ end
 -- hazard (no map slab welded to a hazard), and nothing is pinned near another
 -- player (we never freeze other players' surroundings).
 local function tryPinPart(part, now, charSet, force)
-    if stopHazard[part] ~= true then return false end
+    if not isHazardPart(part) then return false end
+    if isMapPart(part) then return false end
     if not CONFIG.FreezeEnabled or not part.Parent or part.Anchored then return false end
     if frozenParts[part] or ghosted[part] then return false end
     if frozenCountNum >= CONFIG.FreezeMaxParts then return false end
@@ -925,7 +1000,7 @@ local function tryPinPart(part, now, charSet, force)
             -- never pin an assembly welded/joined to a player character or to
             -- map/world geometry: anchoring it could freeze a rig or float a
             -- map part
-            if isCharDescendant(cp, charSet) or stopHazard[cp] ~= true then
+            if isCharDescendant(cp, charSet) or not isHazardPart(cp) or isMapPart(cp) then
                 machinerySkip[part] = now + 2
                 if par then machinerySkip[par] = now + 2 end
                 return false
@@ -950,13 +1025,16 @@ local function tryPinPart(part, now, charSet, force)
 
     local pinned = 0
     for _, cp in ipairs(toPin) do
-        if cp.Parent and not frozenParts[cp] and not ghosted[cp] and not isCharDescendant(cp, charSet) then
+        if cp.Parent and not frozenParts[cp] and not ghosted[cp] and not isCharDescendant(cp, charSet)
+            and not isMapPart(cp) then
             local origCF = cp.CFrame
             frozenParts[cp] = {
                 cf = origCF, at = now, origAnchored = cp.Anchored,
                 parent = cp.Parent,
                 hazard = true,
-                expires = math.huge,
+                -- HARD deadline: every pin drops back to gravity when this
+                -- passes. Nothing extends it: no pin can hang in the air forever.
+                expires = now + CONFIG.FreezeMaxHold,
             }
             frozenCountNum = frozenCountNum + 1
             stopHazardPins = stopHazardPins + 1
@@ -965,6 +1043,11 @@ local function tryPinPart(part, now, charSet, force)
                 stopPinnedNum = stopPinnedNum + 1
             end
             pinned = pinned + 1
+            -- kill driving movers too, so the hazard cannot resume its attack
+            -- the moment the bounded hold releases it to gravity
+            if not (stopNeutralized[cp] and (now - stopNeutralized[cp]) < 0.25) then
+                neutralizePartMovers(cp, now)
+            end
             pcall(pinPartProps, cp, origCF)
             -- a pinned part is a solid frozen obstacle: restore its original
             -- collision if the loose guard had ghosted it (no noclip through
@@ -997,15 +1080,16 @@ end
 -- on them so the map can never hang in the air. Only freshly spawned
 -- unanchored HAZARDS (snow/lava/acid/tpua blocks, never map parts) are
 -- freeze-pinned solid, and only while near YOU and not near another player;
--- stray hazard pins are released when you move away or someone else walks up.
+-- every pin drops back to gravity when its hard FreezeMaxHold deadline passes
+-- (never extended) or when someone else walks up.
 -- Big parts, big assemblies and player rigs are skipped. Ownership is claimed
 -- around OUR root (ReplicationFocus=root, SimulationRadius=StopClaimRadius,
--- reasserted every 0.1 s while hot); never workspace focus.
+-- reasserted while hot and StormSimRadius during a quiet storm); never
+-- workspace focus.
 local stopParams, stopParamsChar, stopFilterVersion = nil, nil, -1
 local lastStopScan = 0
 local stopRecent = setmetatable({}, {__mode = "k"}) -- part -> last time stopped
 local stopLastPos = setmetatable({}, {__mode = "k"}) -- part -> {x,y,z,at} displacement speed
-local stopNeutralized = setmetatable({}, {__mode = "k"}) -- part -> last mover neutralise
 local stopLockUntil = 0   -- active stop box window after a stop
 
 -- New unanchored parts spawned during play (volcano/lava blocks, avalanche
@@ -1023,6 +1107,7 @@ local function queueNewStopPart(inst)
     if not CONFIG.Enabled or not CONFIG.StopIncomingGuard then return end
     if not inst:IsA("BasePart") or inst.Anchored then return end
     if inst.Size.Magnitude > CONFIG.StopMaxHazardSize then return end
+    if isMapPart(inst) then return end
     if underHumanoid(inst) then return end
     if #stopCandidateBatch < 2000 then
         stopCandidateBatch[#stopCandidateBatch + 1] = inst
@@ -1036,8 +1121,13 @@ local function promoteStopCandidates()
     for _, part in ipairs(ready) do
         if part.Parent and not part.Anchored
             and part.Size.Magnitude <= CONFIG.StopMaxHazardSize
+            and not isMapPart(part)
             and not underHumanoid(part) then
             stopHazard[part] = true
+        else
+            -- never leave a map tag behind if a part was streamed into a map
+            -- container / anchored / destroyed between the two heartbeats
+            stopHazard[part] = nil
         end
     end
 end
@@ -1047,7 +1137,7 @@ end
 -- movers return false, so a stopped map part is not treated as driven forever.
 -- Map parts are never anchored by this guard; a mover is zeroed and gravity
 -- keeps acting on the part.
-local function neutralizePartMovers(part, now)
+neutralizePartMovers = function(part, now)
     local last = stopNeutralized[part]
     if last and (now - last) < 0.25 and not stopDriven[part] then return false end
     stopNeutralized[part] = now
@@ -1159,7 +1249,7 @@ end
 -- map cannot float. Returns true when this call actually pinned a hazard.
 local function stopUnanchoredPart(part, now, charSet, myRoot, myPos, doPin)
     myPos = myPos or myRoot.Position
-    local hazard = stopHazard[part] == true
+    local hazard = isHazardPart(part)
     if not frozenParts[part] then
         if hazard then pushPartClear(part, myPos) end
         pcall(zeroPartMotion, part)
@@ -1167,9 +1257,15 @@ local function stopUnanchoredPart(part, now, charSet, myRoot, myPos, doPin)
     end
     stopHotUntil = math.max(stopHotUntil, now + CONFIG.StopAlertHold)
     stopLockUntil = math.max(stopLockUntil, now + CONFIG.StopLockHold)
-    if (now - lastSimClaim) >= 0.08 then
+    -- Storm lag: during a debris storm never re-assert the wide stop claim for
+    -- slow hazards/stops; keep the small storm claim and re-assert it slower.
+    -- Only a real fast attack (Super Ring) earns the wide claim.
+    local stormQuiet = stormActive and now >= fastAlertUntil
+    local claimRadius = stormQuiet and CONFIG.StormSimRadius or CONFIG.StopClaimRadius
+    local claimEvery = stormQuiet and 0.25 or 0.08
+    if (now - lastSimClaim) >= claimEvery then
         -- Super Ring-style claim around OUR root (never workspace focus)
-        applySimClaim(myRoot, CONFIG.StopClaimRadius)
+        applySimClaim(myRoot, claimRadius)
         lastSimClaim = now
     end
     local pinnedNow = false
@@ -1192,7 +1288,10 @@ end
 local function scanStopIncoming(myChar, myRoot)
     if not CONFIG.StopIncomingGuard or not CONFIG.Enabled then return end
     local now = os.clock()
-    if (now - lastStopScan) < CONFIG.StopInterval then return end
+    local fastNow = now < fastAlertUntil
+    local stormQuiet = stormActive and not fastNow
+    local interval = stormQuiet and CONFIG.StormStopInterval or CONFIG.StopInterval
+    if (now - lastStopScan) < interval then return end
     lastStopScan = now
     if not myRoot.Parent then return end
     if stopParamsChar ~= myChar then
@@ -1206,7 +1305,11 @@ local function scanStopIncoming(myChar, myRoot)
         stopFilterVersion = queryFilterVersion
         stopParams.FilterDescendantsInstances = queryFilterChars
     end
-    local activeBox = stormActive or now < stopHotUntil or now < fastAlertUntil or now < stopLockUntil
+    -- In a quiet storm the wide stop box never opens: stops stay in the small
+    -- calm box at StormStopInterval even while stopHotUntil is live (hazards
+    -- kept extending it before, so the giant box ran back-to-back through the
+    -- whole disaster). A real fast attack still opens the wide box at full rate.
+    local activeBox = fastNow or (not stormActive and (now < stopHotUntil or now < stopLockUntil))
     local range = activeBox and CONFIG.StopRange or CONFIG.StopCalmRange
     local stHeight = activeBox and CONFIG.StopHeight or CONFIG.StopCalmHeight
     local tQ = os.clock()
@@ -1280,7 +1383,7 @@ local function scanStopIncoming(myChar, myRoot)
                 local rvx, rvy, rvz = vx - myVelX, vy - myVelY, vz - myVelZ
                 local rv2 = rvx * rvx + rvy * rvy + rvz * rvz
                 local moving = sp >= minSp
-                local hazard = stopHazard[part] == true
+                local hazard = isHazardPart(part)
                 -- trajectory collision prediction (used for spawned hazards
                 -- and as a cue to inspect a map part for driving movers; a
                 -- natural falling map part by itself is never stopped)
@@ -1370,8 +1473,9 @@ local function scanStopIncoming(myChar, myRoot)
                 local allowStop = hazard or moverAim
                 if not cooling and allowStop
                     and (trajAim or moverAim or closeMoving or approaching or touching) then
-                    local didPin = stopUnanchoredPart(part, now, charSet, myRoot, myPos,
-                        hazard and pins < CONFIG.StopPinsPerScan)
+                    local doPin = hazard and pins < CONFIG.StopPinsPerScan
+                        and surface <= CONFIG.StopPinRange
+                    local didPin = stopUnanchoredPart(part, now, charSet, myRoot, myPos, doPin)
                     if didPin then pins = pins + 1 end
                     stoppedNow = stoppedNow + 1
                 end
@@ -1385,11 +1489,25 @@ local function scanStopIncoming(myChar, myRoot)
         -- snowball field does not hold the expensive 33 Hz fast loose scan on
         stats.stopAlerts = stats.stopAlerts + 1
         if CONFIG.Verbose then
+            local claimShown = (stormActive and now >= fastAlertUntil)
+                and CONFIG.StormSimRadius or CONFIG.StopClaimRadius
             print(string.format("[AntiFling] stop guard ON (%d stopped, %d held, claim %d)",
-                stoppedNow, heldNow, CONFIG.StopClaimRadius))
+                stoppedNow, heldNow, claimShown))
         end
     end
     mark("stopWalk", tW)
+end
+
+-- Velocity pattern of a real fast attack (driven parts, a Super Ring) versus a
+-- plain gravity free-fall. A disaster drops map debris straight down for
+-- seconds and that reaches FastThreatSpeed too; if vertical free-fall counted
+-- as an attack it kept the fast guard (wide 33 Hz box, 64+ stud claim) hot
+-- through the whole storm and re-created the exact lag storm mode removes.
+-- Attack speed is horizontal or upward drive, or fast spin.
+local function isFastAttackVector(v)
+    local fh = CONFIG.FastThreatHorizontal
+    return v.Y >= CONFIG.FastThreatSpeed
+        or (v.X * v.X + v.Z * v.Z) >= fh * fh
 end
 
 local function scanLooseParts(myChar, myRoot)
@@ -1503,7 +1621,8 @@ local function scanLooseParts(myChar, myRoot)
         if p.Parent and not p.Anchored and not ghosted[p] then
             unanchoredInBox = unanchoredInBox + 1
             local pv = p.AssemblyLinearVelocity
-            if pv:Dot(pv) >= CONFIG.FastThreatSpeed * CONFIG.FastThreatSpeed then
+            if pv:Dot(pv) >= CONFIG.FastThreatSpeed * CONFIG.FastThreatSpeed
+                and isFastAttackVector(pv) then
                 fastInBox = fastInBox + 1
             end
         end
@@ -1540,10 +1659,10 @@ local function scanLooseParts(myChar, myRoot)
 
     local myPos = myRoot.Position
     local charSet = buildCharSet()
-    -- pin budget: unlimited in normal air (existing fast path), bounded while
-    -- storm's decayed claim is being held off by a fast attack so one wide
-    -- scan cannot call GetConnectedParts on two hundred parts
-    local pinBudget = (stormActive or now < fastAlertUntil) and CONFIG.FreezePinsPerScan or math.huge
+    -- pin budget: always bounded per scan now (hazards only). Even a debris
+    -- field of spawned hazards cannot call GetConnectedParts on hundreds of
+    -- parts in one frame; 4 per scan at 33 Hz / storm cadence is plenty.
+    local pinBudget = CONFIG.FreezePinsPerScan
     local pinsPinned = 0
     for _, part in ipairs(looseParts) do
         -- anchored parts cannot be flung: no physics, no assembly to drag you.
@@ -1585,7 +1704,7 @@ local function scanLooseParts(myChar, myRoot)
                 -- teleport, not physical travel: resync with no reading
                 -- (network-owned parts rubber-band like this routinely)
                 if deltaPos.Magnitude <= 120 then
-                    linDispVel = deltaPos / dt
+                    dispLinVel = deltaPos / dt
                     -- rotation delta without the old pcall+ToAxisAngle dance.
                     -- That path allocated a closure, a pcall frame and three
                     -- CFrame products for EVERY part on EVERY scan -- at 33
@@ -1603,8 +1722,8 @@ local function scanLooseParts(myChar, myRoot)
                         local am = ax.Magnitude
                         if am > 1e-4 then ax = ax / am else ax = Vector3.zero end
                     end
-                    local dispAtVictim = (linDispVel + ax:Cross(offset) * angRate).Magnitude
-                    local dispSpin = linDispVel.Magnitude + angRate * lever
+                    local dispAtVictim = (dispLinVel + ax:Cross(offset) * angRate).Magnitude
+                    local dispSpin = dispLinVel.Magnitude + angRate * lever
                     dispSpeed = math.min(math.max(dispAtVictim, dispSpin), 4000)
                 end
             end
@@ -1625,10 +1744,20 @@ local function scanLooseParts(myChar, myRoot)
             end
             local speed = math.max(contactSpeed, propSpinSpeed, dispSpeed)
             if speed > looseMaxSpeed then looseMaxSpeed = speed end
-            if speed >= CONFIG.FastThreatSpeed and now >= fastAlertUntil then
+            -- only horizontal/upward driven speed, spin or displacement counts
+            -- as a fast ATTACK; straight vertical debris fall does not suspend
+            -- storm stand-down
+            local fastAttack = false
+            if speed >= CONFIG.FastThreatSpeed then
+                fastAttack = isFastAttackVector(linVel)
+                    or (angVel.Magnitude * lever) >= CONFIG.FastThreatSpeed
+                    or (dispLinVel.Magnitude >= CONFIG.FastThreatHorizontal
+                        and isFastAttackVector(dispLinVel))
+            end
+            if fastAttack and now >= fastAlertUntil then
                 fastAlertUntil = now + CONFIG.FastAlertHold
                 stats.fastAlerts = stats.fastAlerts + 1
-            elseif speed >= CONFIG.FastThreatSpeed then
+            elseif fastAttack then
                 fastAlertUntil = math.max(fastAlertUntil, now + CONFIG.FastAlertHold)
             end
             local surfaceDist = offset.Magnitude - part.Size.Magnitude * 0.5
@@ -1676,33 +1805,35 @@ local function scanLooseParts(myChar, myRoot)
 
             -- freeze-pin fast path: only freshly spawned HAZARDS near YOU may
             -- be pinned (snow/lava/acid/tpua blocks). Map/world debris is never
-            -- anchored; loose ghosting above already removes fast map contacts.
-            -- Storm's stand-down only blocks map pins (none exist); hazards
-            -- still pin, bounded per scan.
-            if CONFIG.FreezeEnabled and stopHazard[part] == true
+            -- anchored; isHazardPart clears any stale tag on map containers.
+            -- Storm still pins genuine hazards (bounded per scan, hard expiry).
+            if CONFIG.FreezeEnabled and isHazardPart(part)
                 and not part.Anchored and not frozenParts[part] then
-                if offset.Magnitude < CONFIG.FreezeRadius then
-                    -- only pin something actually moving: a stationary prop
-                    -- cannot reach you, and pinning every unanchored part in
-                    -- the box was 27 pins in 12 s of a calm map
-                    if speed >= CONFIG.LooseArmSpeed then
-                        if pinsPinned < pinBudget then
-                            if tryPinPart(part, now, charSet) then pinsPinned = pinsPinned + 1 end
-                        end
-                    end
-                elseif speed > 300 then
-                    local pv = dispLinVel.Magnitude > linVel.Magnitude and dispLinVel or linVel
-                    local pvH = Vector3.new(pv.X, 0, pv.Z)
-                    if pvH.Magnitude > 300 then
-                        local toMe = Vector3.new(myPos.X - part.Position.X, 0, myPos.Z - part.Position.Z)
-                        local tCA = math.clamp(toMe:Dot(pvH) / pvH:Dot(pvH), 0, 0.5)
-                        local closest = part.Position + pv * tCA
-                        local missH = (Vector3.new(closest.X, 0, closest.Z) - Vector3.new(myPos.X, 0, myPos.Z)).Magnitude
-                        local missV = math.abs(closest.Y - myPos.Y)
-                        if missH < part.Size.Magnitude * 0.5 + 8
-                            and missV < part.Size.Magnitude * 0.5 + 12 then
+                local coolUntil = stopCooldown[part]
+                local cooling = coolUntil and now < coolUntil and now >= fastAlertUntil
+                if not cooling then
+                    if offset.Magnitude < CONFIG.FreezeRadius then
+                        -- strong freeze: any moving spawned hazard inside the
+                        -- freeze radius is pinned solid (down to StopMinSpeed)
+                        if speed >= CONFIG.StopMinSpeed then
                             if pinsPinned < pinBudget then
                                 if tryPinPart(part, now, charSet) then pinsPinned = pinsPinned + 1 end
+                            end
+                        end
+                    elseif speed > CONFIG.FastThreatSpeed then
+                        local pv = dispLinVel.Magnitude > linVel.Magnitude and dispLinVel or linVel
+                        local pvH = Vector3.new(pv.X, 0, pv.Z)
+                        if pvH.Magnitude > CONFIG.FastThreatSpeed then
+                            local toMe = Vector3.new(myPos.X - part.Position.X, 0, myPos.Z - part.Position.Z)
+                            local tCA = math.clamp(toMe:Dot(pvH) / pvH:Dot(pvH), 0, 0.5)
+                            local closest = part.Position + pv * tCA
+                            local missH = (Vector3.new(closest.X, 0, closest.Z) - Vector3.new(myPos.X, 0, myPos.Z)).Magnitude
+                            local missV = math.abs(closest.Y - myPos.Y)
+                            if missH < part.Size.Magnitude * 0.5 + 8
+                                and missV < part.Size.Magnitude * 0.5 + 12 then
+                                if pinsPinned < pinBudget then
+                                    if tryPinPart(part, now, charSet) then pinsPinned = pinsPinned + 1 end
+                                end
                             end
                         end
                     end
@@ -1720,8 +1851,9 @@ end
 -- rigs are NEVER pinned, and other players are not touched or held around:
 -- hazards near another player are skipped by tryPinPart and any hazard pin
 -- someone walks up to is released, so nobody else gets frozen/stuck.
--- Release: far from YOU past FreezeMaxHold, near another player, or
--- toggle-off/shutdown. Local-only: only a part's network owner replicates.
+-- Release: hard FreezeMaxHold deadline (never extended), map ancestry, near
+-- another player, or toggle-off/shutdown. Local-only: only a part's network
+-- owner replicates.
 local freezeParams = nil
 -- displacement-keyed result cache: the wide box is the most expensive query in
 -- this script, and the room around you changes far more slowly than the scan
@@ -1733,11 +1865,9 @@ local function holdFrozenParts(myRoot)
     if frozenCountNum <= 0 and not next(frozenParts) then return end
     local now = os.clock()
     if stormActive and now >= fastAlertUntil and stopHazardPins == 0 then return end
-    -- ONLY your root keeps a frozen hazard alive. Moving away from it
-    -- releases it to gravity; another player standing near it never holds it
-    -- pinned forever (and we never pinned near them in the first place).
-    local roots = {}
-    if myRoot then table.insert(roots, myRoot.Position) end
+    -- Every pin has a HARD deadline (rec.expires = firstAt + FreezeMaxHold).
+    -- Nothing extends it: a held hazard is re-pinned only after it drops and
+    -- its release cooldown ends, and no map/world part can ever be held.
     local expired = {}
     for part, rec in pairs(frozenParts) do
         local pp = part.Parent
@@ -1753,6 +1883,12 @@ local function holdFrozenParts(myRoot)
                 if underHumanoid(part) then
                     badParent = true
                 end
+            end
+            if not badParent and isMapPart(part) then
+                -- never keep any map/ground geometry anchored, even if a stale
+                -- tag somehow reached the registry
+                stopHazard[part] = nil
+                badParent = true
             end
             if not badParent and rec.hazard
                 and nearOtherPlayer(part.Position, part.Size.Magnitude * 0.5 + 12) then
@@ -1770,43 +1906,11 @@ local function holdFrozenParts(myRoot)
                 -- part we already hold: a single Anchored read answers that, with
                 -- no allocation.
                 local drifted = not part.Anchored
-                local expiredHold
-                if rec.hazard then
-                    -- spawned hazards: old near-player hold, still bounded by
-                    -- FreezeMaxHold between far-release checks
-                    expiredHold = (now - rec.at) > CONFIG.FreezeMaxHold - 0.05
-                else
-                    -- map/world pins: hard deadline, never extended. This is
-                    -- what keeps the map from floating.
-                    expiredHold = now >= rec.expires
-                end
-                if expiredHold then
-                    if rec.hazard then
-                        local keepRadius = stopPinned[part] and (CONFIG.StopRange + 20)
-                            or (CONFIG.FreezeRadius + 12)
-                        local far = true
-                        if #roots > 0 then
-                            for _, rp in ipairs(roots) do
-                                if (part.Position - rp).Magnitude < keepRadius then
-                                    far = false
-                                    break
-                                end
-                            end
-                        end
-                        if far then
-                            pcall(function() part.Anchored = rec.origAnchored end)
-                            table.insert(expired, part)
-                        else
-                            rec.at = now -- still pinned near someone: extend the hold
-                            if drifted then
-                                pcall(pinPartProps, part, rec.cf)
-                            end
-                        end
-                    else
-                        -- release to gravity; never keep a map piece airborne
-                        pcall(function() part.Anchored = rec.origAnchored end)
-                        table.insert(expired, part)
-                    end
+                local expires = rec.expires or ((rec.at or now) + CONFIG.FreezeMaxHold)
+                if now >= expires then
+                    -- hard deadline reached: always drop back to gravity
+                    pcall(function() part.Anchored = rec.origAnchored end)
+                    table.insert(expired, part)
                 elseif drifted then
                     pcall(pinPartProps, part, rec.cf)
                 end
@@ -1815,18 +1919,19 @@ local function holdFrozenParts(myRoot)
     end
     for _, part in ipairs(expired) do
         local rec = frozenParts[part]
+        local wasStopPinned = stopPinned[part] ~= nil
         frozenParts[part] = nil
         if rec and rec.hazard then
             stopHazardPins = math.max(0, stopHazardPins - 1)
         end
-        if stopPinned[part] then
+        if wasStopPinned then
             stopPinned[part] = nil
             stopPinnedNum = math.max(0, stopPinnedNum - 1)
-            if rec and not rec.hazard and not stopDriven[part] then
-                stopCooldown[part] = now + CONFIG.StopPinCooldown
-            end
-        elseif rec and not rec.hazard then
-            stopCooldown[part] = now + CONFIG.FreezeReleaseCooldown
+        end
+        if rec then
+            local cooldown = (wasStopPinned or stopDriven[part])
+                and CONFIG.StopPinCooldown or CONFIG.FreezeReleaseCooldown
+            stopCooldown[part] = now + cooldown
         end
     end
     frozenCountNum = math.max(0, frozenCountNum - #expired)
@@ -1884,18 +1989,20 @@ local function freezeScan(myChar, myRoot)
     for _, part in ipairs(parts) do
         if pinnedNow >= CONFIG.FreezePinsPerScan then break end
         if part.Parent and not part.Anchored and not frozenParts[part] and not ghosted[part]
-            and frozenCount < CONFIG.FreezeMaxParts and stopHazard[part] == true
+            and frozenCount < CONFIG.FreezeMaxParts and isHazardPart(part)
+            and not (stopCooldown[part] and now < stopCooldown[part] and now >= fastAlertUntil)
             and not isCharDescendant(part, charSet) then
             local pp = part.Position
             local dx, dy, dz = pp.X - myPos.X, pp.Y - myPos.Y, pp.Z - myPos.Z
             if (dx * dx + dy * dy + dz * dz) < fr2 then
-                -- speed gate: a stationary or slow prop cannot reach you,
-                -- and pinning it was the bulk of this walk in a calm map
+                -- Strong freeze: any genuinely spawned unanchored hazard in
+                -- motion near YOU (down to StopMinSpeed, including slow lava or
+                -- CFrame drift) is pinned solid, bounded by the hard expiry.
                 local pvMag = part.AssemblyLinearVelocity.Magnitude
                 if pvMag < CONFIG.LooseArmSpeed then
                     pvMag = pvMag + part.AssemblyAngularVelocity.Magnitude * CONFIG.AngularRadiusFactor
                 end
-                if pvMag >= CONFIG.LooseArmSpeed and tryPinPart(part, now, charSet) then
+                if pvMag >= CONFIG.StopMinSpeed and tryPinPart(part, now, charSet) then
                     frozenCount = frozenCountNum
                     pinnedNow = pinnedNow + 1
                 end
@@ -2149,19 +2256,25 @@ local function onHeartbeat()
         -- assigns parts near us to this client, so our anchors replicate and
         -- the attacker's driver stops applying. stopHot is tracked separately
         -- from fastAlertUntil so slow stopped hazards keep the root claim
-        -- without also forcing the expensive 33 Hz fast loose scan. Focus is
+        -- without also forcing the expensive 33 Hz fast loose scan. In a STORM
+        -- only a real fast attack raises the claim: slow hazard pins/stops keep
+        -- the tiny StormSimRadius on the 0.5 s cadence, otherwise this CPU
+        -- simulates the whole debris field and the disaster lags. Focus is
         -- never moved to workspace (that is what used to hand us the whole map
         -- and make it float).
         local nowSim = os.clock()
+        local fastHot = nowSim < fastAlertUntil
         local stopHot = nowSim < stopHotUntil or stopPinnedNum > 0
-        local hot = nowSim < fastAlertUntil or stopHot
-        local claimInterval = hot and 0.1 or 0.5
+        local wideHot = fastHot or (stopHot and not stormActive)
+        local claimInterval = wideHot and 0.1 or 0.5
         if (nowSim - lastSimClaim) >= claimInterval then
             lastSimClaim = nowSim
-            if hot then
+            if fastHot then
                 applySimClaim(root, CONFIG.StopClaimRadius)
             elseif stormActive then
                 applySimClaim(root, CONFIG.StormSimRadius)
+            elseif stopHot then
+                applySimClaim(root, CONFIG.StopClaimRadius)
             else
                 applySimClaim(root, CONFIG.SimClaimRadius)
             end
