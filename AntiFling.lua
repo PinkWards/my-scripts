@@ -1,10 +1,12 @@
 -- AntiFling - client-side fling protection that leaves normal physics alone.
--- No Anchored, no PlatformStand, no velocity fighting at walking/falling/
--- disaster speeds. Other *players* ghost through you (their character parts
--- get CanCollide/CanTouch = false on your client only), and loose parts
--- moving faster than the ghost speed near you (ring/orbit fling parts) get
--- the same local treatment until they slow down. Slow world and disaster
--- parts are never touched. The velocity guard only acts on spike frames:
+-- No character anchoring/teleports, no map anchoring, no PlatformStand, no
+-- velocity fighting at walking/falling/disaster speeds. Other *players* ghost
+-- through you (their character parts get CanCollide/CanTouch = false on your
+-- client only), and loose parts moving faster than the ghost speed near you
+-- (ring/orbit fling parts) get the same local treatment until they slow down.
+-- Slow world and disaster parts are left to gravity; only freshly spawned
+-- hazards aimed at you are stopped and pinned solid. The velocity guard only
+-- acts on spike frames:
 --   1. extreme caps far above legit disaster physics: roll back one frame, and
 --   2. armed caps while a fast foreign character is near: clamp in place.
 -- Tier 2 never touches your position, and only speed gains count as spikes,
@@ -17,20 +19,21 @@
 -- 112x80x112 ghost box, and freeze-pin plus the full ownership claim stay on.
 -- Follower / incoming-part stop guard (tpua-style scripts, any disaster:
 -- Avalanche snow chunks, Volcano lava blocks, Acid Rain droplets): NO
--- character teleports and NO noclip on frozen parts. Every unanchored part
+-- character teleports and NO noclip on stopped parts. Every unanchored part
 -- that is incoming on a collision course, driven by a BodyPosition/Align
--- goal aimed at you, close and moving, moving toward you, or freshly spawned
--- near you is zeroed, stripped of driving movers, pushed clear only if it is
--- a small hazard already touching you, and freeze-pinned (anchored, solid)
--- in place. Map slabs, houses, big assemblies and already-anchored world
--- geometry are never pushed or moved, and a map part is never held in the air:
--- any map pin (stop or ambient) hard-expires to gravity after 1 s, storm mode
--- releases every map pin and leaves collapsing map debris to physics; only
--- parts freshly spawned unanchored during play (snow/lava/acid/tpua blocks)
--- stay pinned while near. Ownership is claimed the Super Ring way around YOUR
--- root (SimulationRadius=StopClaimRadius + ReplicationFocus=root, reasserted
--- while the guard is hot) so the server makes this client the simulator and
--- the pin replicates; it never uses workspace focus.
+-- goal aimed at you, close and moving, or moving toward you is zeroed and
+-- stripped of driving movers. Only a freshly spawned unanchored HAZARD
+-- (snow/lava/acid/tpua block, never a map/world piece) is ever anchored solid
+-- in place, and only while it is near YOU; hazard pins are released back to
+-- gravity once you move away and are never placed near another player.
+-- Map slabs, houses, map debris, big assemblies and world geometry are NEVER
+-- anchored, pushed or frozen: map parts stopped from driving at you get their
+-- velocity zeroed and movers neutralised, then keep falling under gravity, so
+-- the map can never hang in the air. Other players are never frozen either:
+-- the freeze/stop scans target only your root. Ownership is claimed the Super
+-- Ring way around YOUR root (SimulationRadius=StopClaimRadius +
+-- ReplicationFocus=root, reasserted while the guard is hot); it never uses
+-- workspace focus.
 --
 -- Toggle: F9. Manual test: getgenv().AntiFling.selfTest()
 -- Stats: getgenv().AntiFling.stats()
@@ -95,29 +98,27 @@ local CONFIG = {
     LooseImminentDistance = 2,    -- surface distance (approx) that counts as imminent
 
     -- freeze-pin (replaces dodging, which fought movement scripts like
-    -- Flashback): a big fast part about to reach you is anchored locally
-    -- and its pose held against replication drift, so it stops dead on
-    -- your client before contact while your character stays put.
+    -- Flashback): a freshly spawned unanchored HAZARD (snow/lava/acid/tpua
+    -- block) about to reach you is anchored locally and its pose held against
+    -- replication drift, so it stops dead on your client before contact while
+    -- your character stays put. Map/world parts and player rigs are never pinned.
     FreezeEnabled = true,
     FreezeMinSize = 10,           -- part size diagonal under which no freeze (rain drops etc.)
-    FreezeRadius = 48,            -- center distance to ANY player (you or friends) that pins.
-                                  -- Was 65, was 30 before that. The wide box query is
-                                  -- the dominant cost in a built-up map (GetPartBoundsInBox
-                                  -- measured 133 ms at 130x90x130 with 300 parts in an NDS
-                                  -- house interior), and box volume scales with the square
-                                  -- of this. 48 keeps debris coverage and cuts the query
-                                  -- cost by more than half.
+    FreezeRadius = 48,            -- center distance to YOU that pins a hazard.
+                                  -- Only spawned hazards near YOUR root are
+                                  -- ever pinned; map parts and other players
+                                  -- are out of scope.
     FreezeMaxHold = 3,            -- seconds a spawned hazard's far-release check runs;
-                                  -- near any player it is held indefinitely
-    FreezeReleaseCooldown = 1.0,  -- seconds a released map/ambient pin is left to physics
+                                  -- near YOU it is held, away from you it drops
+    FreezeReleaseCooldown = 1.0,  -- seconds a released pin is left to physics
                                   -- before it can be pinned again (unless a fast attack)
     FreezeScanInterval = 0.18,    -- seconds between wide freeze scans (was 0.25)
     FreezeQueryRefresh = 0.45,    -- reuse the last box result this long before re-querying
     FreezeQueryMove = 14,         -- ...or until you have moved this far, whichever first
-    FreezeMaxParts = 600,         -- registry cap: stop pinning new parts past this.
-                                  -- Raised from 200 again so a Volcano/Avalanche
-                                  -- debris field can freeze everything near you;
-                                  -- the hold walk reads every entry at 10 Hz
+    FreezeMaxParts = 600,         -- registry cap on pinned spawned hazards near YOU.
+                                  -- A Volcano/Avalanche debris field can freeze
+                                  -- everything threatening near you; the hold
+                                  -- walk reads every entry at 10 Hz
     FreezePinsPerScan = 4,        -- pins allowed per scan. Each pin is a
                                   -- GetConnectedParts plus three property writes;
                                   -- was 20, and 20 successful pins in one scan of
@@ -164,14 +165,19 @@ local CONFIG = {
     -- tpua / disaster follower stop guard: Infinite Yield's `tpua <player>`
     -- (and custom variants) put a BodyPosition / velocity / CFrame driver on
     -- every unanchored BasePart aimed at the target. The character is never
-    -- moved and stopped parts remain solid. Only actual threats are stopped:
-    -- unanchored parts on a collision course, BodyPosition-aimed at us,
-    -- moving close, closing on us, or freshly spawned near us. Map slabs and
-    -- big assemblies (houses, buildings) are never touched, so the map cannot
-    -- float or freeze mid-collapse. Ownership is claimed around our root
+    -- moved, no character or map part is ever anchored, and stopped parts
+    -- remain solid. Only actual threats are stopped: unanchored parts on a
+    -- collision course, BodyPosition/AlignPosition-aimed at us, moving close,
+    -- closing on us, or spawned hazards already touching. Driving movers are
+    -- neutralised and velocity zeroed. Tiny spawned hazards inside touching
+    -- range are pushed horizontally clear (never toward another player). Only
+    -- freshly spawned unanchored hazards are ever pinned, and only near YOU;
+    -- map slabs, houses, map debris, big assemblies and player rigs are never
+    -- anchored, pushed or frozen, so the map always falls back to gravity and
+    -- nobody else gets stuck. Ownership is claimed around our root
     -- (ReplicationFocus=root, SimulationRadius=StopClaimRadius) every 0.1 s
     -- while the guard is hot, the Super Ring trick, so the server makes this
-    -- client the simulator and the pin replicates.
+    -- client the simulator and the hazard pin replicates.
     StopIncomingGuard = true,
     StopInterval = 0.06,          -- seconds between incoming-part scans
     StopRange = 80,               -- half-width of the active incoming-part box
@@ -188,21 +194,21 @@ local CONFIG = {
     StopAimRadius = 18,           -- BodyPosition goal within this of you = aimed at you
     StopCloseRadius = 18,         -- surface distance where any moving unanchored part is stopped
     StopPushClear = 12,           -- small hazards inside touching range are moved to this clearance
-    StopPushMaxSize = 24,         -- only parts this small are ever pushed clear
+    StopPushMaxSize = 40,         -- only spawned hazards this small are pushed clear
+                                  -- (map/world parts are never moved)
     StopMaxHazardSize = 40,       -- parts bigger than this (map slabs, houses) are never touched
     StopLockHold = 1.0,           -- seconds the active stop box stays after a stop
-    StopPinHold = 1.0,            -- hard max seconds ANY map pin (stop or ambient) stays
-                                  -- anchored; then it drops to gravity, never extended
-    StopPinCooldown = 1.5,        -- seconds a released map part falls freely before the stop
-                                  -- guard may touch it again (mover-driven parts skip this)
+    StopPinHold = 1.0,            -- safety expiry for any non-hazard leftover pin;
+                                  -- map parts are never pinned at all
+    StopPinCooldown = 1.5,        -- seconds a released non-hazard leftover is left to physics
     StopAlertHold = 2.0,          -- seconds stop guard stays hot after a stop (separate from fast-part alert so slow snow/lava stops no longer force the 33 Hz wide loose scan and full freeze scan in a storm)
     StopPinsPerScan = 40,         -- pin attempts per scan (zero/neutralize unbounded)
     StopClaimRadius = 150,        -- SimulationRadius around our root while hot:
                                   -- covers the full 80/70/80 stop box (corner ~136 studs)
                                   -- with margin; 320 made this client simulate every
                                   -- unanchored part in a huge sphere in a debris storm
-    StopSpawnRange = 80,          -- new unanchored parts spawned within this half-width...
-    StopSpawnHeight = 70,         -- ...and this half-height are stopped on sight
+    StopSpawnRange = 80,          -- legacy spawn-box values (hazard candidates
+    StopSpawnHeight = 70,         -- now promoted after the 2-heartbeat check)
 
     -- Writing Visible=false into Roblox's escape-menu clipping shield is NOT
     -- safe: the CoreScript keeps its own state, the MenuContainer stays up and
@@ -740,6 +746,34 @@ local lastBodyRelease = 0
 
 local function releaseStuckBodies()
     local cleared = 0
+    local now = os.clock()
+    local function releaseBodyPart(part)
+        if not part or not part:IsA("BasePart") then return end
+        local rec = frozenParts[part]
+        if rec then
+            -- NEVER let a character part stay in our pin registry: drop the
+            -- record and counters here even if it somehow got pinned.
+            frozenParts[part] = nil
+            frozenCountNum = math.max(0, frozenCountNum - 1)
+            if rec.hazard then
+                stopHazardPins = math.max(0, stopHazardPins - 1)
+            end
+            if stopPinned[part] then
+                stopPinned[part] = nil
+                stopPinnedNum = math.max(0, stopPinnedNum - 1)
+            end
+            if not rec.hazard then
+                stopCooldown[part] = now + CONFIG.FreezeReleaseCooldown
+            end
+            stopHazard[part] = nil
+            stopDriven[part] = nil
+            cleared = cleared + 1
+        end
+        if part.Anchored then
+            pcall(function() part.Anchored = false end)
+            if not rec then cleared = cleared + 1 end
+        end
+    end
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= player then
             local c = p.Character
@@ -748,18 +782,15 @@ local function releaseStuckBodies()
                 -- character model. GetDescendants cost 12.9 ms of CPU on this
                 -- client every 2 s (measured with AntiFling.perf), which is a
                 -- frame and a half for a scan that almost never finds anything.
+                -- Handles inside accessories/tools are one level down; check
+                -- them too so a player can never stay anchored/frozen.
                 for _, d in ipairs(c:GetChildren()) do
                     if d:IsA("BasePart") then
-                        if d.Anchored and not frozenParts[d] then
-                            pcall(function() d.Anchored = false end)
-                            cleared = cleared + 1
-                        end
-                    elseif d:IsA("Model") then
+                        releaseBodyPart(d)
+                    else
                         local handle = d:FindFirstChild("Handle")
-                        if handle and handle:IsA("BasePart") and handle.Anchored
-                            and not frozenParts[handle] then
-                            pcall(function() handle.Anchored = false end)
-                            cleared = cleared + 1
+                        if handle and handle:IsA("BasePart") then
+                            releaseBodyPart(handle)
                         end
                     end
                 end
@@ -824,21 +855,35 @@ local function zeroPartMotion(part)
     part.AssemblyAngularVelocity = Vector3.zero
 end
 
--- Pin one unanchored part (and its small assembly) locally. Shared by the
--- fast loose scan (near you, 0.03s cadence) and the wide freeze scan
--- (near any player). Characters and big machinery assemblies are skipped.
+local cachedPlayerRoots = {} -- {player=, root=} refreshed at 2 Hz by updateArmed
+
+-- True when another player's root is inside/near this part. Pinning a hazard
+-- around somebody else is what froze other players; hazards near anyone but
+-- us are left unanchored and released if someone walks up to a pinned one.
+local function nearOtherPlayer(pos, radius)
+    local r2 = radius * radius
+    local px, py, pz = pos.X, pos.Y, pos.Z
+    for _, entry in ipairs(cachedPlayerRoots) do
+        local r = entry.root
+        if r and r.Parent then
+            local rp = r.Position
+            local dx, dy, dz = rp.X - px, rp.Y - py, rp.Z - pz
+            if dx * dx + dy * dy + dz * dz <= r2 then return true end
+        end
+    end
+    return false
+end
+
+-- Pin one freshly spawned unanchored HAZARD (snow/lava/acid/tpua block) solid
+-- in place. Map/world geometry is NEVER pinned here, so the map can never
+-- float. An assembly is pinned only if every connected part is a spawned
+-- hazard (no map slab welded to a hazard), and nothing is pinned near another
+-- player (we never freeze other players' surroundings).
 local function tryPinPart(part, now, charSet, force)
-    local hazard = stopHazard[part] == true
-    -- Storm stand-down: natural map debris is never pinned (it keeps falling);
-    -- freshly spawned hazards and an active fast attack still pin.
-    if stormActive and not hazard and now >= fastAlertUntil then return false end
+    if stopHazard[part] ~= true then return false end
     if not CONFIG.FreezeEnabled or not part.Parent or part.Anchored then return false end
     if frozenParts[part] or ghosted[part] then return false end
     if frozenCountNum >= CONFIG.FreezeMaxParts then return false end
-    if not hazard then
-        local cool = stopCooldown[part]
-        if cool and now < cool and not stopDriven[part] and now >= fastAlertUntil then return false end
-    end
     -- FreezeMinSize skips rain and sparks for the passive ambient freeze scan;
     -- the stop guard passes force=true because acid-rain droplets are tiny
     -- and attacker-driven parts of any size must stop.
@@ -847,6 +892,7 @@ local function tryPinPart(part, now, charSet, force)
         stats.bodySkips = stats.bodySkips + 1
         return false
     end
+    if nearOtherPlayer(part.Position, part.Size.Magnitude * 0.5 + 6) then return false end
     local skipUntil = machinerySkip[part]
     if skipUntil and now < skipUntil then return false end
     -- a rejected assembly is usually a whole welded model (a building, a
@@ -876,14 +922,16 @@ local function tryPinPart(part, now, charSet, force)
         local mnx, mny, mnz = math.huge, math.huge, math.huge
         local mxx, mxy, mxz = -math.huge, -math.huge, -math.huge
         for _, cp in ipairs(connected) do
-            -- never pin an assembly welded/joined to a player character:
-            -- anchoring it could freeze the rig itself
-            if isCharDescendant(cp, charSet) then
+            -- never pin an assembly welded/joined to a player character or to
+            -- map/world geometry: anchoring it could freeze a rig or float a
+            -- map part
+            if isCharDescendant(cp, charSet) or stopHazard[cp] ~= true then
                 machinerySkip[part] = now + 2
                 if par then machinerySkip[par] = now + 2 end
                 return false
             end
             local cpPos = cp.Position
+            if nearOtherPlayer(cpPos, cp.Size.Magnitude * 0.5 + 6) then return false end
             if cpPos.X < mnx then mnx = cpPos.X end
             if cpPos.Y < mny then mny = cpPos.Y end
             if cpPos.Z < mnz then mnz = cpPos.Z end
@@ -907,16 +955,11 @@ local function tryPinPart(part, now, charSet, force)
             frozenParts[cp] = {
                 cf = origCF, at = now, origAnchored = cp.Anchored,
                 parent = cp.Parent,
-                hazard = hazard,
-                -- hazards keep their old near-player hold; every map/world
-                -- pin (stop or ambient) has a hard 1 s deadline, never extended
-                expires = hazard and math.huge or (now + CONFIG.StopPinHold),
+                hazard = true,
+                expires = math.huge,
             }
             frozenCountNum = frozenCountNum + 1
-            if hazard then
-                stopHazard[cp] = true
-                stopHazardPins = stopHazardPins + 1
-            end
+            stopHazardPins = stopHazardPins + 1
             if force then
                 stopPinned[cp] = now
                 stopPinnedNum = stopPinnedNum + 1
@@ -946,16 +989,16 @@ end
 -- ============ STOP-INCOMING GUARD (tpua / disaster followers) ============ --
 -- Infinite Yield's tpua and its custom variants drag unanchored BaseParts at
 -- the target with BodyPosition / velocity / CFrame drivers. The character is
--- NEVER moved here and stopped parts are NOT ghosted: they stay solid. Only
--- every threatening unanchored part is stopped in place: collision-course
--- prediction, BodyPosition/AlignPosition goal on the character, close and
--- moving, closing relative velocity, or freshly spawned near us. Driving
--- movers are neutralised and velocity zeroed. Tiny hazards inside touching
--- range are pushed horizontally clear. Parts that spawned unanchored during
--- play are freeze-pinned (anchored + CFrame held) while near; map parts get
--- only a hard-capped 1 s pin (never extended) and then drop back to gravity,
--- and during storms natural map collapse is not stopped at all. Big parts
--- (map slabs, houses) and big assemblies are skipped. Ownership is claimed
+-- NEVER moved and stopped parts are NOT ghosted: they stay solid. Every
+-- threatening unanchored part is zeroed and has driving movers neutralised:
+-- collision-course prediction, active BodyPosition/AlignPosition goal on the
+-- character, close and moving, closing relative velocity, or touching.
+-- Stopped map/world parts are NEVER anchored or pushed: gravity keeps acting
+-- on them so the map can never hang in the air. Only freshly spawned
+-- unanchored HAZARDS (snow/lava/acid/tpua blocks, never map parts) are
+-- freeze-pinned solid, and only while near YOU and not near another player;
+-- stray hazard pins are released when you move away or someone else walks up.
+-- Big parts, big assemblies and player rigs are skipped. Ownership is claimed
 -- around OUR root (ReplicationFocus=root, SimulationRadius=StopClaimRadius,
 -- reasserted every 0.1 s while hot); never workspace focus.
 local stopParams, stopParamsChar, stopFilterVersion = nil, nil, -1
@@ -965,58 +1008,94 @@ local stopLastPos = setmetatable({}, {__mode = "k"}) -- part -> {x,y,z,at} displ
 local stopNeutralized = setmetatable({}, {__mode = "k"}) -- part -> last mover neutralise
 local stopLockUntil = 0   -- active stop box window after a stop
 
--- new unanchored parts spawned near us (volcano/lava blocks, avalanche snow,
--- acid rain droplets): queued on DescendantAdded and stopped on the next scan
-local stopNewParts = {}
+-- New unanchored parts spawned during play (volcano/lava blocks, avalanche
+-- snow, acid rain droplets, tpua-spawned blocks) are queued as hazard
+-- candidates and marked after two heartbeats ONLY if they are still
+-- unanchored, still hazard-sized and not under a Humanoid. The tiny delay
+-- stops a map/prop loader that parents parts unanchored for a frame from
+-- misclassifying map geometry as a hazard; it is invisible for hazards.
+-- Existing map pieces were already in the workspace anchored and are
+-- unanchored in place by the disaster, so they never get this mark. Big
+-- parts and rig parts are never hazards either.
+local stopCandidateBatch = {}
+local stopCandidatePrev = {}
 local function queueNewStopPart(inst)
     if not CONFIG.Enabled or not CONFIG.StopIncomingGuard then return end
     if not inst:IsA("BasePart") or inst.Anchored then return end
-    -- Anything that appears unanchored AFTER play starts (disaster lava/snow/
-    -- acid, attacker-spawned blocks) is a hazard. Map pieces were already in
-    -- the workspace anchored and are unanchored in place by the disaster, so
-    -- they never get this mark: they are only ever pinned briefly, then fall.
-    stopHazard[inst] = true
-    if #stopNewParts >= 800 then return end
-    stopNewParts[#stopNewParts + 1] = inst
+    if inst.Size.Magnitude > CONFIG.StopMaxHazardSize then return end
+    if underHumanoid(inst) then return end
+    if #stopCandidateBatch < 2000 then
+        stopCandidateBatch[#stopCandidateBatch + 1] = inst
+    end
 end
 
+local function promoteStopCandidates()
+    local ready = stopCandidatePrev
+    stopCandidatePrev = stopCandidateBatch
+    stopCandidateBatch = {}
+    for _, part in ipairs(ready) do
+        if part.Parent and not part.Anchored
+            and part.Size.Magnitude <= CONFIG.StopMaxHazardSize
+            and not underHumanoid(part) then
+            stopHazard[part] = true
+        end
+    end
+end
+
+-- Neutralise driving movers on a part and report whether an ACTIVE mover was
+-- found (one that was still pushing the part). Already-neutralised or disabled
+-- movers return false, so a stopped map part is not treated as driven forever.
+-- Map parts are never anchored by this guard; a mover is zeroed and gravity
+-- keeps acting on the part.
 local function neutralizePartMovers(part, now)
     local last = stopNeutralized[part]
-    if last and (now - last) < 0.25 then return stopDriven[part] == true end
+    if last and (now - last) < 0.25 and not stopDriven[part] then return false end
     stopNeutralized[part] = now
     local ok, kids = pcall(function() return part:GetChildren() end)
-    if not ok or type(kids) ~= "table" then return false end
-    local found = false
+    if not ok or type(kids) ~= "table" then
+        stopDriven[part] = nil
+        return false
+    end
+    local active = false
     for _, ch in ipairs(kids) do
         if ch:IsA("BodyPosition") then
-            found = true
+            local okM, mf = pcall(function() return ch.MaxForce end)
+            if okM and mf and mf.Magnitude > 0.001 then active = true end
             pcall(function()
                 ch.MaxForce = Vector3.zero
                 ch.Position = part.Position
             end)
         elseif ch:IsA("BodyVelocity") then
-            found = true
+            local okM, mf = pcall(function() return ch.MaxForce end)
+            if okM and mf and mf.Magnitude > 0.001 then active = true end
             pcall(function()
                 ch.MaxForce = Vector3.zero
                 ch.Velocity = Vector3.zero
             end)
         elseif ch:IsA("BodyAngularVelocity") then
-            found = true
+            local okM, mt = pcall(function() return ch.MaxTorque end)
+            if okM and mt and mt.Magnitude > 0.001 then active = true end
             pcall(function()
                 ch.MaxTorque = Vector3.zero
                 ch.AngularVelocity = Vector3.zero
             end)
         elseif ch:IsA("BodyGyro") then
-            found = true
+            local okM, mt = pcall(function() return ch.MaxTorque end)
+            if okM and mt and mt.Magnitude > 0.001 then active = true end
             pcall(function() ch.MaxTorque = Vector3.zero end)
         elseif ch:IsA("BodyForce") then
-            found = true
+            local okF, f = pcall(function() return ch.Force end)
+            if okF and f and f.Magnitude > 0.001 then active = true end
             pcall(function() ch.Force = Vector3.zero end)
         elseif ch:IsA("BodyThrust") then
-            found = true
+            local okF, f = pcall(function() return ch.Force end)
+            if okF and f and f.Magnitude > 0.001 then active = true end
             pcall(function() ch.Force = Vector3.zero end)
         elseif ch:IsA("RocketPropulsion") then
-            found = true
+            local okT, mt = pcall(function() return ch.MaxThrust end)
+            if okT and (mt or 0) > 0 then active = true end
+            local okQ, mq = pcall(function() return ch.MaxTorque end)
+            if okQ and mq and mq.Magnitude > 0.001 then active = true end
             pcall(function()
                 ch.MaxThrust = 0
                 ch.MaxTorque = Vector3.zero
@@ -1024,12 +1103,13 @@ local function neutralizePartMovers(part, now)
         elseif ch:IsA("AlignPosition") or ch:IsA("AlignOrientation")
             or ch:IsA("LinearVelocity") or ch:IsA("AngularVelocity")
             or ch:IsA("VectorForce") or ch:IsA("Torque") or ch:IsA("LineForce") then
-            found = true
+            local okE, en = pcall(function() return ch.Enabled end)
+            if okE and en then active = true end
             pcall(function() ch.Enabled = false end)
         end
     end
-    if found then stopDriven[part] = true end
-    return found
+    stopDriven[part] = active or nil
+    return active
 end
 
 -- Stopped parts stay SOLID: if the loose guard had ghosted this part, put its
@@ -1042,11 +1122,11 @@ local function unGhostStoppedPart(part)
     if part.Parent then pcall(writeCollide, part, rec.collide, rec.touch) end
 end
 
--- Push a SMALL hazard part that is inside touching distance out to StopPushClear
--- studs of horizontal clearance. Map slabs / houses are filtered out by
--- StopMaxHazardSize / StopPushMaxSize, and parts below the root (floors, map
--- pieces the player stands on) are never moved: moving those is what made the
--- map float. No upward teleport: the push is horizontal plus a 2-stud lift.
+-- Push a SMALL spawned hazard that is inside touching distance out to
+-- StopPushClear studs of horizontal clearance. Only hazards are ever passed
+-- here (the caller checks stopHazard first), so map slabs, houses, floors and
+-- other world geometry are never moved. No upward teleport: horizontal plus a
+-- 2-stud lift.
 local function pushPartClear(part, myPos)
     local pSize = part.Size.Magnitude
     if pSize > CONFIG.StopPushMaxSize then return end
@@ -1056,6 +1136,8 @@ local function pushPartClear(part, myPos)
     local d = math.sqrt(dx * dx + dy * dy + dz * dz)
     local need = pSize * 0.5 + CONFIG.StopPushClear
     if d >= need then return end
+    -- never shove a hazard toward/through another player
+    if nearOtherPlayer(p, need + 4) then return end
     local hd = math.sqrt(dx * dx + dz * dz)
     local nx, nz
     if hd < 0.01 then
@@ -1071,12 +1153,15 @@ local function pushPartClear(part, myPos)
     end)
 end
 
--- Stop one unanchored BasePart solid in place. Returns true when this call
--- actually froze (pinned) it.
+-- Stop one unanchored BasePart: zero its motion and neutralise driving movers.
+-- Spawned hazards may additionally be pinned (solid anchored) by tryPinPart;
+-- map/world parts are NEVER anchored here, so gravity keeps acting and the
+-- map cannot float. Returns true when this call actually pinned a hazard.
 local function stopUnanchoredPart(part, now, charSet, myRoot, myPos, doPin)
     myPos = myPos or myRoot.Position
+    local hazard = stopHazard[part] == true
     if not frozenParts[part] then
-        pushPartClear(part, myPos)
+        if hazard then pushPartClear(part, myPos) end
         pcall(zeroPartMotion, part)
         neutralizePartMovers(part, now)
     end
@@ -1088,14 +1173,14 @@ local function stopUnanchoredPart(part, now, charSet, myRoot, myPos, doPin)
         lastSimClaim = now
     end
     local pinnedNow = false
-    if doPin and not frozenParts[part] then
+    if doPin and hazard and not frozenParts[part] then
         if tryPinPart(part, now, charSet, true) then
             pinnedNow = true
         end
     end
-    -- solid once pinned; tryPinPart already restored the loose ghost, this
-    -- catches parts that were pinned by another path
-    if frozenParts[part] then unGhostStoppedPart(part) end
+    -- keep a stopped part solid: if the loose guard had ghosted it, restore
+    -- its CanCollide/CanTouch immediately (no noclip through stopped parts)
+    unGhostStoppedPart(part)
     local lastStop = stopRecent[part]
     if not lastStop or (now - lastStop) > 2 then
         stats.stops = stats.stops + 1
@@ -1142,26 +1227,6 @@ local function scanStopIncoming(myChar, myRoot)
     local stoppedNow = 0
     local heldNow = 0
     local pins = 0
-
-    -- freshly spawned unanchored parts near us: stop immediately (hazard-sized
-    -- only; map slabs and building pieces spawn too and must not be pinned)
-    local fresh = stopNewParts
-    stopNewParts = {}
-    for i = 1, #fresh do
-        local part = fresh[i]
-        if part.Parent and not part.Anchored and not isCharDescendant(part, charSet) then
-            local pos = part.Position
-            local dx, dy, dz = pos.X - myX, pos.Y - myY, pos.Z - myZ
-            if math.abs(dx) <= CONFIG.StopSpawnRange and math.abs(dz) <= CONFIG.StopSpawnRange
-                and math.abs(dy) <= CONFIG.StopSpawnHeight
-                and part.Size.Magnitude <= CONFIG.StopMaxHazardSize then
-                local didPin = stopUnanchoredPart(part, now, charSet, myRoot, myPos,
-                    pins < CONFIG.StopPinsPerScan)
-                if didPin then pins = pins + 1 end
-                stoppedNow = stoppedNow + 1
-            end
-        end
-    end
 
     for _, part in ipairs(parts) do
         if part.Parent then
@@ -1215,38 +1280,56 @@ local function scanStopIncoming(myChar, myRoot)
                 local rvx, rvy, rvz = vx - myVelX, vy - myVelY, vz - myVelZ
                 local rv2 = rvx * rvx + rvy * rvy + rvz * rvz
                 local moving = sp >= minSp
-                local aiming = false
+                local hazard = stopHazard[part] == true
+                -- trajectory collision prediction (used for spawned hazards
+                -- and as a cue to inspect a map part for driving movers; a
+                -- natural falling map part by itself is never stopped)
+                local trajAim = false
                 if rv2 >= minSp * minSp then
                     local tCA = -(relx * rvx + rely * rvy + relz * rvz) / rv2
                     if tCA >= 0 and tCA <= CONFIG.StopHorizon then
                         local cx, cy, cz = relx + rvx * tCA, rely + rvy * tCA, relz + rvz * tCA
                         local rad = pSize * 0.5 + 4
                         if cx * cx + cy * cy + cz * cz <= rad * rad then
-                            aiming = true
+                            trajAim = true
                         end
                     end
                 end
-                -- tpua signature: BodyPosition goal sitting on or near the
-                -- character, even while the part drifts slowly on approach
-                if not aiming and pSize >= CONFIG.StopAimSize and surface < CONFIG.StopAimRange then
+                -- Non-hazard map/vehicle machinery next to another player is
+                -- left alone: neutralising its mover would stick their ride.
+                local skipMoverStop = false
+                if not hazard and pSize >= CONFIG.StopAimSize
+                    and (trajAim or surface < CONFIG.StopAimRange
+                        or surface <= CONFIG.StopCloseRadius) then
+                    skipMoverStop = nearOtherPlayer(part.Position, pSize * 0.5 + 12)
+                end
+                -- tpua signature: an ACTIVE BodyPosition/AlignPosition goal
+                -- sitting on or near the character, even while the part drifts
+                -- slowly. Disabled/zeroed movers (already neutralised) do not
+                -- count, so a stopped map part is left to fall under gravity.
+                local moverAim = false
+                if not skipMoverStop and pSize >= CONFIG.StopAimSize
+                    and surface < CONFIG.StopAimRange then
                     local bp = part:FindFirstChildWhichIsA("BodyPosition")
                     if bp then
-                        local okBp, bpos = pcall(function() return bp.Position end)
-                        if okBp and bpos then
+                        local okBp, bpos, bmf = pcall(function()
+                            return bp.Position, bp.MaxForce
+                        end)
+                        if okBp and bpos and bmf and bmf.Magnitude > 0.001 then
                             local bdx, bdy, bdz = bpos.X - myX, bpos.Y - myY, bpos.Z - myZ
                             local ar = CONFIG.StopAimRadius
                             if (bdx * bdx + bdy * bdy + bdz * bdz) <= ar * ar then
-                                aiming = true
+                                moverAim = true
                             end
                         end
                     end
-                    if not aiming then
+                    if not moverAim then
                         local ap = part:FindFirstChildWhichIsA("AlignPosition")
                         if ap then
-                            local okAp, a1, a0 = pcall(function()
-                                return ap.Attachment1, ap.Attachment0
+                            local okAp, a1, a0, enabled = pcall(function()
+                                return ap.Attachment1, ap.Attachment0, ap.Enabled
                             end)
-                            if okAp then
+                            if okAp and enabled then
                                 local ar2 = CONFIG.StopAimRadius * CONFIG.StopAimRadius
                                 for _, att in ipairs({a1, a0}) do
                                     if att and att:IsA("Attachment") then
@@ -1254,7 +1337,7 @@ local function scanStopIncoming(myChar, myRoot)
                                         if okW and wp then
                                             local adx, ady, adz = wp.X - myX, wp.Y - myY, wp.Z - myZ
                                             if adx * adx + ady * ady + adz * adz <= ar2 then
-                                                aiming = true
+                                                moverAim = true
                                                 break
                                             end
                                         end
@@ -1264,24 +1347,31 @@ local function scanStopIncoming(myChar, myRoot)
                         end
                     end
                 end
-                local hazard = stopHazard[part] == true
+                -- other constraint/velocity movers on a map part that is on a
+                -- collision course or close (tpua custom variants). A natural
+                -- falling map part with no active mover is left to gravity.
+                if not hazard and not moverAim and not skipMoverStop
+                    and (trajAim or surface <= CONFIG.StopCloseRadius)
+                    and pSize >= CONFIG.StopAimSize then
+                    if neutralizePartMovers(part, now) then moverAim = true end
+                end
                 local coolUntil = stopCooldown[part]
-                local cooling = coolUntil and now < coolUntil
-                    and not stopDriven[part] and now >= fastAlertUntil
+                local cooling = coolUntil and now < coolUntil and now >= fastAlertUntil
                 local closeMoving = moving and surface <= CONFIG.StopCloseRadius
                 local approaching = false
                 if moving and rv2 > 0 then
                     approaching = -(relx * rvx + rely * rvy + relz * rvz) > 0
                 end
-                -- Natural map parts (never freshly spawned unanchored) are
-                -- never stopped or pinned, in or out of a storm: they fall to
-                -- gravity so the map cannot hang in midair. Only spawned
-                -- hazards, mover-aimed parts (tpua), and fast attacks stop.
-                local allowStop = hazard or aiming or stopDriven[part]
-                    or sp >= CONFIG.FastThreatSpeed
-                if not cooling and allowStop and (aiming or closeMoving or approaching) then
+                local touching = hazard and surface <= 2
+                -- ONLY spawned hazards and parts actively driven at us are
+                -- stopped. Natural map collapse is never stopped or pinned,
+                -- in or out of a storm: it falls to gravity so the map cannot
+                -- hang in midair.
+                local allowStop = hazard or moverAim
+                if not cooling and allowStop
+                    and (trajAim or moverAim or closeMoving or approaching or touching) then
                     local didPin = stopUnanchoredPart(part, now, charSet, myRoot, myPos,
-                        pins < CONFIG.StopPinsPerScan)
+                        hazard and pins < CONFIG.StopPinsPerScan)
                     if didPin then pins = pins + 1 end
                     stoppedNow = stoppedNow + 1
                 end
@@ -1558,9 +1648,14 @@ local function scanLooseParts(myChar, myRoot)
             if surfaceDist < CONFIG.LooseImminentDistance then
                 closeSpeed = math.min(closeSpeed, CONFIG.LooseImminentGhostSpeed)
             end
-            local shouldGhost = speed > CONFIG.LooseGhostSpeed
+            -- a part the stop guard just stopped stays SOLID (no noclip on
+            -- stopped parts); displacement from before the stop must not
+            -- immediately ghost it again
+            local stoppedAt = stopRecent[part]
+            local recentlyStopped = stoppedAt and (now - stoppedAt) < 0.5
+            local shouldGhost = (not recentlyStopped) and (speed > CONFIG.LooseGhostSpeed
                 or (speed > closeSpeed
-                    and surfaceDist < closeDist)
+                    and surfaceDist < closeDist))
             if shouldGhost then
                 local rec = looseGhosted[part]
                 if not rec then
@@ -1579,15 +1674,13 @@ local function scanLooseParts(myChar, myRoot)
                 end
             end
 
-            -- freeze-pin fast path: unanchored parts near YOU pin at loose
-            -- scan cadence (0.03s) -- at 200 stud/s the wide 0.15s scan lets
-            -- them travel 30 studs first. freezeScan covers friends at range.
-            -- Tornado-class speeds (1000) cross even the freeze radius
-            -- between scans, so fast parts headed at you pin predictively
-            -- at box edge (closest-approach check on their velocity path).
-            -- Storm's stand-down only blocks pins for slow debris; a fast
-            -- sighting keeps pinning on, bounded per scan.
-            if CONFIG.FreezeEnabled and not part.Anchored and not frozenParts[part] then
+            -- freeze-pin fast path: only freshly spawned HAZARDS near YOU may
+            -- be pinned (snow/lava/acid/tpua blocks). Map/world debris is never
+            -- anchored; loose ghosting above already removes fast map contacts.
+            -- Storm's stand-down only blocks map pins (none exist); hazards
+            -- still pin, bounded per scan.
+            if CONFIG.FreezeEnabled and stopHazard[part] == true
+                and not part.Anchored and not frozenParts[part] then
                 if offset.Magnitude < CONFIG.FreezeRadius then
                     -- only pin something actually moving: a stationary prop
                     -- cannot reach you, and pinning every unanchored part in
@@ -1620,14 +1713,15 @@ local function scanLooseParts(myChar, myRoot)
     mark("looseWalk", tWalk)
 end
 
--- ============ FREEZE-PIN (separate wide scan) ============
--- Every unanchored part within FreezeRadius of ANY player (you or friends
--- near you) is anchored locally and its pose held every heartbeat against
--- replication drift. Players' characters are NEVER pinned (verified bug: new
--- spawns were caught before the ghost sweep and frozen locally). Anchored map
--- geometry is never touched. Release: spawned hazards are far-released past
--- FreezeMaxHold, every map/world pin hard-expires to gravity, or toggle-off/
--- shutdown. Local-only: only a part's network owner replicates a freeze.
+-- ============ FREEZE-PIN (hazard-only, local player only) ============
+-- A freshly spawned unanchored HAZARD (snow/lava/acid/tpua block) within
+-- FreezeRadius of YOU is anchored solid in place and held against drift.
+-- Map/world geometry is NEVER pinned, so the map can never float. Player
+-- rigs are NEVER pinned, and other players are not touched or held around:
+-- hazards near another player are skipped by tryPinPart and any hazard pin
+-- someone walks up to is released, so nobody else gets frozen/stuck.
+-- Release: far from YOU past FreezeMaxHold, near another player, or
+-- toggle-off/shutdown. Local-only: only a part's network owner replicates.
 local freezeParams = nil
 -- displacement-keyed result cache: the wide box is the most expensive query in
 -- this script, and the room around you changes far more slowly than the scan
@@ -1639,14 +1733,11 @@ local function holdFrozenParts(myRoot)
     if frozenCountNum <= 0 and not next(frozenParts) then return end
     local now = os.clock()
     if stormActive and now >= fastAlertUntil and stopHazardPins == 0 then return end
+    -- ONLY your root keeps a frozen hazard alive. Moving away from it
+    -- releases it to gravity; another player standing near it never holds it
+    -- pinned forever (and we never pinned near them in the first place).
     local roots = {}
     if myRoot then table.insert(roots, myRoot.Position) end
-    for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= player and p.Character then
-            local r = p.Character:FindFirstChild("HumanoidRootPart")
-            if r then table.insert(roots, r.Position) end
-        end
-    end
     local expired = {}
     for part, rec in pairs(frozenParts) do
         local pp = part.Parent
@@ -1659,9 +1750,15 @@ local function holdFrozenParts(myRoot)
                 -- then. The check used to run on every held part every 0.1 s
                 -- (IsA + FindFirstChildOfClass across hundreds of pins).
                 rec.parent = pp
-                if pp:IsA("Model") and pp:FindFirstChildOfClass("Humanoid") then
+                if underHumanoid(part) then
                     badParent = true
                 end
+            end
+            if not badParent and rec.hazard
+                and nearOtherPlayer(part.Position, part.Size.Magnitude * 0.5 + 12) then
+                -- another player walked up to a pinned hazard: release it to
+                -- gravity instead of leaving a solid floating block at them
+                badParent = true
             end
             if badParent then
                 pcall(function() part.Anchored = rec.origAnchored end)
@@ -1777,29 +1874,9 @@ local function freezeScan(myChar, myRoot)
     end
     local tWalk = os.clock()
 
-    local charSet, roots = {}, {}
-    for _, p in ipairs(Players:GetPlayers()) do
-        local c = p.Character
-        if c then
-            charSet[c] = true
-            local r = c:FindFirstChild("HumanoidRootPart")
-            if r then table.insert(roots, r.Position) end
-        end
-    end
-    local function isCharPart(part)
-        local anc = part.Parent
-        while anc do
-            if charSet[anc] then return true end
-            if anc:IsA("Model") and anc:FindFirstChildOfClass("Humanoid") then return true end
-            anc = anc.Parent
-        end
-        return false
-    end
-
+    -- Target only YOUR root; other players are never frozen or held around.
+    local charSet = buildCharSet()
     local frozenCount = frozenCountNum
-    -- squared distances: this loop ran Vector3 subtraction plus a square root
-    -- per part per root at 4 Hz over a full box, which in a debris field was
-    -- tens of thousands of vector temporaries a second
     local fr2 = CONFIG.FreezeRadius * CONFIG.FreezeRadius
     local myPos = myRoot.Position
     local pinnedNow = 0 -- per-scan pin budget: pinning is the expensive half
@@ -1807,21 +1884,12 @@ local function freezeScan(myChar, myRoot)
     for _, part in ipairs(parts) do
         if pinnedNow >= CONFIG.FreezePinsPerScan then break end
         if part.Parent and not part.Anchored and not frozenParts[part] and not ghosted[part]
-            and frozenCount < CONFIG.FreezeMaxParts and not isCharPart(part) then
+            and frozenCount < CONFIG.FreezeMaxParts and stopHazard[part] == true
+            and not isCharDescendant(part, charSet) then
             local pp = part.Position
             local dx, dy, dz = pp.X - myPos.X, pp.Y - myPos.Y, pp.Z - myPos.Z
-            local nearPlayer = (dx * dx + dy * dy + dz * dz) < fr2
-            if not nearPlayer then
-                for _, rp in ipairs(roots) do
-                    dx, dy, dz = pp.X - rp.X, pp.Y - rp.Y, pp.Z - rp.Z
-                    if (dx * dx + dy * dy + dz * dz) < fr2 then
-                        nearPlayer = true
-                        break
-                    end
-                end
-            end
-            if nearPlayer then
-                -- speed gate: a stationary or slow prop cannot reach anyone,
+            if (dx * dx + dy * dy + dz * dz) < fr2 then
+                -- speed gate: a stationary or slow prop cannot reach you,
                 -- and pinning it was the bulk of this walk in a calm map
                 local pvMag = part.AssemblyLinearVelocity.Magnitude
                 if pvMag < CONFIG.LooseArmSpeed then
@@ -1871,12 +1939,11 @@ end
 
 -- player roots cached at 2Hz: FindFirstChild per player per heartbeat was
 -- a top frame cost in crowded servers; roots barely move between refreshes
-local cachedPlayerRoots = {}
 local lastRootsRefresh = 0
 
 local function refreshPlayerRoots()
     local now = os.clock()
-    if (now - lastRootsRefresh) < 0.5 then return end
+    if lastRootsRefresh > 0 and (now - lastRootsRefresh) < 0.5 then return end
     lastRootsRefresh = now
     local list = {}
     local chars = {}
@@ -2030,6 +2097,8 @@ local function onHeartbeat()
         mark("release", tb)
     end
 
+    promoteStopCandidates()
+
     if (os.clock() - lastShieldCheck) >= 1 then
         lastShieldCheck = os.clock()
         hideSettingsShield()
@@ -2133,9 +2202,10 @@ local function onHeartbeat()
         local nowF = os.clock()
         local fastNow = nowF < fastAlertUntil
         if stormActive and not fastNow then
-            -- shed every map pin in bounded batches so a collapsing map drops
-            -- to gravity; only freshly spawned hazard pins stay. Bounded so
-            -- the restore itself does not become the hitch.
+            -- legacy map pins (none are created now) still drop to gravity in
+            -- bounded batches so a collapsing map can never hang in the air;
+            -- only freshly spawned hazard pins stay. Bounded so the restore
+            -- itself does not become the hitch.
             if frozenCountNum > stopHazardPins then
                 local tr = os.clock()
                 releaseFrozenBatch(40)
