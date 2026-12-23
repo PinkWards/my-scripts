@@ -15,6 +15,11 @@
 -- parts (Super Ring Parts drives every unanchored part at ~1000 studs/s)
 -- suspend that stand-down: the loose scan stays at 0.03 s, widens to a
 -- 112x80x112 ghost box, and freeze-pin plus the full ownership claim stay on.
+-- Follower guard (tpua-style scripts, any disaster: Avalanche blocks, Volcano
+-- lava blocks, Acid Rain droplets and contaminated map pieces): the swarm
+-- scan predicts incoming clusters from velocity and displacement, reads
+-- BodyPosition goals aimed at you, and hops you 35-160 studs to flat,
+-- foothold-verified ground outside the pile while the tracking continues.
 --
 -- Toggle: F9. Manual test: getgenv().AntiFling.selfTest()
 -- Stats: getgenv().AntiFling.stats()
@@ -158,13 +163,16 @@ local CONFIG = {
     SwarmInterval = 0.06,         -- seconds between wide incoming-part scans
     SwarmRange = 72,              -- half-width of the incoming-part box
     SwarmHeight = 45,             -- half-height of that box
-    SwarmMaxParts = 220,          -- query cap
+    SwarmMaxParts = 280,          -- query cap
     SwarmMinSpeed = 60,           -- min speed (studs/s) treated as incoming
+    SwarmBigMinSpeed = 30,        -- min speed for big hazard parts (lava blocks,
+                                  -- contaminated map chunks)
     SwarmHorizon = 0.8,           -- seconds ahead for closest-approach prediction
     SwarmMinParts = 3,            -- incoming parts on a collision course that trigger evasion
     SwarmBigParts = 2,            -- ...or incoming parts at least SwarmBigSize
-    SwarmBigSize = 12,            -- part diagonal that counts as dangerous (avalanche block)
-    SwarmAimSize = 6,             -- min part diagonal checked for a tpua BodyPosition
+    SwarmBigSize = 12,            -- part diagonal that counts as dangerous (avalanche/lava block)
+    SwarmAimSize = 1,             -- min part diagonal checked for a tpua BodyPosition
+                                  -- (acid rain droplets can be tiny)
     SwarmAimRange = 48,           -- surface distance within which that check runs
     SwarmAimRadius = 16,          -- BodyPosition goal within this of you = aimed at you
     SwarmDodgeDistance = 85,      -- studs to relocate away from the pile
@@ -983,7 +991,7 @@ local function emergencyDodge(myChar, myRoot, now, threatList)
     overlapParams.MaxParts = 24
 
     local angles = {0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180}
-    local dists = {CONFIG.SwarmDodgeDistance, 65, 105, 50, 35}
+    local dists = {CONFIG.SwarmDodgeDistance, 65, 105, 50, 35, 130, 160}
     local chosen = nil
     for _, dist in ipairs(dists) do
         if not chosen then
@@ -1132,9 +1140,11 @@ local function scanSwarm(myChar, myRoot)
                 swarmLastPos[part] = {x = pos.X, y = pos.Y, z = pos.Z, at = now}
             end
             local frozenPin = part.Anchored and frozenParts[part] ~= nil
+            local minSp = pSize >= CONFIG.SwarmBigSize and CONFIG.SwarmBigMinSpeed
+                or CONFIG.SwarmMinSpeed
             -- anchored map geometry is only interesting once something moved
-            -- it (a CFrame-driven anchored block)
-            if (not part.Anchored) or frozenPin or dispSp >= CONFIG.SwarmMinSpeed then
+            -- it (a CFrame-driven anchored block / contaminated map piece)
+            if (not part.Anchored) or frozenPin or dispSp >= minSp then
                 local lin = part.AssemblyLinearVelocity
                 local sp = lin.Magnitude
                 local effX, effY, effZ = lin.X, lin.Y, lin.Z
@@ -1142,7 +1152,7 @@ local function scanSwarm(myChar, myRoot)
                     effX, effY, effZ = dispX, dispY, dispZ
                     sp = dispSp
                 end
-                if sp >= CONFIG.SwarmMinSpeed then
+                if sp >= minSp then
                     swarmRecent[part] = now
                 end
                 if sp >= CONFIG.FastThreatSpeed then
@@ -1152,8 +1162,7 @@ local function scanSwarm(myChar, myRoot)
                 local rv2 = rvx * rvx + rvy * rvy + rvz * rvz
                 local isIn = false
                 if rv2 >= 1 then
-                    local rsp2 = rv2
-                    if rsp2 >= CONFIG.SwarmMinSpeed * CONFIG.SwarmMinSpeed then
+                    if rv2 >= minSp * minSp then
                         local tCA = -(relx * rvx + rely * rvy + relz * rvz) / rv2
                         if tCA >= 0 and tCA <= CONFIG.SwarmHorizon then
                             local cx = relx + rvx * tCA
@@ -1329,16 +1338,18 @@ local function scanLooseParts(myChar, myRoot)
             local pSize = p.Size.Magnitude
             local rel = p.Position - myPosBox
             local surface = rel.Magnitude - pSize * 0.5
-            if sp2 >= CONFIG.SwarmMinSpeed * CONFIG.SwarmMinSpeed then
+            local minSp = pSize >= CONFIG.SwarmBigSize and CONFIG.SwarmBigMinSpeed
+                or CONFIG.LooseArmSpeed
+            if sp2 >= minSp * minSp then
                 swarmRecent[p] = now
             end
             local recentAt = swarmRecent[p]
-            if surface < 5 and (sp2 >= CONFIG.LooseArmSpeed * CONFIG.LooseArmSpeed
+            if surface < 6 and (sp2 >= minSp * minSp
                 or (recentAt and (now - recentAt) < 2)) then
                 closeParts = closeParts + 1
                 if pSize >= CONFIG.SwarmBigSize then closeBig = closeBig + 1 end
             end
-            if pSize >= 0.1 and incomingTo(p, myPosBox, myVelBox, 0.25, CONFIG.LooseArmSpeed) then
+            if pSize >= 0.1 and incomingTo(p, myPosBox, myVelBox, 0.25, minSp) then
                 incomingInBox = incomingInBox + 1
             end
             if sp2 >= CONFIG.FastThreatSpeed * CONFIG.FastThreatSpeed then
