@@ -101,12 +101,6 @@ local Catalog = {
     animOffCache = "AnimationSniperOffsaleCache.json",
 }
 
--- favorite pages + cleanup helpers; Default stays backed by the legacy files
-local Fav = {
-    file = "FavoritePages.json",
-    cleanConfirm = false,
-}
-
 -- ============ STATE ============ --
 local State = {
     tab = "emote",          -- "emote" | "animation" | "custom"
@@ -120,10 +114,6 @@ local State = {
     filteredAnims = {},
     favEmotes = {},
     favAnims = {},
-    favPages = {
-        emote = { Sets = { Default = {} }, Order = {"Default"}, Selected = "Default" },
-        animation = { Sets = { Default = {} }, Order = {"Default"}, Selected = "Default" },
-    },
     emoteMainData = {},
     emoteRobloxData = {},
     animPublicData = {},
@@ -132,7 +122,6 @@ local State = {
     isLoadingAnims = false,
     emoteFetchRunning = false,
     animFetchRunning = false,
-    cleaningFavorites = false,
     favSetVersion = 0,
     favFileName = "FavoriteEmotes.json",
     favAnimFileName = "FavoriteAnimation.json",
@@ -317,90 +306,6 @@ local function getNormalList()
     State.normalListCacheVersion = version
     State.normalListCacheMode = State.mode
     return result
-end
-
--- ============ FAVORITE PAGES (profiles) ============ --
--- Default stays backed by FavoriteEmotes.json / FavoriteAnimation.json so old
--- versions and manual edits still read it; extra named pages live in
--- FavoritePages.json. Each mode (emote / animation) has its own page list.
-Fav.normalizeEntries = function(list, mode)
-    local out = {}
-    if type(list) ~= "table" then return out end
-    for _, v in ipairs(list) do
-        if type(v) == "table" and v.id then
-            local entry = {
-                id = v.id,
-                name = v.name or ((mode == "animation" and "Anim_" or "Emote_") .. tostring(v.id)),
-            }
-            if mode == "animation" then entry.bundledItems = v.bundledItems end
-            out[#out + 1] = entry
-        end
-    end
-    return out
-end
-
-Fav.loadPages = function(mode, legacyFile)
-    local defaultList = Fav.normalizeEntries(loadFile(legacyFile), mode)
-    local pages = { Sets = { Default = defaultList }, Order = {"Default"}, Selected = "Default" }
-    local root = loadFile(Fav.file)
-    local saved = type(root) == "table" and root[mode == "animation" and "Anim" or "Emote"] or nil
-    if type(saved) == "table" then
-        local sets = saved.Sets
-        if type(sets) == "table" then
-            for name, data in pairs(sets) do
-                if type(name) == "string" and name ~= "" and name ~= "Default" and type(data) == "table" then
-                    pages.Sets[name] = Fav.normalizeEntries(data, mode)
-                end
-            end
-        end
-        if type(saved.Order) == "table" then
-            local order = {"Default"}
-            local seen = {Default = true}
-            for _, name in ipairs(saved.Order) do
-                if type(name) == "string" and name ~= "Default" and pages.Sets[name] and not seen[name] then
-                    seen[name] = true
-                    order[#order + 1] = name
-                end
-            end
-            local extra = {}
-            for name in pairs(pages.Sets) do
-                if not seen[name] then extra[#extra + 1] = name end
-            end
-            table.sort(extra, function(a, b) return a:lower() < b:lower() end)
-            for _, name in ipairs(extra) do order[#order + 1] = name end
-            pages.Order = order
-        else
-            local extra = {}
-            for name in pairs(pages.Sets) do
-                if name ~= "Default" then extra[#extra + 1] = name end
-            end
-            table.sort(extra, function(a, b) return a:lower() < b:lower() end)
-            for _, name in ipairs(extra) do pages.Order[#pages.Order + 1] = name end
-        end
-        if type(saved.Selected) == "string" and pages.Sets[saved.Selected] then
-            pages.Selected = saved.Selected
-        end
-    end
-    return pages
-end
-
-Fav.saveMode = function(mode)
-    local pages = State.favPages[mode]
-    if not pages then return end
-    local legacyFile = mode == "animation" and State.favAnimFileName or State.favFileName
-    saveFile(legacyFile, pages.Sets.Default or {})
-    local root = loadFile(Fav.file)
-    if type(root) ~= "table" then root = {} end
-    local extraSets = {}
-    for name, list in pairs(pages.Sets) do
-        if name ~= "Default" then extraSets[name] = list end
-    end
-    root[mode == "animation" and "Anim" or "Emote"] = {
-        Order = pages.Order,
-        Selected = pages.Selected,
-        Sets = extraSets,
-    }
-    saveFile(Fav.file, root)
 end
 
 -- ============ EMOTE PLAYBACK ============ --
@@ -1392,44 +1297,6 @@ PageRight.AnchorPoint = Vector2.new(1, 0.5)
 PageRight.Parent = PageFrame
 styleButton(PageRight, ">")
 
--- favorite page selector (left) + clean deleted favorites (right)
-UI.FavPageBtn = Instance.new("TextButton")
-UI.FavPageBtn.Size = UDim2.new(0.30, 0, 0.88, 0)
-UI.FavPageBtn.Position = UDim2.new(0, 0, 0.5, 0)
-UI.FavPageBtn.AnchorPoint = Vector2.new(0, 0.5)
-UI.FavPageBtn.Parent = PageFrame
-styleButton(UI.FavPageBtn, "Page: Default", 11)
-UI.FavPageBtn.TextTruncate = Enum.TextTruncate.AtEnd
-UI.FavPageBtn.MouseButton1Click:Connect(function()
-    if Fav.openPanel then Fav.openPanel() end
-end)
-
-UI.CleanBtn = Instance.new("TextButton")
-UI.CleanBtn.Size = UDim2.new(0.30, 0, 0.88, 0)
-UI.CleanBtn.Position = UDim2.new(1, 0, 0.5, 0)
-UI.CleanBtn.AnchorPoint = Vector2.new(1, 0.5)
-UI.CleanBtn.Parent = PageFrame
-styleButton(UI.CleanBtn, "Clean Favorites", 11)
-UI.CleanBtn.MouseButton1Click:Connect(function()
-    local btn = UI.CleanBtn
-    if State.cleaningFavorites then return end
-    if not Fav.cleanConfirm then
-        Fav.cleanConfirm = true
-        btn.Text = "CONFIRM?"
-        btn.BackgroundColor3 = Color3.fromRGB(255, 140, 30)
-        task.delay(3, function()
-            if Fav.cleanConfirm and not State.cleaningFavorites and Runtime.alive and Fav.resetCleanButton then
-                Fav.resetCleanButton()
-            end
-        end)
-        return
-    end
-    Fav.cleanConfirm = false
-    btn.Text = "Clean Favorites"
-    btn.BackgroundColor3 = Color3.new(0, 0, 0)
-    if Fav.cleanDeleted then Fav.cleanDeleted() end
-end)
-
 local CustomActions = Instance.new("Frame")
 CustomActions.BackgroundTransparency = 1
 CustomActions.Size = UDim2.new(1, 0, 1, 0)
@@ -1533,188 +1400,6 @@ end
 makeSortOption(1, "Favorites First", "favfirst")
 makeSortOption(2, "A - Z", "az")
 makeSortOption(3, "Z - A", "za")
-
--- --- Favorite pages panel ---
-Fav.ui = {}
-
-Fav.trimName = function(s)
-    s = tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")
-    if #s > 32 then s = s:sub(1, 32) end
-    return s
-end
-
-Fav.ui.Panel = Instance.new("Frame")
-Fav.ui.Panel.Name = "FavoritePagesPanel"
-Fav.ui.Panel.Visible = false
-Fav.ui.Panel.AnchorPoint = Vector2.new(0.5, 0.5)
-Fav.ui.Panel.Position = UDim2.new(0.5, 0, 0.5, 0)
-Fav.ui.Panel.Size = UDim2.new(0.62, 0, 0.72, 0)
-Fav.ui.Panel.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
-Fav.ui.Panel.BackgroundTransparency = 0.04
-Fav.ui.Panel.BorderSizePixel = 0
-Fav.ui.Panel.Active = true
-Fav.ui.Panel.ZIndex = 200
-Fav.ui.Panel.Parent = BackFrame
-newCorner(Fav.ui.Panel, 8)
-
-Fav.ui.Title = Instance.new("TextLabel")
-Fav.ui.Title.BackgroundTransparency = 1
-Fav.ui.Title.Position = UDim2.new(0, 14, 0, 10)
-Fav.ui.Title.Size = UDim2.new(1, -70, 0, 26)
-Fav.ui.Title.Font = Enum.Font.GothamBold
-Fav.ui.Title.Text = "FAVORITE PAGES"
-Fav.ui.Title.TextColor3 = Color3.new(1, 1, 1)
-Fav.ui.Title.TextSize = 14
-Fav.ui.Title.TextXAlignment = Enum.TextXAlignment.Left
-Fav.ui.Title.Parent = Fav.ui.Panel
-
-Fav.ui.Close = Instance.new("TextButton")
-Fav.ui.Close.Size = UDim2.new(0, 28, 0, 28)
-Fav.ui.Close.Position = UDim2.new(1, -38, 0, 8)
-Fav.ui.Close.Parent = Fav.ui.Panel
-styleButton(Fav.ui.Close, "X", 12)
-Fav.ui.Close.MouseButton1Click:Connect(function()
-    if Fav.closePanel then Fav.closePanel() end
-end)
-
-Fav.ui.List = Instance.new("ScrollingFrame")
-Fav.ui.List.Name = "PageList"
-Fav.ui.List.Position = UDim2.new(0, 12, 0, 44)
-Fav.ui.List.Size = UDim2.new(1, -24, 0.45, 0)
-Fav.ui.List.BackgroundTransparency = 1
-Fav.ui.List.BorderSizePixel = 0
-Fav.ui.List.CanvasSize = UDim2.new(0, 0, 0, 0)
-Fav.ui.List.AutomaticCanvasSize = Enum.AutomaticSize.Y
-Fav.ui.List.ScrollBarThickness = 3
-Fav.ui.List.ScrollBarImageColor3 = Color3.fromRGB(110, 110, 110)
-Fav.ui.List.Parent = Fav.ui.Panel
-
-Fav.ui.ListLayout = Instance.new("UIListLayout")
-Fav.ui.ListLayout.Padding = UDim.new(0, 3)
-Fav.ui.ListLayout.SortOrder = Enum.SortOrder.LayoutOrder
-Fav.ui.ListLayout.Parent = Fav.ui.List
-
-Fav.ui.NameBox = Instance.new("TextBox")
-Fav.ui.NameBox.BackgroundColor3 = Color3.new(0, 0, 0)
-Fav.ui.NameBox.BackgroundTransparency = 0.15
-Fav.ui.NameBox.BorderSizePixel = 0
-Fav.ui.NameBox.Position = UDim2.new(0, 12, 0.62, 0)
-Fav.ui.NameBox.Size = UDim2.new(1, -24, 0, 28)
-Fav.ui.NameBox.Font = Enum.Font.Gotham
-Fav.ui.NameBox.PlaceholderText = "Page name (new or rename)..."
-Fav.ui.NameBox.PlaceholderColor3 = Color3.fromRGB(140, 140, 140)
-Fav.ui.NameBox.Text = ""
-Fav.ui.NameBox.TextColor3 = Color3.new(1, 1, 1)
-Fav.ui.NameBox.TextSize = 12
-Fav.ui.NameBox.ClearTextOnFocus = false
-Fav.ui.NameBox.Parent = Fav.ui.Panel
-newCorner(Fav.ui.NameBox, 4)
-
-Fav.ui.BtnRow = Instance.new("Frame")
-Fav.ui.BtnRow.BackgroundTransparency = 1
-Fav.ui.BtnRow.Position = UDim2.new(0, 12, 0.62, 34)
-Fav.ui.BtnRow.Size = UDim2.new(1, -24, 0, 30)
-Fav.ui.BtnRow.Parent = Fav.ui.Panel
-
-Fav.ui.BtnLayout = Instance.new("UIListLayout")
-Fav.ui.BtnLayout.FillDirection = Enum.FillDirection.Horizontal
-Fav.ui.BtnLayout.Padding = UDim.new(0, 6)
-Fav.ui.BtnLayout.SortOrder = Enum.SortOrder.LayoutOrder
-Fav.ui.BtnLayout.Parent = Fav.ui.BtnRow
-
-Fav.ui.NewBtn = Instance.new("TextButton")
-Fav.ui.NewBtn.LayoutOrder = 1
-Fav.ui.NewBtn.Size = UDim2.new(0.32, 0, 1, 0)
-Fav.ui.NewBtn.Parent = Fav.ui.BtnRow
-styleButton(Fav.ui.NewBtn, "New", 12)
-Fav.ui.NewBtn.BackgroundColor3 = Color3.fromRGB(0, 110, 200)
-
-Fav.ui.RenameBtn = Instance.new("TextButton")
-Fav.ui.RenameBtn.LayoutOrder = 2
-Fav.ui.RenameBtn.Size = UDim2.new(0.32, 0, 1, 0)
-Fav.ui.RenameBtn.Parent = Fav.ui.BtnRow
-styleButton(Fav.ui.RenameBtn, "Rename", 12)
-Fav.ui.RenameBtn.BackgroundColor3 = Color3.fromRGB(95, 95, 105)
-
-Fav.ui.DeleteBtn = Instance.new("TextButton")
-Fav.ui.DeleteBtn.LayoutOrder = 3
-Fav.ui.DeleteBtn.Size = UDim2.new(0.32, 0, 1, 0)
-Fav.ui.DeleteBtn.Parent = Fav.ui.BtnRow
-styleButton(Fav.ui.DeleteBtn, "Delete", 12)
-Fav.ui.DeleteBtn.BackgroundColor3 = Color3.fromRGB(160, 45, 45)
-
-Fav.ui.Hint = Instance.new("TextLabel")
-Fav.ui.Hint.BackgroundTransparency = 1
-Fav.ui.Hint.Position = UDim2.new(0, 14, 0.62, 70)
-Fav.ui.Hint.Size = UDim2.new(1, -28, 0, 18)
-Fav.ui.Hint.Font = Enum.Font.Gotham
-Fav.ui.Hint.Text = "Default is permanent. Click a page to switch."
-Fav.ui.Hint.TextColor3 = Color3.fromRGB(150, 150, 150)
-Fav.ui.Hint.TextSize = 10
-Fav.ui.Hint.TextXAlignment = Enum.TextXAlignment.Left
-Fav.ui.Hint.Parent = Fav.ui.Panel
-
-Fav.ui.NewBtn.MouseButton1Click:Connect(function()
-    local mode = State.mode == "animation" and "animation" or "emote"
-    local pages = State.favPages[mode]
-    local name = Fav.trimName(Fav.ui.NameBox.Text)
-    if name == "" then notify("Favorites", "Type a page name first", 2); return end
-    if pages.Sets[name] then notify("Favorites", "Page already exists: " .. name, 2); return end
-    pages.Sets[name] = {}
-    pages.Order[#pages.Order + 1] = name
-    table.sort(pages.Order, function(a, b)
-        if a == "Default" then return true end
-        if b == "Default" then return false end
-        return a:lower() < b:lower()
-    end)
-    Fav.ui.NameBox.Text = ""
-    Fav.switchPage(name)
-    Fav.renderPanel()
-end)
-
-Fav.ui.RenameBtn.MouseButton1Click:Connect(function()
-    local mode = State.mode == "animation" and "animation" or "emote"
-    local pages = State.favPages[mode]
-    local old = pages.Selected
-    if old == "Default" then notify("Favorites", "Default cannot be renamed", 2); return end
-    local name = Fav.trimName(Fav.ui.NameBox.Text)
-    if name == "" then notify("Favorites", "Type a new page name first", 2); return end
-    if name == old then notify("Favorites", "That is already the page name", 2); return end
-    if pages.Sets[name] then notify("Favorites", "Page already exists: " .. name, 2); return end
-    pages.Sets[name] = pages.Sets[old]
-    pages.Sets[old] = nil
-    for i, n in ipairs(pages.Order) do
-        if n == old then pages.Order[i] = name; break end
-    end
-    pages.Selected = name
-    Fav.ui.NameBox.Text = ""
-    Fav.saveMode(mode)
-    Fav.paintButton()
-    Fav.renderPanel()
-    notify("Favorites", "Renamed page to: " .. name, 2)
-end)
-
-Fav.ui.DeleteBtn.MouseButton1Click:Connect(function()
-    local mode = State.mode == "animation" and "animation" or "emote"
-    local pages = State.favPages[mode]
-    local old = pages.Selected
-    if old == "Default" then notify("Favorites", "Default cannot be deleted", 2); return end
-    pages.Sets[old] = nil
-    for i = #pages.Order, 1, -1 do
-        if pages.Order[i] == old then table.remove(pages.Order, i) end
-    end
-    pages.Selected = "Default"
-    if mode == "animation" then State.favAnims = pages.Sets.Default else State.favEmotes = pages.Sets.Default end
-    Fav.saveMode(mode)
-    rebuildFavLookup()
-    State.currentPage = 1
-    State.cacheDirty = true
-    Fav.ui.NameBox.Text = ""
-    Fav.paintButton()
-    Fav.renderPanel()
-    if ScreenGui.Enabled then refreshGrid() end
-    notify("Favorites", "Deleted page: " .. old, 2)
-end)
 
 -- ============ GRID POOL ============ --
 local buttonPool = {}
@@ -1888,246 +1573,9 @@ toggleFav = function(id, name, bundled)
         notify("Favorites", "Added: " .. tostring(name), 2)
     end
 
-    Fav.saveMode(State.mode)
+    saveFile(State.mode == "animation" and State.favAnimFileName or State.favFileName, list)
     rebuildFavLookup()
     refreshGrid()
-end
-
--- ============ FAVORITE PAGES UI / CLEAN ============ --
-Fav.paintButton = function()
-    local mode = State.mode == "animation" and "animation" or "emote"
-    local pages = State.favPages[mode]
-    local name = pages and pages.Selected or "Default"
-    UI.FavPageBtn.Text = "Page: " .. tostring(name)
-end
-
-Fav.switchPage = function(name)
-    local mode = State.mode == "animation" and "animation" or "emote"
-    local pages = State.favPages[mode]
-    if not pages or not pages.Sets[name] then return end
-    pages.Selected = name
-    if mode == "animation" then
-        State.favAnims = pages.Sets[name]
-    else
-        State.favEmotes = pages.Sets[name]
-    end
-    Fav.saveMode(mode)
-    rebuildFavLookup()
-    State.currentPage = 1
-    State.cacheDirty = true
-    Fav.paintButton()
-    if ScreenGui.Enabled then refreshGrid() end
-    notify("Favorites", (mode == "animation" and "Animation" or "Emote") .. " page: " .. name, 2)
-end
-
-Fav.closePanel = function()
-    Fav.ui.Panel.Visible = false
-end
-
-Fav.renderPanel = function()
-    local mode = State.mode == "animation" and "animation" or "emote"
-    local pages = State.favPages[mode]
-    Fav.ui.Title.Text = "FAVORITE PAGES - " .. (mode == "animation" and "ANIMATIONS" or "EMOTES")
-    for _, child in ipairs(Fav.ui.List:GetChildren()) do
-        if child:IsA("TextButton") then child:Destroy() end
-    end
-    for idx, name in ipairs(pages.Order) do
-        local pageName = name
-        local list = pages.Sets[pageName] or {}
-        local row = Instance.new("TextButton")
-        row.Name = "PageRow_" .. idx
-        row.LayoutOrder = idx
-        row.Size = UDim2.new(1, -4, 0, 30)
-        row.BorderSizePixel = 0
-        row.BackgroundColor3 = pageName == pages.Selected and Color3.fromRGB(200, 110, 180) or Color3.fromRGB(32, 32, 36)
-        row.BackgroundTransparency = pageName == pages.Selected and 0.15 or 0.05
-        row.Font = Enum.Font.GothamBold
-        row.Text = (pageName == pages.Selected and "  > " or "    ") .. pageName .. "  (" .. #list .. ")"
-        row.TextColor3 = Color3.new(1, 1, 1)
-        row.TextSize = 12
-        row.TextXAlignment = Enum.TextXAlignment.Left
-        row.TextTruncate = Enum.TextTruncate.AtEnd
-        newCorner(row, 4)
-        row.Parent = Fav.ui.List
-        row.MouseButton1Click:Connect(function()
-            if pageName == pages.Selected then
-                Fav.closePanel()
-                return
-            end
-            Fav.switchPage(pageName)
-            Fav.closePanel()
-        end)
-    end
-    Fav.ui.List.CanvasPosition = Vector2.new(0, 0)
-end
-
-Fav.openPanel = function()
-    if State.tab == "custom" then return end
-    SortFrame.Visible = false
-    Fav.ui.NameBox.Text = ""
-    Fav.renderPanel()
-    Fav.ui.Panel.Visible = true
-end
-
-Fav.resetCleanButton = function()
-    Fav.cleanConfirm = false
-    UI.CleanBtn.Text = "Clean Favorites"
-    UI.CleanBtn.BackgroundColor3 = Color3.new(0, 0, 0)
-end
-
-Fav.cleanDeleted = function()
-    if State.cleaningFavorites then return end
-
-    local emoteIds = {}
-    local animIds = {}
-    local ep = State.favPages.emote
-    local ap = State.favPages.animation
-    if ep then
-        for _, list in pairs(ep.Sets) do
-            if type(list) == "table" then
-                for _, fav in ipairs(list) do
-                    local n = fav and tonumber(fav.id)
-                    if n and n > 0 then emoteIds[tostring(n)] = true end
-                end
-            end
-        end
-    end
-    if ap then
-        for _, list in pairs(ap.Sets) do
-            if type(list) == "table" then
-                for _, fav in ipairs(list) do
-                    local n = fav and tonumber(fav.id)
-                    if n and n > 0 then animIds[tostring(n)] = true end
-                end
-            end
-        end
-    end
-
-    local emoteIdList = {}
-    for id in pairs(emoteIds) do emoteIdList[#emoteIdList + 1] = id end
-    local animIdList = {}
-    for id in pairs(animIds) do animIdList[#animIdList + 1] = id end
-    local totalChecks = #emoteIdList + #animIdList
-    if totalChecks == 0 then
-        notify("Clean Favorites", "No favorites to check!", 3)
-        Fav.resetCleanButton()
-        return
-    end
-
-    State.cleaningFavorites = true
-    UI.CleanBtn.Text = "0%"
-    UI.CleanBtn.BackgroundColor3 = Color3.fromRGB(0, 180, 90)
-    notify("Clean Favorites", "Checking " .. totalChecks .. " favorites...", 3)
-
-    spawnTask(function()
-        local deletedEmotes = {}
-        local deletedAnims = {}
-        local checked = 0
-
-        local function updateProgress()
-            if UI.CleanBtn and UI.CleanBtn.Parent then
-                UI.CleanBtn.Text = math.floor((checked / totalChecks) * 100) .. "%"
-            end
-        end
-
-        local function getThumbJson(url)
-            local body = nil
-            local ok, res = pcall(function() return game:HttpGet(url) end)
-            if ok and type(res) == "string" and #res > 0 then body = res end
-            if not body then
-                local ok2, res2 = pcall(function() return HttpService:GetAsync(url) end)
-                if ok2 and type(res2) == "string" and #res2 > 0 then body = res2 end
-            end
-            if not body then return nil end
-            local ok3, parsed = pcall(function() return HttpService:JSONDecode(body) end)
-            if ok3 and type(parsed) == "table" then return parsed end
-            return nil
-        end
-
-        local function checkBatch(ids, isBundle, deletedOut)
-            local url
-            if isBundle then
-                url = "https://thumbnails.roblox.com/v1/bundles/thumbnails?bundleIds=" .. table.concat(ids, ",") .. "&size=420x420&format=Png"
-            else
-                url = "https://thumbnails.roblox.com/v1/assets?assetIds=" .. table.concat(ids, ",") .. "&size=420x420&format=Png"
-            end
-            local parsed = getThumbJson(url)
-            if parsed and type(parsed.data) == "table" then
-                for _, entry in ipairs(parsed.data) do
-                    local targetId = tostring(entry.targetId)
-                    if entry.state == "Blocked" or entry.state == "Error" or not entry.imageUrl or entry.imageUrl == "" then
-                        deletedOut[targetId] = true
-                    end
-                end
-            end
-            task.wait(0.05)
-        end
-
-        local BATCH = 50
-        for i = 1, #emoteIdList, BATCH do
-            local chunk = {}
-            for j = i, math.min(i + BATCH - 1, #emoteIdList) do chunk[#chunk + 1] = emoteIdList[j] end
-            checkBatch(chunk, false, deletedEmotes)
-            checked = checked + #chunk
-            updateProgress()
-        end
-        for i = 1, #animIdList, BATCH do
-            local chunk = {}
-            for j = i, math.min(i + BATCH - 1, #animIdList) do chunk[#chunk + 1] = animIdList[j] end
-            checkBatch(chunk, true, deletedAnims)
-            checked = checked + #chunk
-            updateProgress()
-        end
-
-        local function prunePages(mode, deletedMap)
-            local pages = State.favPages[mode]
-            local removed = 0
-            if not pages then return 0 end
-            for name, list in pairs(pages.Sets) do
-                if type(list) == "table" then
-                    local newList = {}
-                    for _, fav in ipairs(list) do
-                        local idKey = fav and fav.id and tostring(fav.id)
-                        if idKey and deletedMap[idKey] then
-                            removed = removed + 1
-                        elseif fav then
-                            newList[#newList + 1] = fav
-                        end
-                    end
-                    pages.Sets[name] = newList
-                end
-            end
-            local selected = pages.Selected
-            if not pages.Sets[selected] then
-                selected = "Default"
-                pages.Selected = "Default"
-            end
-            if mode == "animation" then
-                State.favAnims = pages.Sets[selected]
-            else
-                State.favEmotes = pages.Sets[selected]
-            end
-            return removed
-        end
-
-        local removedEmotes = prunePages("emote", deletedEmotes)
-        local removedAnims = prunePages("animation", deletedAnims)
-        Fav.saveMode("emote")
-        Fav.saveMode("animation")
-        rebuildFavLookup()
-        State.currentPage = 1
-        State.cacheDirty = true
-        if ScreenGui.Enabled and State.tab ~= "custom" then
-            if SearchBar.Text ~= "" then
-                pcall(function() searchItems(SearchBar.Text) end)
-            else
-                refreshGrid()
-            end
-        end
-        State.cleaningFavorites = false
-        Fav.resetCleanButton()
-        notify("Clean Favorites", "Removed " .. removedEmotes .. " emote(s) & " .. removedAnims .. " animation(s)", 5)
-    end)
 end
 
 -- ============ TEXT MATCH ============ --
@@ -2385,8 +1833,6 @@ setTab = function(key)
     PageFrame.Visible = gridTab
     CustomActions.Visible = not gridTab
     EmoteName.Visible = gridTab
-    if Fav.closePanel then Fav.closePanel() end
-    if gridTab and Fav.paintButton then Fav.paintButton() end
 
     if key == "emote" and #State.emotesData == 0 then
         fetchEmotes()
@@ -3280,7 +2726,6 @@ local function showMenu()
     ScreenGui.Enabled = true
     GuiService:SetEmotesMenuOpen(false)
     SortFrame.Visible = false
-    if Fav.closePanel then Fav.closePanel() end
     paintAutoReapply()
     paintModeButton()
     if State.tab == "custom" then refreshCustomLabels() end
@@ -3307,7 +2752,6 @@ ScreenGui:GetPropertyChangedSignal("Enabled"):Connect(function()
         showMenu()
     else
         SortFrame.Visible = false
-        if Fav.closePanel then Fav.closePanel() end
         if PickerFrame.Visible then closePicker() end
         if inputconnect then pcall(function() inputconnect:Disconnect() end); inputconnect = nil end
     end
@@ -3377,13 +2821,27 @@ spawnTask(function()
     paintModeButton()
     paintTabs()
 
-    State.favPages.emote = Fav.loadPages("emote", State.favFileName)
-    State.favPages.animation = Fav.loadPages("animation", State.favAnimFileName)
-    State.favEmotes = State.favPages.emote.Sets[State.favPages.emote.Selected] or {}
-    State.favAnims = State.favPages.animation.Sets[State.favPages.animation.Selected] or {}
+    local rawEmoteFavs = loadFile(State.favFileName)
+    State.favEmotes = {}
+    if type(rawEmoteFavs) == "table" then
+        for _, v in ipairs(rawEmoteFavs) do
+            if type(v) == "table" and v.id then
+                State.favEmotes[#State.favEmotes + 1] = {id = v.id, name = v.name or ("Emote_" .. tostring(v.id))}
+            end
+        end
+    end
+
+    local rawAnimFavs = loadFile(State.favAnimFileName)
+    State.favAnims = {}
+    if type(rawAnimFavs) == "table" then
+        for _, v in ipairs(rawAnimFavs) do
+            if type(v) == "table" and v.id then
+                State.favAnims[#State.favAnims + 1] = {id = v.id, name = v.name or ("Anim_" .. tostring(v.id)), bundledItems = v.bundledItems}
+            end
+        end
+    end
 
     rebuildFavLookup()
-    Fav.paintButton()
     loadLastAnim()
     fetchEmotes()
     fetchAnims()
