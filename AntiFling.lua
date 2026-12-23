@@ -16,15 +16,17 @@
 -- suspend that stand-down: the loose scan stays at 0.03 s, widens to a
 -- 112x80x112 ghost box, and freeze-pin plus the full ownership claim stay on.
 -- Follower / incoming-part stop guard (tpua-style scripts, any disaster:
--- Avalanche blocks, Volcano lava blocks, Acid Rain droplets and contaminated
--- map pieces): NO character teleports and NO noclip on frozen parts. Every
--- unanchored part incoming, BodyPosition-aimed, close-moving, newly spawned
--- near you, or inside the guard box during a disaster lock is zeroed,
--- stripped of driving movers, pushed clear if too close and freeze-pinned
--- (anchored, solid) in place. Ownership is taken globally (workspace focus +
--- SimulationRadius math.huge, the Super Ring trick) while stops are fresh,
--- then narrowed to StopClaimRadius around you so pins stay ours and the stop
--- replicates to the server.
+-- Avalanche snow chunks, Volcano lava blocks, Acid Rain droplets): NO
+-- character teleports and NO noclip on frozen parts. Every unanchored part
+-- that is incoming on a collision course, driven by a BodyPosition/Align
+-- goal aimed at you, close and moving, moving toward you, or freshly spawned
+-- near you is zeroed, stripped of driving movers, pushed clear only if it is
+-- a small hazard already touching you, and freeze-pinned (anchored, solid)
+-- in place. Map slabs, houses, big assemblies and already-anchored world
+-- geometry are never pushed, pinned or moved. Ownership is claimed the Super
+-- Ring way around YOUR root (SimulationRadius=StopClaimRadius + ReplicationFocus
+-- = root, reasserted while the guard is hot) so the server makes this client
+-- the simulator and the pin replicates; it never uses workspace focus.
 --
 -- Toggle: F9. Manual test: getgenv().AntiFling.selfTest()
 -- Stats: getgenv().AntiFling.stats()
@@ -155,15 +157,14 @@ local CONFIG = {
     -- tpua / disaster follower stop guard: Infinite Yield's `tpua <player>`
     -- (and custom variants) put a BodyPosition / velocity / CFrame driver on
     -- every unanchored BasePart aimed at the target. The character is never
-    -- moved and stopped parts are NOT made non-collidable: every unanchored
-    -- part near you is stopped in place solid -- velocity zeroed, driving
-    -- movers/constraints neutralized, pushed out of touching range if too
-    -- close, and freeze-pinned (anchored + CFrame held). While the stop lock
-    -- is active (storm/disaster or recent stop) every unanchored part in the
-    -- box is frozen, not just the ones on a predicted path. Ownership is
-    -- claimed globally (workspace focus + SimulationRadius=math.huge, the
-    -- Super Ring trick) while stops are fresh, then with StopClaimRadius so
-    -- the client owns the parts and the stop replicates to the server.
+    -- moved and stopped parts remain solid. Only actual threats are stopped:
+    -- unanchored parts on a collision course, BodyPosition-aimed at us,
+    -- moving close, closing on us, or freshly spawned near us. Map slabs and
+    -- big assemblies (houses, buildings) are never touched, so the map cannot
+    -- float or freeze mid-collapse. Ownership is claimed around our root
+    -- (ReplicationFocus=root, SimulationRadius=StopClaimRadius) every 0.1 s
+    -- while the guard is hot, the Super Ring trick, so the server makes this
+    -- client the simulator and the pin replicates.
     StopIncomingGuard = true,
     StopInterval = 0.06,          -- seconds between incoming-part scans
     StopRange = 80,               -- half-width of the active incoming-part box
@@ -172,20 +173,21 @@ local CONFIG = {
     StopCalmHeight = 45,
     StopMaxParts = 800,           -- query cap (was 280; Volcano fields exceed it)
     StopMinSpeed = 4,             -- min speed (studs/s) stopped near you
-    StopBigMinSpeed = 2,          -- ...for big hazard parts (lava blocks, map chunks)
+    StopBigMinSpeed = 2,          -- ...for big hazard parts (lava blocks, snow chunks)
     StopHorizon = 1.5,            -- seconds ahead for closest-approach prediction
     StopBigSize = 12,             -- part diagonal that counts as a hazard block
     StopAimSize = 0.5,            -- min part diagonal checked for a BodyPosition
     StopAimRange = 56,            -- surface distance within which that check runs
     StopAimRadius = 18,           -- BodyPosition goal within this of you = aimed at you
     StopCloseRadius = 18,         -- surface distance where any moving unanchored part is stopped
-    StopPushClear = 12,           -- stopped parts are pushed to at least this surface clearance
-    StopLockHold = 1.0,           -- seconds the freeze-everything-unanchored lock stays after a stop
-    StopPinsPerScan = 40,         -- pin attempts per scan (ghost/zero is unbounded)
-    StopClaimRadius = 200,        -- root SimulationRadius while stop pins are held
-    StopSpawnRange = 180,         -- new unanchored parts spawn within this half-width
-    StopSpawnHeight = 140,        -- ...and this half-height are stopped on sight
-    StopGlobalClaimHold = 0.8,    -- seconds of full workspace ownership claim after a stop
+    StopPushClear = 12,           -- small hazards inside touching range are moved to this clearance
+    StopPushMaxSize = 24,         -- only parts this small are ever pushed clear
+    StopMaxHazardSize = 40,       -- parts bigger than this (map slabs, houses) are never touched
+    StopLockHold = 1.0,           -- seconds the active stop box stays after a stop
+    StopPinsPerScan = 40,         -- pin attempts per scan (zero/neutralize unbounded)
+    StopClaimRadius = 320,        -- SimulationRadius around our root while hot
+    StopSpawnRange = 80,          -- new unanchored parts spawned within this half-width...
+    StopSpawnHeight = 70,         -- ...and this half-height are stopped on sight
 
     -- Writing Visible=false into Roblox's escape-menu clipping shield is NOT
     -- safe: the CoreScript keeps its own state, the MenuContainer stays up and
@@ -524,19 +526,6 @@ local function applySimClaim(root, radius)
     end
 end
 
--- Super Ring / tornado ownership takeover: focus the whole workspace and make
--- the simulation radius unbounded so the server hands this client ownership of
--- every unowned unanchored assembly in the map (used while a stop wave is
--- fresh, then narrowed back to the root claim so pinned parts stay ours).
-local function applyGlobalClaim()
-    if type(sethiddenproperty) ~= "function" then return end
-    applySimRadius(math.huge)
-    local okFocus, cur = pcall(function() return player.ReplicationFocus end)
-    if not okFocus or cur ~= workspace then
-        pcall(function() player.ReplicationFocus = workspace end)
-    end
-end
-
 local function releaseSimClaim()
     if not simClaimed then return end
     simClaimed = false
@@ -611,6 +600,7 @@ local function releaseFrozenBatch(limit)
     for part, rec in pairs(frozenParts) do
         if done >= limit then break end
         frozenParts[part] = nil
+        stopPinned[part] = nil
         frozenCountNum = math.max(0, frozenCountNum - 1)
         done = done + 1
         if part.Parent then
@@ -677,6 +667,7 @@ local function restoreLooseGhosted()
     for _, part in ipairs(frozen) do
         local rec = frozenParts[part]
         frozenParts[part] = nil
+        stopPinned[part] = nil
         if rec then
             pcall(function()
                 if part.Parent then part.Anchored = rec.origAnchored end
@@ -808,7 +799,7 @@ local function tryPinPart(part, now, charSet, force)
     -- frame (freeze=1070 ms measured with AntiFling.perf)
     local okConn, connected = pcall(function() return part:GetConnectedParts(false) end)
     if okConn and connected then
-        if not force and #connected > CONFIG.FreezeMaxAssemblyParts then
+        if #connected > CONFIG.FreezeMaxAssemblyParts then
             machinerySkip[part] = now + 2
             if par then machinerySkip[par] = now + 2 end
             return false
@@ -836,7 +827,7 @@ local function tryPinPart(part, now, charSet, force)
             if cp ~= part then table.insert(toPin, cp) end
         end
         local dx, dy, dz = mxx - mnx, mxy - mny, mxz - mnz
-        if not force and math.sqrt(dx * dx + dy * dy + dz * dz) > CONFIG.FreezeMaxAssemblySpan then
+        if math.sqrt(dx * dx + dy * dy + dz * dz) > CONFIG.FreezeMaxAssemblySpan then
             machinerySkip[part] = now + 2
             if par then machinerySkip[par] = now + 2 end
             return false
@@ -879,25 +870,23 @@ end
 -- ============ STOP-INCOMING GUARD (tpua / disaster followers) ============ --
 -- Infinite Yield's tpua and its custom variants drag unanchored BaseParts at
 -- the target with BodyPosition / velocity / CFrame drivers. The character is
--- NEVER moved here and stopped parts are NOT ghosted: they stay solid. Every
--- unanchored part that is on a collision course, carries a BodyPosition goal
--- on the character, is moving right beside the character, or is simply inside
--- the guard box while a disaster/stop lock is active is stopped in place:
--- driving movers neutralised, velocity zeroed, pushed to a safe clearance if
--- it got too close, and freeze-pinned (anchored + CFrame held). New unanchored
--- parts spawned near us are queued from workspace.DescendantAdded and stopped
--- on the next scan. The first stop claims the whole workspace (ReplicationFocus
--- = workspace, SimulationRadius = math.huge, the Super Ring trick) so our
--- client owns the parts and the stop replicates; once the stop wave is fresh
--- the claim narrows to StopClaimRadius around the root, keeping pinned parts
--- ours. Player rigs and already-anchored world geometry are never touched.
+-- NEVER moved here and stopped parts are NOT ghosted: they stay solid. Only
+-- threatening unanchored parts are stopped in place: collision-course
+-- prediction, BodyPosition/AlignPosition goal on the character, close and
+-- moving, closing relative velocity, or freshly spawned near us. Driving
+-- movers are neutralised, velocity zeroed, tiny hazards inside touching range
+-- are pushed horizontally clear, and the part is freeze-pinned (anchored +
+-- CFrame held). Big parts (map slabs, houses) and big assemblies are skipped
+-- so the world map is never pushed, pinned or made to float. Ownership is
+-- claimed around OUR root (ReplicationFocus=root, SimulationRadius=
+-- StopClaimRadius, reasserted every 0.1 s while hot) so the server makes this
+-- client the simulator and the pin replicates; never workspace focus.
 local stopParams, stopParamsChar, stopFilterVersion = nil, nil, -1
 local lastStopScan = 0
 local stopRecent = setmetatable({}, {__mode = "k"}) -- part -> last time stopped
 local stopLastPos = setmetatable({}, {__mode = "k"}) -- part -> {x,y,z,at} displacement speed
 local stopNeutralized = setmetatable({}, {__mode = "k"}) -- part -> last mover neutralise
-local stopLockUntil = 0   -- freeze-every-unanchored window after a stop
-local stopGlobalUntil = 0 -- workspace-wide ownership claim window
+local stopLockUntil = 0   -- active stop box window after a stop
 
 -- new unanchored parts spawned near us (volcano/lava blocks, avalanche snow,
 -- acid rain droplets): queued on DescendantAdded and stopped on the next scan
@@ -960,29 +949,29 @@ local function unGhostStoppedPart(part)
     if part.Parent then pcall(writeCollide, part, rec.collide, rec.touch) end
 end
 
--- Push a part that is inside touching distance out to StopPushClear studs of
--- surface clearance (upward-biased so it does not get pushed into the floor).
--- Only runs while unanchored/unpinned; with ownership this CFrame write is
--- what replicates the moved-away pose to the server.
+-- Push a SMALL hazard part that is inside touching distance out to StopPushClear
+-- studs of horizontal clearance. Map slabs / houses are filtered out by
+-- StopMaxHazardSize / StopPushMaxSize, and parts below the root (floors, map
+-- pieces the player stands on) are never moved: moving those is what made the
+-- map float. No upward teleport: the push is horizontal plus a 2-stud lift.
 local function pushPartClear(part, myPos)
+    local pSize = part.Size.Magnitude
+    if pSize > CONFIG.StopPushMaxSize then return end
     local p = part.Position
     local dx, dy, dz = p.X - myPos.X, p.Y - myPos.Y, p.Z - myPos.Z
+    if dy < -1.5 then return end
     local d = math.sqrt(dx * dx + dy * dy + dz * dz)
-    local need = part.Size.Magnitude * 0.5 + CONFIG.StopPushClear
+    local need = pSize * 0.5 + CONFIG.StopPushClear
     if d >= need then return end
-    local nx, ny, nz
-    if d < 0.01 then
-        nx, ny, nz = 0, 1, 0
+    local hd = math.sqrt(dx * dx + dz * dz)
+    local nx, nz
+    if hd < 0.01 then
+        nx, nz = 1, 0
     else
-        nx, ny, nz = dx / d, dy / d, dz / d
-    end
-    if ny < 0.3 then
-        ny = 0.3
-        local m = math.sqrt(nx * nx + ny * ny + nz * nz)
-        nx, ny, nz = nx / m, ny / m, nz / m
+        nx, nz = dx / hd, dz / hd
     end
     local tx = myPos.X + nx * need
-    local ty = math.max(p.Y, myPos.Y + ny * need)
+    local ty = p.Y + 2
     local tz = myPos.Z + nz * need
     pcall(function()
         part.CFrame = CFrame.new(tx, ty, tz) * part.CFrame.Rotation
@@ -991,7 +980,8 @@ end
 
 -- Stop one unanchored BasePart solid in place. Returns true when this call
 -- actually froze (pinned) it.
-local function stopUnanchoredPart(part, now, charSet, myPos, doPin)
+local function stopUnanchoredPart(part, now, charSet, myRoot, doPin)
+    local myPos = myRoot.Position
     if not frozenParts[part] then
         pushPartClear(part, myPos)
         pcall(function()
@@ -1002,12 +992,11 @@ local function stopUnanchoredPart(part, now, charSet, myPos, doPin)
     end
     fastAlertUntil = math.max(fastAlertUntil, now + CONFIG.FastAlertHold)
     stopLockUntil = math.max(stopLockUntil, now + CONFIG.StopLockHold)
-    if now >= stopGlobalUntil then
-        -- take workspace-wide ownership right away, like Super Ring does
-        applyGlobalClaim()
+    if (now - lastSimClaim) >= 0.08 then
+        -- Super Ring-style claim around OUR root (never workspace focus)
+        applySimClaim(myRoot, CONFIG.StopClaimRadius)
         lastSimClaim = now
     end
-    stopGlobalUntil = math.max(stopGlobalUntil, now + CONFIG.StopGlobalClaimHold)
     local pinnedNow = false
     if doPin and not frozenParts[part] then
         if tryPinPart(part, now, charSet, true) then
@@ -1064,7 +1053,8 @@ local function scanStopIncoming(myChar, myRoot)
     local heldNow = 0
     local pins = 0
 
-    -- freshly spawned unanchored parts near us: stop immediately
+    -- freshly spawned unanchored parts near us: stop immediately (hazard-sized
+    -- only; map slabs and building pieces spawn too and must not be pinned)
     local fresh = stopNewParts
     stopNewParts = {}
     for i = 1, #fresh do
@@ -1073,8 +1063,9 @@ local function scanStopIncoming(myChar, myRoot)
             local pos = part.Position
             local dx, dy, dz = pos.X - myX, pos.Y - myY, pos.Z - myZ
             if math.abs(dx) <= CONFIG.StopSpawnRange and math.abs(dz) <= CONFIG.StopSpawnRange
-                and math.abs(dy) <= CONFIG.StopSpawnHeight then
-                local didPin = stopUnanchoredPart(part, now, charSet, myPos,
+                and math.abs(dy) <= CONFIG.StopSpawnHeight
+                and part.Size.Magnitude <= CONFIG.StopMaxHazardSize then
+                local didPin = stopUnanchoredPart(part, now, charSet, myRoot,
                     pins < CONFIG.StopPinsPerScan)
                 if didPin then pins = pins + 1 end
                 stoppedNow = stoppedNow + 1
@@ -1082,7 +1073,6 @@ local function scanStopIncoming(myChar, myRoot)
         end
     end
 
-    local lockActive = stormActive or (now < stopLockUntil) or (now < fastAlertUntil)
     for _, part in ipairs(parts) do
         if part.Parent and not isCharDescendant(part, charSet) then
             local pinned = frozenParts[part] ~= nil
@@ -1097,6 +1087,7 @@ local function scanStopIncoming(myChar, myRoot)
                 local pos = part.Position
                 local relx, rely, relz = pos.X - myX, pos.Y - myY, pos.Z - myZ
                 local pSize = part.Size.Magnitude
+                if pSize <= CONFIG.StopMaxHazardSize then
                 local surface = math.sqrt(relx * relx + rely * rely + relz * relz) - pSize * 0.5
                 -- displacement speed catches CFrame-driven followers whose
                 -- velocity properties read ~0 between replicated updates
@@ -1153,29 +1144,55 @@ local function scanStopIncoming(myChar, myRoot)
                             end
                         end
                     end
+                    if not aiming then
+                        local ap = part:FindFirstChildWhichIsA("AlignPosition")
+                        if ap then
+                            local okAp, a1, a0 = pcall(function()
+                                return ap.Attachment1, ap.Attachment0
+                            end)
+                            if okAp then
+                                local ar2 = CONFIG.StopAimRadius * CONFIG.StopAimRadius
+                                for _, att in ipairs({a1, a0}) do
+                                    if att and att:IsA("Attachment") then
+                                        local okW, wp = pcall(function() return att.WorldPosition end)
+                                        if okW and wp then
+                                            local adx, ady, adz = wp.X - myX, wp.Y - myY, wp.Z - myZ
+                                            if adx * adx + ady * ady + adz * adz <= ar2 then
+                                                aiming = true
+                                                break
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
                 end
                 local closeMoving = moving and surface <= CONFIG.StopCloseRadius
                 local approaching = false
                 if moving and rv2 > 0 then
                     approaching = -(relx * rvx + rely * rvy + relz * rvz) > 0
                 end
-                if lockActive or aiming or closeMoving or approaching then
-                    local didPin = stopUnanchoredPart(part, now, charSet, myPos,
+                if aiming or closeMoving or approaching then
+                    local didPin = stopUnanchoredPart(part, now, charSet, myRoot,
                         pins < CONFIG.StopPinsPerScan)
                     if didPin then pins = pins + 1 end
                     stoppedNow = stoppedNow + 1
+                end
                 end
             end
         end
     end
     if stoppedNow > 0 then stats.stopThreats = stats.stopThreats + 1 end
     if stoppedNow > 0 or heldNow > 0 then
+        -- keep the stop guard hot while any stop-pinned hazard is still held
+        -- nearby: the storm stand-down must not release these pins
+        fastAlertUntil = math.max(fastAlertUntil, now + CONFIG.FastAlertHold)
         if not wasHot then
             stats.fastAlerts = stats.fastAlerts + 1
             if CONFIG.Verbose then
-                print(string.format("[AntiFling] stop guard ON (%d stopped, %d held, claim %s)",
-                    stoppedNow, heldNow,
-                    now < stopGlobalUntil and "workspace" or tostring(CONFIG.StopClaimRadius)))
+                print(string.format("[AntiFling] stop guard ON (%d stopped, %d held, claim %d)",
+                    stoppedNow, heldNow, CONFIG.StopClaimRadius))
             end
         end
     end
@@ -1928,21 +1945,18 @@ local function onHeartbeat()
     if CONFIG.FreezeEnabled or CONFIG.StopIncomingGuard then
         -- 0.5 s cadence normally -- sethiddenproperty is an executor call that
         -- crosses into the client's protected layer, and the radius takes
-        -- seconds to decay. While a stop wave is fresh (< stopGlobalUntil) the
-        -- Super Ring ownership takeover is reasserted every 0.1 s: workspace
-        -- focus + SimulationRadius math.huge owns every unanchored part so the
-        -- server follows our frozen state. Once the wave passes but pins are
-        -- held (fast alert hot) the claim narrows to StopClaimRadius around the
-        -- root, which still covers every pinned part in the stop box.
+        -- seconds to decay. While the stop guard is hot the Super Ring claim
+        -- is reasserted every 0.1 s around OUR root (ReplicationFocus=root,
+        -- SimulationRadius=StopClaimRadius): the server assigns parts near us
+        -- to this client, so our anchors replicate and the attacker's driver
+        -- stops applying. Focus is never moved to workspace (that is what
+        -- used to hand us the whole map and make it float).
         local nowSim = os.clock()
-        local globalOn = nowSim < stopGlobalUntil
         local hot = nowSim < fastAlertUntil
-        local claimInterval = globalOn and 0.1 or (hot and 0.15 or 0.5)
+        local claimInterval = hot and 0.1 or 0.5
         if (nowSim - lastSimClaim) >= claimInterval then
             lastSimClaim = nowSim
-            if globalOn then
-                applyGlobalClaim()
-            elseif hot then
+            if hot then
                 applySimClaim(root, CONFIG.StopClaimRadius)
             elseif stormActive then
                 applySimClaim(root, CONFIG.StormSimRadius)
