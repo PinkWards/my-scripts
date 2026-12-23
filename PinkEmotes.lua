@@ -1432,11 +1432,10 @@ local function ensurePoolSize(count)
         btn.MouseButton1Click:Connect(function()
             local item = btnDataMap[btn]
             if not item then return end
+            -- keep the menu open while an emote/animation is applied
             if State.mode == "animation" then
                 applyAnim(item.data)
-                ScreenGui.Enabled = false
             else
-                ScreenGui.Enabled = false
                 spawnTask(function() playEmote(item.data.name, item.data.id) end)
             end
             EmoteName.Text = item.data.name
