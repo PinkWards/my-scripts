@@ -11,7 +11,10 @@
 -- so landings, jumps, turns, and trips keep moving normally.
 -- Your root is network-owned by you, so the rollback is what the server sees.
 -- Storm mode: when a disaster unanchors the map, the ownership claim and the
--- wide freeze scan stand down automatically so FPS does not collapse.
+-- wide freeze scan stand down automatically so FPS does not collapse. Fast
+-- parts (Super Ring Parts drives every unanchored part at ~1000 studs/s)
+-- suspend that stand-down: the loose scan stays at 0.03 s, widens to a
+-- 112x80x112 ghost box, and freeze-pin plus the full ownership claim stay on.
 --
 -- Toggle: F9. Manual test: getgenv().AntiFling.selfTest()
 -- Stats: getgenv().AntiFling.stats()
@@ -113,15 +116,31 @@ local CONFIG = {
     -- the frame: the ownership claim (this client simulates every unanchored
     -- assembly inside SimClaimRadius) and the wide freeze scan/pin walk (a
     -- 96x70x96 query plus a GetConnectedParts per candidate). Both stand down
-    -- automatically while the local box is full of unanchored parts. Ghosting,
-    -- velocity, teleport and player-ghost guards stay on -- ghosting is what
-    -- stops contact drag, and it costs two writes once per part.
+    -- automatically while the local box is full of SLOW unanchored parts.
+    -- Ghosting, velocity, teleport and player-ghost guards stay on, and a
+    -- fast attacker-driven field (Super Ring) suspends the stand-down (see
+    -- FastThreatSpeed below) so freeze-pin, the wide fast ghost scan and the
+    -- full claim stay on against it.
     StormMode = true,
     StormEnterParts = 24,         -- unanchored parts in the loose box that arm storm mode
     StormExitParts = 10,          -- ...and the count it must stay under to leave
     StormExitDelay = 3,           -- seconds under StormExitParts before leaving
     StormSimRadius = 24,          -- SimulationRadius in a storm: shed the debris field
     StormLooseInterval = 0.08,    -- loose scan cadence in a storm (was 0.03)
+
+    -- Super Ring Parts guard: the exploit drives every unanchored part at
+    -- ~1000 studs/s around its user (part.Velocity = dir * strength every
+    -- Heartbeat). That slams the loose box well past StormEnterParts, so storm
+    -- mode used to stand the pin/claim guards down while the ring did the
+    -- hitting. Anything moving faster than this is an attack, not ambient
+    -- disaster debris: storm's stand-down is suspended, the loose scan runs at
+    -- 0.03 s again and widens to FastGuardRange so a 1000 stud/s part cannot
+    -- cross unseen between scans; freeze-pin and the 64-stud claim come back.
+    FastThreatSpeed = 300,        -- part speed (studs/s) that marks an attack
+    FastGuardRange = 56,          -- half-width of the wide fast-part ghost box
+    FastGuardHeight = 40,         -- half-height of that box
+    FastGuardMaxParts = 320,      -- query cap for the wide box
+    FastAlertHold = 2,            -- seconds the fast guard stays armed after last sighting
 
     -- Writing Visible=false into Roblox's escape-menu clipping shield is NOT
     -- safe: the CoreScript keeps its own state, the MenuContainer stays up and
@@ -211,6 +230,7 @@ local stats = {
     lastReject = "none", -- why the last spike was NOT blocked
     tpSeen = 0, -- big single-frame moves that reached the teleport guard
     shieldHidden = 0, -- escape-menu clipping shields closed (mouse clicks freed)
+    fastAlerts = 0, -- Super Ring / high-speed part sightings that armed the fast guard
 }
 
 local cached = {char = nil, hum = nil, root = nil}
@@ -447,11 +467,11 @@ local function applySimRadius(radius)
     pcall(function() return sethiddenproperty(player, "SimulationRadius", radius) end)
 end
 
-local function applySimClaim(root)
+local function applySimClaim(root, radius)
     if type(sethiddenproperty) ~= "function" then return end
-    applySimRadius(CONFIG.SimClaimRadius)
-    local okFocus = pcall(function() return player.ReplicationFocus end)
-    if not okFocus or player.ReplicationFocus ~= root then
+    applySimRadius(radius or CONFIG.SimClaimRadius)
+    local okFocus, cur = pcall(function() return player.ReplicationFocus end)
+    if not okFocus or cur ~= root then
         pcall(function() player.ReplicationFocus = root end)
     end
 end
@@ -470,17 +490,24 @@ end
 -- A disaster unanchors the map, and the guard's per-part work stops scaling
 -- with a handful of props and starts scaling with hundreds. Storm mode is
 -- driven by the unanchored-part count in the loose box (calm maps read 2-6;
--- a tornado reads dozens): while it is high, the wide freeze scan, pin walk and
--- ownership claim are suspended and the loose scan backs off. The velocity,
--- teleport, jump and player-ghost guards never change.
+-- a tornado reads dozens): while it is high and slow, the wide freeze scan,
+-- pin walk and full ownership claim stand down and the loose scan backs off.
+-- The velocity, teleport, jump and player-ghost guards never change.
+-- Fast parts are the exception: Super Ring Parts drives every unanchored part
+-- at ~1000 studs/s, which also fills the box past StormEnterParts. Any fast
+-- sighting arms FastAlertHold seconds of full defense (wide 33 Hz ghost box,
+-- freeze-pin, full SimClaimRadius) even while storm mode is active.
 local stormActive, stormSince, stormCalmSince = false, 0, 0
 local stormUnanchored = 0
+local fastAlertUntil = 0
+local looseFastParts = 0
 
 local function enterStorm(now)
     stormActive, stormSince, stormCalmSince = true, now, 0
-    if CONFIG.FreezeEnabled then
+    if CONFIG.FreezeEnabled and now >= fastAlertUntil then
         -- shed the debris field immediately: waiting for the 0.5 s sim tick
-        -- would keep this client simulating it for another half second
+        -- would keep this client simulating it for another half second.
+        -- A hot fast-part alert keeps the full claim radius instead.
         applySimRadius(CONFIG.StormSimRadius)
     end
     if CONFIG.Verbose then
@@ -534,6 +561,7 @@ end
 local looseParams, looseParamsChar = nil, nil
 local looseMaxSpeed, looseScanParts = 0, 0
 local looseCachedParts, looseCachedAt, looseCachedPos = nil, 0, nil
+local looseCacheWide = false
 local freezeBoxParts = 0 -- last wide-scan box size, diagnostic
 
 -- Every player's character is excluded at the query level. A rig is 15-20
@@ -686,7 +714,9 @@ end
 -- fast loose scan (near you, 0.03s cadence) and the wide freeze scan
 -- (near any player). Characters and big machinery assemblies are skipped.
 local function tryPinPart(part, now, charSet)
-    if stormActive then return false end
+    -- storm stand-down only for slow debris; an active fast-part alert keeps
+    -- pinning available against an attacker-driven ring
+    if stormActive and now >= fastAlertUntil then return false end
     if not CONFIG.FreezeEnabled or not part.Parent or part.Anchored then return false end
     if frozenParts[part] or ghosted[part] then return false end
     if frozenCountNum >= CONFIG.FreezeMaxParts then return false end
@@ -815,23 +845,39 @@ local function scanLooseParts(myChar, myRoot)
     end
 
     local looseParts
+    -- Fast-attack guard: while a fast sighting is hot, widen the box so a
+    -- ring part at ~1000 studs/s (30 studs between 0.03 s scans) is always
+    -- seen at least two scans before it can reach the character. The normal
+    -- 40x30x40 box is half-width 20 and could be crossed unseen between scans.
+    local fastActive = now < fastAlertUntil
     -- cache is only trusted in calm air. The moment anything is armed or was
     -- fast last scan, every scan queries: a 200 stud/s part crosses this box
     -- in 0.1 s and a cached list would let it pass unseen.
     local calm = (now > armedUntil) and looseMaxSpeed < CONFIG.LooseArmSpeed
+        and not fastActive
     local movedLoose = looseCachedPos and (myRoot.Position - looseCachedPos).Magnitude or math.huge
-    if calm and looseCachedParts and movedLoose < CONFIG.LooseQueryMove
+    if calm and looseCachedParts and not looseCacheWide and movedLoose < CONFIG.LooseQueryMove
         and (now - looseCachedAt) < CONFIG.LooseQueryRefresh then
         looseParts = looseCachedParts
     else
+        local boxSize
+        if fastActive then
+            looseParams.MaxParts = CONFIG.FastGuardMaxParts
+            boxSize = Vector3.new(CONFIG.FastGuardRange * 2, CONFIG.FastGuardHeight * 2,
+                CONFIG.FastGuardRange * 2)
+        else
+            looseParams.MaxParts = 96
+            boxSize = Vector3.new(40, 30, 40)
+        end
         local tQuery = os.clock()
         local okQ, fresh = pcall(function()
-            return workspace:GetPartBoundsInBox(myRoot.CFrame, Vector3.new(40, 30, 40), looseParams)
+            return workspace:GetPartBoundsInBox(myRoot.CFrame, boxSize, looseParams)
         end)
         mark("looseQuery", tQuery)
         if not okQ or type(fresh) ~= "table" then return end
         looseCachedParts, looseCachedAt = fresh, now
         looseCachedPos = myRoot.Position
+        looseCacheWide = fastActive
         looseParts = fresh
     end
 
@@ -844,15 +890,35 @@ local function scanLooseParts(myChar, myRoot)
 
     -- storm pressure: unanchored parts in this box. A calm map reads a handful;
     -- a tornado or an earthquake aftermath reads dozens. Counted before the
-    -- walk so parts the ghost table already holds still count.
-    local unanchoredInBox = 0
+    -- walk so parts the ghost table already holds still count. Also sample
+    -- velocity here: a part at attack speed (Super Ring drives every
+    -- unanchored part at ~1000) suspends storm's stand-down and re-arms the
+    -- fast guard. Displacement speed is checked again in the walk below, so a
+    -- CFrame-driven part whose velocity property reads low still triggers it.
+    local unanchoredInBox, fastInBox = 0, 0
     for i = 1, #looseParts do
         local p = looseParts[i]
         -- ghosted parts include player rigs; a crowd of 20 standing still is
         -- 300 unanchored parts and must never read as a storm
         if p.Parent and not p.Anchored and not ghosted[p] then
             unanchoredInBox = unanchoredInBox + 1
+            local pv = p.AssemblyLinearVelocity
+            if pv.X * pv.X + pv.Y * pv.Y + pv.Z * pv.Z
+                >= CONFIG.FastThreatSpeed * CONFIG.FastThreatSpeed then
+                fastInBox = fastInBox + 1
+            end
         end
+    end
+    looseFastParts = fastInBox
+    if fastInBox > 0 then
+        if now >= fastAlertUntil then
+            stats.fastAlerts = stats.fastAlerts + 1
+            if CONFIG.Verbose then
+                print(string.format("[AntiFling] fast-part guard ON (%d parts over %d studs/s) - storm stand-down suspended",
+                    fastInBox, CONFIG.FastThreatSpeed))
+            end
+        end
+        fastAlertUntil = now + CONFIG.FastAlertHold
     end
     updateStorm(unanchoredInBox, now)
 
@@ -875,6 +941,11 @@ local function scanLooseParts(myChar, myRoot)
 
     local myPos = myRoot.Position
     local charSet = buildCharSet()
+    -- pin budget: unlimited in normal air (existing fast path), bounded while
+    -- storm's decayed claim is being held off by a fast attack so one wide
+    -- scan cannot call GetConnectedParts on two hundred parts
+    local pinBudget = (stormActive or now < fastAlertUntil) and CONFIG.FreezePinsPerScan or math.huge
+    local pinsPinned = 0
     for _, part in ipairs(looseParts) do
         -- anchored parts cannot be flung: no physics, no assembly to drag you.
         -- Walking them was the bulk of this scan in a built-up map, where most
@@ -955,6 +1026,12 @@ local function scanLooseParts(myChar, myRoot)
             end
             local speed = math.max(contactSpeed, propSpinSpeed, dispSpeed)
             if speed > looseMaxSpeed then looseMaxSpeed = speed end
+            if speed >= CONFIG.FastThreatSpeed and now >= fastAlertUntil then
+                fastAlertUntil = now + CONFIG.FastAlertHold
+                stats.fastAlerts = stats.fastAlerts + 1
+            elseif speed >= CONFIG.FastThreatSpeed then
+                fastAlertUntil = math.max(fastAlertUntil, now + CONFIG.FastAlertHold)
+            end
             local surfaceDist = offset.Magnitude - part.Size.Magnitude * 0.5
 
             if speed > CONFIG.LooseArmSpeed then
@@ -999,13 +1076,17 @@ local function scanLooseParts(myChar, myRoot)
             -- Tornado-class speeds (1000) cross even the freeze radius
             -- between scans, so fast parts headed at you pin predictively
             -- at box edge (closest-approach check on their velocity path).
+            -- Storm's stand-down only blocks pins for slow debris; a fast
+            -- sighting keeps pinning on, bounded per scan.
             if CONFIG.FreezeEnabled and not part.Anchored and not frozenParts[part] then
                 if offset.Magnitude < CONFIG.FreezeRadius then
                     -- only pin something actually moving: a stationary prop
                     -- cannot reach you, and pinning every unanchored part in
                     -- the box was 27 pins in 12 s of a calm map
                     if speed >= CONFIG.LooseArmSpeed then
-                        tryPinPart(part, now, charSet)
+                        if pinsPinned < pinBudget then
+                            if tryPinPart(part, now, charSet) then pinsPinned = pinsPinned + 1 end
+                        end
                     end
                 elseif speed > 300 then
                     local pv = dispLinVel.Magnitude > linVel.Magnitude and dispLinVel or linVel
@@ -1018,7 +1099,9 @@ local function scanLooseParts(myChar, myRoot)
                         local missV = math.abs(closest.Y - myPos.Y)
                         if missH < part.Size.Magnitude * 0.5 + 8
                             and missV < part.Size.Magnitude * 0.5 + 12 then
-                            tryPinPart(part, now, charSet)
+                            if pinsPinned < pinBudget then
+                                if tryPinPart(part, now, charSet) then pinsPinned = pinsPinned + 1 end
+                            end
                         end
                     end
                 end
@@ -1044,9 +1127,9 @@ local freezeParams = nil
 local freezeCachedParts, freezeCachedAt, freezeCachedPos = nil, 0, nil
 
 local function holdFrozenParts(myRoot)
-    if stormActive then return end
     if not CONFIG.FreezeEnabled or not next(frozenParts) then return end
     local now = os.clock()
+    if stormActive and now >= fastAlertUntil then return end
     local roots = {}
     if myRoot then table.insert(roots, myRoot.Position) end
     for _, p in ipairs(Players:GetPlayers()) do
@@ -1109,9 +1192,9 @@ local function holdFrozenParts(myRoot)
 end
 
 local function freezeScan(myChar, myRoot)
-    if stormActive then return end
     if not CONFIG.Enabled or not CONFIG.FreezeEnabled then return end
     local now = os.clock()
+    if stormActive and now >= fastAlertUntil then return end
     if not freezeParams then
         freezeParams = OverlapParams.new()
         freezeParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -1451,10 +1534,14 @@ local function onHeartbeat()
         local nowSim = os.clock()
         if (nowSim - lastSimClaim) >= 0.5 then
             lastSimClaim = nowSim
-            if stormActive then
-                applySimRadius(CONFIG.StormSimRadius)
+            -- storm's reduced radius is only for slow debris; a fast attack
+            -- gets the full claim radius. Always re-point focus at the live
+            -- root too: the storm branch used to skip applySimClaim and left
+            -- ReplicationFocus on a dead character's root after a respawn.
+            if stormActive and nowSim >= fastAlertUntil then
+                applySimClaim(root, CONFIG.StormSimRadius)
             else
-                applySimClaim(root)
+                applySimClaim(root, CONFIG.SimClaimRadius)
             end
         end
     end
@@ -1464,9 +1551,13 @@ local function onHeartbeat()
     if CONFIG.LoosePartGuard then
         -- adaptive cadence: 33 Hz is right when there is air around you, but
         -- in a debris storm the box returns hundreds of parts and that cadence
-        -- becomes the frame cost. Backed off one step per size tier.
+        -- becomes the frame cost. Backed off one step per size tier. The fast
+        -- guard overrides the backoff: ring parts at ~1000 studs/s cannot wait
+        -- 0.08 s between scans.
         local looseInterval = CONFIG.LooseScanInterval
-        if stormActive then
+        if os.clock() < fastAlertUntil then
+            looseInterval = CONFIG.LooseScanInterval
+        elseif stormActive then
             looseInterval = CONFIG.StormLooseInterval
         elseif looseScanParts > 72 then
             looseInterval = 0.06
@@ -1481,7 +1572,8 @@ local function onHeartbeat()
         end
     end
     if CONFIG.FreezeEnabled then
-        if stormActive then
+        local fastNow = os.clock() < fastAlertUntil
+        if stormActive and not fastNow then
             -- shed pins left over from before the storm, bounded so the
             -- restore itself does not become the hitch
             if frozenCountNum > 0 then
@@ -1873,13 +1965,14 @@ local API = {
     end,
     stats = function()
         return string.format(
-            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s tpSeen=%d shieldHidden=%d storm=%s stormParts=%d",
+            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s tpSeen=%d shieldHidden=%d storm=%s stormParts=%d fast=%s fastParts=%d fastAlerts=%d",
             tostring(CONFIG.Enabled), stats.blocks, stats.lastBlockKind,
             tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil),
             tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount(),
             looseMaxSpeed, looseScanParts, stats.freezes, stats.bodySkips, stats.bodyUnstuck,
             stats.ghostReassert, stats.lastReject, stats.tpSeen, stats.shieldHidden,
-            tostring(stormActive), stormUnanchored)
+            tostring(stormActive), stormUnanchored,
+            tostring(os.clock() < fastAlertUntil), looseFastParts, stats.fastAlerts)
     end,
     -- internal state, for catching a live fling that went through. The stats
     -- string only says what happened; this says which window was standing open
