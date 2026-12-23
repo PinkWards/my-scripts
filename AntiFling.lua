@@ -17,10 +17,14 @@
 -- 112x80x112 ghost box, and freeze-pin plus the full ownership claim stay on.
 -- Follower / incoming-part stop guard (tpua-style scripts, any disaster:
 -- Avalanche blocks, Volcano lava blocks, Acid Rain droplets and contaminated
--- map pieces): NO character teleports. Every unanchored part on a collision
--- course, aimed with a BodyPosition at you, or moving close is ghosted,
--- zeroed and freeze-pinned (anchored) in place; the fast alert expands the
--- ownership claim so our client owns parts near us and the stop replicates.
+-- map pieces): NO character teleports and NO noclip on frozen parts. Every
+-- unanchored part incoming, BodyPosition-aimed, close-moving, newly spawned
+-- near you, or inside the guard box during a disaster lock is zeroed,
+-- stripped of driving movers, pushed clear if too close and freeze-pinned
+-- (anchored, solid) in place. Ownership is taken globally (workspace focus +
+-- SimulationRadius math.huge, the Super Ring trick) while stops are fresh,
+-- then narrowed to StopClaimRadius around you so pins stay ours and the stop
+-- replicates to the server.
 --
 -- Toggle: F9. Manual test: getgenv().AntiFling.selfTest()
 -- Stats: getgenv().AntiFling.stats()
@@ -101,10 +105,10 @@ local CONFIG = {
     FreezeScanInterval = 0.18,    -- seconds between wide freeze scans (was 0.25)
     FreezeQueryRefresh = 0.45,    -- reuse the last box result this long before re-querying
     FreezeQueryMove = 14,         -- ...or until you have moved this far, whichever first
-    FreezeMaxParts = 200,         -- registry cap: stop pinning new parts past this.
-                                  -- Was 420: the hold walk reads every entry at
-                                  -- 10 Hz, so 420 pins was 4200 property reads a
-                                  -- second in a debris field for no extra safety
+    FreezeMaxParts = 600,         -- registry cap: stop pinning new parts past this.
+                                  -- Raised from 200 again so a Volcano/Avalanche
+                                  -- debris field can freeze everything near you;
+                                  -- the hold walk reads every entry at 10 Hz
     FreezePinsPerScan = 4,        -- pins allowed per scan. Each pin is a
                                   -- GetConnectedParts plus three property writes;
                                   -- was 20, and 20 successful pins in one scan of
@@ -150,27 +154,38 @@ local CONFIG = {
 
     -- tpua / disaster follower stop guard: Infinite Yield's `tpua <player>`
     -- (and custom variants) put a BodyPosition / velocity / CFrame driver on
-    -- every unanchored BasePart aimed at the target. Instead of moving the
-    -- character, every incoming or aimed unanchored part is stopped where it
-    -- is: ghosted locally, velocity zeroed, freeze-pinned (anchored) with the
-    -- stop held while the part still targets us. The fast alert suspends the
-    -- storm stand-down and raises the ownership claim (StopClaimRadius) so
-    -- this client owns nearby parts and the anchored stop replicates.
+    -- every unanchored BasePart aimed at the target. The character is never
+    -- moved and stopped parts are NOT made non-collidable: every unanchored
+    -- part near you is stopped in place solid -- velocity zeroed, driving
+    -- movers/constraints neutralized, pushed out of touching range if too
+    -- close, and freeze-pinned (anchored + CFrame held). While the stop lock
+    -- is active (storm/disaster or recent stop) every unanchored part in the
+    -- box is frozen, not just the ones on a predicted path. Ownership is
+    -- claimed globally (workspace focus + SimulationRadius=math.huge, the
+    -- Super Ring trick) while stops are fresh, then with StopClaimRadius so
+    -- the client owns the parts and the stop replicates to the server.
     StopIncomingGuard = true,
     StopInterval = 0.06,          -- seconds between incoming-part scans
-    StopRange = 64,               -- half-width of the incoming-part box
-    StopHeight = 45,              -- half-height of that box
-    StopMaxParts = 280,           -- query cap
+    StopRange = 80,               -- half-width of the active incoming-part box
+    StopHeight = 70,              -- half-height of the active box
+    StopCalmRange = 64,           -- smaller box while nothing is attacking
+    StopCalmHeight = 45,
+    StopMaxParts = 800,           -- query cap (was 280; Volcano fields exceed it)
     StopMinSpeed = 4,             -- min speed (studs/s) stopped near you
     StopBigMinSpeed = 2,          -- ...for big hazard parts (lava blocks, map chunks)
-    StopHorizon = 1.0,            -- seconds ahead for closest-approach prediction
+    StopHorizon = 1.5,            -- seconds ahead for closest-approach prediction
     StopBigSize = 12,             -- part diagonal that counts as a hazard block
     StopAimSize = 0.5,            -- min part diagonal checked for a BodyPosition
     StopAimRange = 56,            -- surface distance within which that check runs
     StopAimRadius = 18,           -- BodyPosition goal within this of you = aimed at you
-    StopCloseRadius = 12,         -- surface distance where any moving unanchored part is stopped
-    StopPinsPerScan = 8,          -- pin attempts per scan (ghost/zero is unbounded)
-    StopClaimRadius = 160,        -- SimulationRadius while stopping attackers (was 64)
+    StopCloseRadius = 18,         -- surface distance where any moving unanchored part is stopped
+    StopPushClear = 12,           -- stopped parts are pushed to at least this surface clearance
+    StopLockHold = 1.0,           -- seconds the freeze-everything-unanchored lock stays after a stop
+    StopPinsPerScan = 40,         -- pin attempts per scan (ghost/zero is unbounded)
+    StopClaimRadius = 200,        -- root SimulationRadius while stop pins are held
+    StopSpawnRange = 180,         -- new unanchored parts spawn within this half-width
+    StopSpawnHeight = 140,        -- ...and this half-height are stopped on sight
+    StopGlobalClaimHold = 0.8,    -- seconds of full workspace ownership claim after a stop
 
     -- Writing Visible=false into Roblox's escape-menu clipping shield is NOT
     -- safe: the CoreScript keeps its own state, the MenuContainer stays up and
@@ -470,6 +485,7 @@ local looseGhostedNum = 0 -- count mirror: the heartbeat read this with a full
                           -- table walk every frame, which scaled with debris
 local frozenParts = setmetatable({}, {__mode = "k"}) -- part -> {cf=, at=, origAnchored=} freeze-pin registry
 local frozenCountNum = 0 -- registry size mirror for the FreezeMaxParts cap
+local stopPinned = setmetatable({}, {__mode = "k"}) -- part -> pinned by the stop-incoming guard
 local machinerySkip = setmetatable({}, {__mode = "k"}) -- part -> skip-pin-until (big assemblies)
 local lastLooseScan = 0
 local lastFreezeScan = 0
@@ -505,6 +521,19 @@ local function applySimClaim(root, radius)
     local okFocus, cur = pcall(function() return player.ReplicationFocus end)
     if not okFocus or cur ~= root then
         pcall(function() player.ReplicationFocus = root end)
+    end
+end
+
+-- Super Ring / tornado ownership takeover: focus the whole workspace and make
+-- the simulation radius unbounded so the server hands this client ownership of
+-- every unowned unanchored assembly in the map (used while a stop wave is
+-- fresh, then narrowed back to the root claim so pinned parts stay ours).
+local function applyGlobalClaim()
+    if type(sethiddenproperty) ~= "function" then return end
+    applySimRadius(math.huge)
+    local okFocus, cur = pcall(function() return player.ReplicationFocus end)
+    if not okFocus or cur ~= workspace then
+        pcall(function() player.ReplicationFocus = workspace end)
     end
 end
 
@@ -779,7 +808,7 @@ local function tryPinPart(part, now, charSet, force)
     -- frame (freeze=1070 ms measured with AntiFling.perf)
     local okConn, connected = pcall(function() return part:GetConnectedParts(false) end)
     if okConn and connected then
-        if #connected > CONFIG.FreezeMaxAssemblyParts then
+        if not force and #connected > CONFIG.FreezeMaxAssemblyParts then
             machinerySkip[part] = now + 2
             if par then machinerySkip[par] = now + 2 end
             return false
@@ -807,7 +836,7 @@ local function tryPinPart(part, now, charSet, force)
             if cp ~= part then table.insert(toPin, cp) end
         end
         local dx, dy, dz = mxx - mnx, mxy - mny, mxz - mnz
-        if math.sqrt(dx * dx + dy * dy + dz * dz) > CONFIG.FreezeMaxAssemblySpan then
+        if not force and math.sqrt(dx * dx + dy * dy + dz * dz) > CONFIG.FreezeMaxAssemblySpan then
             machinerySkip[part] = now + 2
             if par then machinerySkip[par] = now + 2 end
             return false
@@ -819,12 +848,23 @@ local function tryPinPart(part, now, charSet, force)
         if cp.Parent and not frozenParts[cp] and not ghosted[cp] and not isCharDescendant(cp, charSet) then
             frozenParts[cp] = {cf = cp.CFrame, at = now, origAnchored = cp.Anchored}
             frozenCountNum = frozenCountNum + 1
+            if force then stopPinned[cp] = now end
             pinned = pinned + 1
             pcall(function()
                 cp.Anchored = true
                 cp.AssemblyLinearVelocity = Vector3.zero
                 cp.AssemblyAngularVelocity = Vector3.zero
+                cp.CFrame = frozenParts[cp].cf
             end)
+            -- a pinned part is a solid frozen obstacle: restore its original
+            -- collision if the loose guard had ghosted it (no noclip through
+            -- frozen/anchored parts)
+            local lrec = looseGhosted[cp]
+            if lrec then
+                looseGhostedNum = math.max(0, looseGhostedNum - 1)
+                looseGhosted[cp] = nil
+                if cp.Parent then pcall(writeCollide, cp, lrec.collide, lrec.touch) end
+            end
         end
     end
     if pinned > 0 then
@@ -839,22 +879,35 @@ end
 -- ============ STOP-INCOMING GUARD (tpua / disaster followers) ============ --
 -- Infinite Yield's tpua and its custom variants drag unanchored BaseParts at
 -- the target with BodyPosition / velocity / CFrame drivers. The character is
--- NEVER moved here. Every unanchored part that is on a collision course,
--- carries a BodyPosition goal on the character, or is moving right beside the
--- character is stopped in place: ghosted locally (no touch, no collision),
--- velocity zeroed, any BodyMover / force constraint on it neutralised, and
--- freeze-pinned (anchored + CFrame held) with the pin refreshed while the
--- part still targets us. The fast alert arms every scan, which suspends the
--- storm stand-down and raises the ownership claim (StopClaimRadius) so our
--- client owns the parts near us and the stop, not the attacker's driver, is
--- what gets simulated. Player rigs are excluded from the query and checked
--- again with isCharDescendant / underHumanoid before anything is written.
+-- NEVER moved here and stopped parts are NOT ghosted: they stay solid. Every
+-- unanchored part that is on a collision course, carries a BodyPosition goal
+-- on the character, is moving right beside the character, or is simply inside
+-- the guard box while a disaster/stop lock is active is stopped in place:
+-- driving movers neutralised, velocity zeroed, pushed to a safe clearance if
+-- it got too close, and freeze-pinned (anchored + CFrame held). New unanchored
+-- parts spawned near us are queued from workspace.DescendantAdded and stopped
+-- on the next scan. The first stop claims the whole workspace (ReplicationFocus
+-- = workspace, SimulationRadius = math.huge, the Super Ring trick) so our
+-- client owns the parts and the stop replicates; once the stop wave is fresh
+-- the claim narrows to StopClaimRadius around the root, keeping pinned parts
+-- ours. Player rigs and already-anchored world geometry are never touched.
 local stopParams, stopParamsChar, stopFilterVersion = nil, nil, -1
 local lastStopScan = 0
 local stopRecent = setmetatable({}, {__mode = "k"}) -- part -> last time stopped
-local stopPinned = setmetatable({}, {__mode = "k"}) -- part -> pinned by this guard
 local stopLastPos = setmetatable({}, {__mode = "k"}) -- part -> {x,y,z,at} displacement speed
 local stopNeutralized = setmetatable({}, {__mode = "k"}) -- part -> last mover neutralise
+local stopLockUntil = 0   -- freeze-every-unanchored window after a stop
+local stopGlobalUntil = 0 -- workspace-wide ownership claim window
+
+-- new unanchored parts spawned near us (volcano/lava blocks, avalanche snow,
+-- acid rain droplets): queued on DescendantAdded and stopped on the next scan
+local stopNewParts = {}
+local function queueNewStopPart(inst)
+    if not CONFIG.Enabled or not CONFIG.StopIncomingGuard then return end
+    if not inst:IsA("BasePart") or inst.Anchored then return end
+    if #stopNewParts >= 800 then return end
+    stopNewParts[#stopNewParts + 1] = inst
+end
 
 local function neutralizePartMovers(part, now)
     local last = stopNeutralized[part]
@@ -897,6 +950,81 @@ local function neutralizePartMovers(part, now)
     end
 end
 
+-- Stopped parts stay SOLID: if the loose guard had ghosted this part, put its
+-- original CanCollide/CanTouch back and drop the loose record.
+local function unGhostStoppedPart(part)
+    local rec = looseGhosted[part]
+    if not rec then return end
+    looseGhostedNum = math.max(0, looseGhostedNum - 1)
+    looseGhosted[part] = nil
+    if part.Parent then pcall(writeCollide, part, rec.collide, rec.touch) end
+end
+
+-- Push a part that is inside touching distance out to StopPushClear studs of
+-- surface clearance (upward-biased so it does not get pushed into the floor).
+-- Only runs while unanchored/unpinned; with ownership this CFrame write is
+-- what replicates the moved-away pose to the server.
+local function pushPartClear(part, myPos)
+    local p = part.Position
+    local dx, dy, dz = p.X - myPos.X, p.Y - myPos.Y, p.Z - myPos.Z
+    local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+    local need = part.Size.Magnitude * 0.5 + CONFIG.StopPushClear
+    if d >= need then return end
+    local nx, ny, nz
+    if d < 0.01 then
+        nx, ny, nz = 0, 1, 0
+    else
+        nx, ny, nz = dx / d, dy / d, dz / d
+    end
+    if ny < 0.3 then
+        ny = 0.3
+        local m = math.sqrt(nx * nx + ny * ny + nz * nz)
+        nx, ny, nz = nx / m, ny / m, nz / m
+    end
+    local tx = myPos.X + nx * need
+    local ty = math.max(p.Y, myPos.Y + ny * need)
+    local tz = myPos.Z + nz * need
+    pcall(function()
+        part.CFrame = CFrame.new(tx, ty, tz) * part.CFrame.Rotation
+    end)
+end
+
+-- Stop one unanchored BasePart solid in place. Returns true when this call
+-- actually froze (pinned) it.
+local function stopUnanchoredPart(part, now, charSet, myPos, doPin)
+    if not frozenParts[part] then
+        pushPartClear(part, myPos)
+        pcall(function()
+            part.AssemblyLinearVelocity = Vector3.zero
+            part.AssemblyAngularVelocity = Vector3.zero
+        end)
+        neutralizePartMovers(part, now)
+    end
+    fastAlertUntil = math.max(fastAlertUntil, now + CONFIG.FastAlertHold)
+    stopLockUntil = math.max(stopLockUntil, now + CONFIG.StopLockHold)
+    if now >= stopGlobalUntil then
+        -- take workspace-wide ownership right away, like Super Ring does
+        applyGlobalClaim()
+        lastSimClaim = now
+    end
+    stopGlobalUntil = math.max(stopGlobalUntil, now + CONFIG.StopGlobalClaimHold)
+    local pinnedNow = false
+    if doPin and not frozenParts[part] then
+        if tryPinPart(part, now, charSet, true) then
+            pinnedNow = true
+        end
+    end
+    -- solid once pinned; tryPinPart already restored the loose ghost, this
+    -- catches parts that were pinned by another path
+    if frozenParts[part] then unGhostStoppedPart(part) end
+    local lastStop = stopRecent[part]
+    if not lastStop or (now - lastStop) > 2 then
+        stats.stops = stats.stops + 1
+    end
+    stopRecent[part] = now
+    return pinnedNow
+end
+
 local function scanStopIncoming(myChar, myRoot)
     if not CONFIG.StopIncomingGuard or not CONFIG.Enabled then return end
     local now = os.clock()
@@ -914,11 +1042,13 @@ local function scanStopIncoming(myChar, myRoot)
         stopFilterVersion = queryFilterVersion
         stopParams.FilterDescendantsInstances = queryFilterChars
     end
-    local range = CONFIG.StopRange
+    local activeBox = stormActive or now < fastAlertUntil or now < stopLockUntil
+    local range = activeBox and CONFIG.StopRange or CONFIG.StopCalmRange
+    local stHeight = activeBox and CONFIG.StopHeight or CONFIG.StopCalmHeight
     local tQ = os.clock()
     local okQ, parts = pcall(function()
         return workspace:GetPartBoundsInBox(myRoot.CFrame,
-            Vector3.new(range * 2, CONFIG.StopHeight * 2, range * 2), stopParams)
+            Vector3.new(range * 2, stHeight * 2, range * 2), stopParams)
     end)
     mark("stopQuery", tQ)
     if not okQ or type(parts) ~= "table" then return end
@@ -933,6 +1063,26 @@ local function scanStopIncoming(myChar, myRoot)
     local stoppedNow = 0
     local heldNow = 0
     local pins = 0
+
+    -- freshly spawned unanchored parts near us: stop immediately
+    local fresh = stopNewParts
+    stopNewParts = {}
+    for i = 1, #fresh do
+        local part = fresh[i]
+        if part.Parent and not part.Anchored and not isCharDescendant(part, charSet) then
+            local pos = part.Position
+            local dx, dy, dz = pos.X - myX, pos.Y - myY, pos.Z - myZ
+            if math.abs(dx) <= CONFIG.StopSpawnRange and math.abs(dz) <= CONFIG.StopSpawnRange
+                and math.abs(dy) <= CONFIG.StopSpawnHeight then
+                local didPin = stopUnanchoredPart(part, now, charSet, myPos,
+                    pins < CONFIG.StopPinsPerScan)
+                if didPin then pins = pins + 1 end
+                stoppedNow = stoppedNow + 1
+            end
+        end
+    end
+
+    local lockActive = stormActive or (now < stopLockUntil) or (now < fastAlertUntil)
     for _, part in ipairs(parts) do
         if part.Parent and not isCharDescendant(part, charSet) then
             local pinned = frozenParts[part] ~= nil
@@ -940,11 +1090,8 @@ local function scanStopIncoming(myChar, myRoot)
             if part.Anchored then
                 if pinned and stopPinned[part] then
                     -- still held by holdFrozenParts: keep the alert hot so the
-                    -- storm stand-down / pin release cannot drop the hold, and
-                    -- keep its ghost record alive
+                    -- storm stand-down / pin release cannot drop the hold
                     heldNow = heldNow + 1
-                    local rec = looseGhosted[part]
-                    if rec then rec.lastSeen = now end
                 end
             else
                 local pos = part.Position
@@ -1012,52 +1159,23 @@ local function scanStopIncoming(myChar, myRoot)
                 if moving and rv2 > 0 then
                     approaching = -(relx * rvx + rely * rvy + relz * rvz) > 0
                 end
-                if aiming or closeMoving or approaching then
-                    -- ghost locally through the loose registry so toggle-off,
-                    -- shutdown and expiry restore the original collision
-                    local rec = looseGhosted[part]
-                    if not rec then
-                        rec = {collide = part.CanCollide, touch = part.CanTouch, lastSeen = now}
-                        looseGhosted[part] = rec
-                        looseGhostedNum = looseGhostedNum + 1
-                    end
-                    rec.lastSeen = now
-                    if part.CanCollide or part.CanTouch then
-                        pcall(writeNoCollide, part)
-                    end
-                    pcall(function()
-                        part.AssemblyLinearVelocity = Vector3.zero
-                        part.AssemblyAngularVelocity = Vector3.zero
-                    end)
-                    neutralizePartMovers(part, now)
-                    fastAlertUntil = math.max(fastAlertUntil, now + CONFIG.FastAlertHold)
-                    if pins < CONFIG.StopPinsPerScan and not frozenParts[part] then
-                        if tryPinPart(part, now, charSet, true) then
-                            stopPinned[part] = now
-                            pins = pins + 1
-                        end
-                    end
-                    local lastStop = stopRecent[part]
-                    if not lastStop or (now - lastStop) > 2 then
-                        stats.stops = stats.stops + 1
-                    end
-                    stopRecent[part] = now
+                if lockActive or aiming or closeMoving or approaching then
+                    local didPin = stopUnanchoredPart(part, now, charSet, myPos,
+                        pins < CONFIG.StopPinsPerScan)
+                    if didPin then pins = pins + 1 end
                     stoppedNow = stoppedNow + 1
                 end
             end
         end
     end
+    if stoppedNow > 0 then stats.stopThreats = stats.stopThreats + 1 end
     if stoppedNow > 0 or heldNow > 0 then
-        if stoppedNow > 0 then stats.stopThreats = stats.stopThreats + 1 end
         if not wasHot then
-            -- take ownership of the parts around us right away instead of
-            -- waiting for the next 0.15 s claim tick
-            applySimClaim(myRoot, CONFIG.StopClaimRadius)
-            lastSimClaim = now
             stats.fastAlerts = stats.fastAlerts + 1
             if CONFIG.Verbose then
-                print(string.format("[AntiFling] stop guard ON (%d stopped, %d held, claim %d)",
-                    stoppedNow, heldNow, CONFIG.StopClaimRadius))
+                print(string.format("[AntiFling] stop guard ON (%d stopped, %d held, claim %s)",
+                    stoppedNow, heldNow,
+                    now < stopGlobalUntil and "workspace" or tostring(CONFIG.StopClaimRadius)))
             end
         end
     end
@@ -1072,6 +1190,10 @@ local function scanLooseParts(myChar, myRoot)
     local expired = {}
     for part, rec in pairs(looseGhosted) do
         if not part.Parent then
+            table.insert(expired, part)
+        elseif part.Anchored then
+            -- anchored parts cannot be flung; never keep them ghosted (that
+            -- was the noclip-through-an-anchored-thing bug)
             table.insert(expired, part)
         elseif (now - rec.lastSeen) > CONFIG.LooseGhostExpire then
             -- a part parked slow right against you is the setup for a yank
@@ -1426,12 +1548,14 @@ local function holdFrozenParts(myRoot)
             local expiredHold = (now - rec.at) > CONFIG.FreezeMaxHold - 0.05
             if expiredHold then
                 -- roots distance loop is only needed when a hold is about to
-                -- lapse. Running it for all 400 parts ten times a second was
-                -- 4000 Vector3 subtractions and Magnitudes a second for nothing.
+                -- lapse. Stop-guard pins get the wider guard range so a part
+                -- frozen near the edge of that box is not released every 3 s.
+                local keepRadius = stopPinned[part] and (CONFIG.StopRange + 20)
+                    or (CONFIG.FreezeRadius + 12)
                 local far = true
                 if #roots > 0 then
                     for _, rp in ipairs(roots) do
-                        if (part.Position - rp).Magnitude < CONFIG.FreezeRadius + 12 then
+                        if (part.Position - rp).Magnitude < keepRadius then
                             far = false
                             break
                         end
@@ -1443,13 +1567,20 @@ local function holdFrozenParts(myRoot)
                 else
                     rec.at = now -- still pinned near someone: extend the hold
                     if drifted then
-                        pcall(function() part.Anchored = true end)
+                        pcall(function()
+                            part.Anchored = true
+                            part.CFrame = rec.cf
+                            part.AssemblyLinearVelocity = Vector3.zero
+                            part.AssemblyAngularVelocity = Vector3.zero
+                        end)
                     end
                 end
             elseif drifted then
                 pcall(function()
                     part.Anchored = true
                     part.CFrame = rec.cf
+                    part.AssemblyLinearVelocity = Vector3.zero
+                    part.AssemblyAngularVelocity = Vector3.zero
                 end)
             end
         end
@@ -1797,17 +1928,21 @@ local function onHeartbeat()
     if CONFIG.FreezeEnabled or CONFIG.StopIncomingGuard then
         -- 0.5 s cadence normally -- sethiddenproperty is an executor call that
         -- crosses into the client's protected layer, and the radius takes
-        -- seconds to decay. While the stop guard is hot the claim is reasserted
-        -- faster and widened to StopClaimRadius so our client owns the parts
-        -- around us and the attacker's driver stops applying to them.
+        -- seconds to decay. While a stop wave is fresh (< stopGlobalUntil) the
+        -- Super Ring ownership takeover is reasserted every 0.1 s: workspace
+        -- focus + SimulationRadius math.huge owns every unanchored part so the
+        -- server follows our frozen state. Once the wave passes but pins are
+        -- held (fast alert hot) the claim narrows to StopClaimRadius around the
+        -- root, which still covers every pinned part in the stop box.
         local nowSim = os.clock()
-        local claimInterval = (nowSim < fastAlertUntil) and 0.15 or 0.5
+        local globalOn = nowSim < stopGlobalUntil
+        local hot = nowSim < fastAlertUntil
+        local claimInterval = globalOn and 0.1 or (hot and 0.15 or 0.5)
         if (nowSim - lastSimClaim) >= claimInterval then
             lastSimClaim = nowSim
-            -- Always re-point focus at the live root too: the storm branch used
-            -- to skip applySimClaim and left ReplicationFocus on a dead
-            -- character's root after a respawn.
-            if nowSim < fastAlertUntil then
+            if globalOn then
+                applyGlobalClaim()
+            elseif hot then
                 applySimClaim(root, CONFIG.StopClaimRadius)
             elseif stormActive then
                 applySimClaim(root, CONFIG.StormSimRadius)
@@ -2307,6 +2442,7 @@ G.__AntiFlingShutdown = shutdown
 G.AntiFling = API
 
 trackConn(RunService.Heartbeat:Connect(onHeartbeat))
+trackConn(workspace.DescendantAdded:Connect(queueNewStopPart))
 
 trackConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
     if gameProcessed then return end
