@@ -110,6 +110,9 @@ local CONFIG = {
                                   -- radius plus margin (was 120, twice the area)
     FreezeMaxAssemblyParts = 12,  -- assemblies bigger than this are map machinery (carousels, rides) -- never pinned
     FreezeMaxAssemblySpan = 90,   -- assembly bounding span over which pinning is skipped
+    FreezeBodyPositionMinDist = 32, -- a BodyPosition-driven part (tpua follower) is only
+                                  -- pinned outside this center distance from you: never
+                                  -- park a damaging block right beside the character
 
     -- storm mode: a disaster (tornado, earthquake, volcano) unanchors the map
     -- and turns a handful of props into hundreds. Two systems then dominate
@@ -141,6 +144,33 @@ local CONFIG = {
     FastGuardHeight = 40,         -- half-height of that box
     FastGuardMaxParts = 320,      -- query cap for the wide box
     FastAlertHold = 2,            -- seconds the fast guard stays armed after last sighting
+
+    -- tpua / Avalanche guard: Infinite Yield's `tpua <player>` puts a
+    -- BodyPosition (MaxForce=math.huge) on every unanchored BasePart aimed at
+    -- the target's Head. In NDS Avalanche that drags the damaging snow blocks
+    -- onto the target; local ghosting stops the collision but not the
+    -- server-side near/touch damage. A wide low-cost scan spots parts on a
+    -- collision course before they arrive, arms the fast guard, and when a
+    -- cluster converges the character steps out to raycast-verified ground
+    -- far from the pile. BodyPosition only holds the spot captured when tpua
+    -- ran, so leaving that spot drops the avalanche on empty ground.
+    SwarmGuard = true,
+    SwarmInterval = 0.06,         -- seconds between wide incoming-part scans
+    SwarmRange = 72,              -- half-width of the incoming-part box
+    SwarmHeight = 45,             -- half-height of that box
+    SwarmMaxParts = 220,          -- query cap
+    SwarmMinSpeed = 60,           -- min speed (studs/s) treated as incoming
+    SwarmHorizon = 0.8,           -- seconds ahead for closest-approach prediction
+    SwarmMinParts = 3,            -- incoming parts on a collision course that trigger evasion
+    SwarmBigParts = 2,            -- ...or incoming parts at least SwarmBigSize
+    SwarmBigSize = 12,            -- part diagonal that counts as dangerous (avalanche block)
+    SwarmAimSize = 6,             -- min part diagonal checked for a tpua BodyPosition
+    SwarmAimRange = 48,           -- surface distance within which that check runs
+    SwarmAimRadius = 16,          -- BodyPosition goal within this of you = aimed at you
+    SwarmDodgeDistance = 85,      -- studs to relocate away from the pile
+    SwarmDodgeCooldown = 0.12,    -- seconds between evasions: a following tpua
+                                  -- gets re-read every scan, so the hop repeats
+                                  -- as long as the BodyPosition goal tracks us
 
     -- Writing Visible=false into Roblox's escape-menu clipping shield is NOT
     -- safe: the CoreScript keeps its own state, the MenuContainer stays up and
@@ -231,6 +261,9 @@ local stats = {
     tpSeen = 0, -- big single-frame moves that reached the teleport guard
     shieldHidden = 0, -- escape-menu clipping shields closed (mouse clicks freed)
     fastAlerts = 0, -- Super Ring / high-speed part sightings that armed the fast guard
+    dodges = 0, -- tpua / incoming-cluster evasions that relocated the character
+    dodgeFails = 0, -- incoming clusters with no raycast-clear escape point
+    lastDodgeAt = 0,
 }
 
 local cached = {char = nil, hum = nil, root = nil}
@@ -581,6 +614,7 @@ local perf = {
     ghostSweep = 0, ghostDrain = 0, release = 0, closeGhost = 0,
     armed = 0, loose = 0, freeze = 0, hold = 0,
     looseQuery = 0, freezeQuery = 0, looseWalk = 0, freezeWalk = 0,
+    swarm = 0, swarmQuery = 0, swarmWalk = 0,
 }
 local function mark(name, t0)
     local d = os.clock() - t0
@@ -719,6 +753,16 @@ local function tryPinPart(part, now, charSet)
     if stormActive and now >= fastAlertUntil then return false end
     if not CONFIG.FreezeEnabled or not part.Parent or part.Anchored then return false end
     if frozenParts[part] or ghosted[part] then return false end
+    -- tpua-style followers carry a BodyPosition; pin them only while they are
+    -- still far enough that a replicated freeze cannot park the block on top
+    -- of the character. Inside that gap the swarm guard dodges instead.
+    if part:FindFirstChildWhichIsA("BodyPosition") then
+        local lr = cached.root
+        if not lr or not lr.Parent then return false end
+        if (part.Position - lr.Position).Magnitude < CONFIG.FreezeBodyPositionMinDist then
+            return false
+        end
+    end
     if frozenCountNum >= CONFIG.FreezeMaxParts then return false end
     -- FreezeMinSize existed in the config but was never read, so rain, sparks
     -- and every pebble were candidates. A part smaller than this cannot carry
@@ -794,6 +838,381 @@ local function tryPinPart(part, now, charSet)
         return true
     end
     return false
+end
+
+-- ============ SWARM / TPUA EVASION ============ --
+-- Infinite Yield's tpua puts a BodyPosition (MaxForce=math.huge) on every
+-- unanchored BasePart, aimed at the target's Head. In NDS Avalanche the snow
+-- blocks then fly onto the target and hurt/kill through the server's
+-- near/touch damage -- a local ghost or pin does not stop that damage tick.
+-- This guard watches a wider box at low cost, predicts closest approach for
+-- every unanchored part, arms the fast guard early, and when a cluster is on
+-- a collision course it relocates the character to raycast-verified ground
+-- outside the pile. BodyPosition holds the point captured when tpua ran, so
+-- stepping off that point drops the avalanche on empty ground.
+local swarmParams, swarmParamsChar, swarmFilterVersion = nil, nil, -1
+local lastSwarmScan, lastDodgeAt = 0, 0
+local swarmRecent = setmetatable({}, {__mode = "k"}) -- part -> last fast/incoming seen
+local swarmLastPos = setmetatable({}, {__mode = "k"}) -- part -> {x,y,z,at} for displacement speed
+
+local function incomingTo(part, myPos, myVel, horizon, minSpeed)
+    local rv = part.AssemblyLinearVelocity - myVel
+    local sp2 = rv:Dot(rv)
+    if sp2 < 1 then return false, 0 end
+    local sp = math.sqrt(sp2)
+    if sp < minSpeed then return false, sp end
+    local rel = part.Position - myPos
+    local tCA = -rel:Dot(rv) / sp2
+    if tCA < 0 or tCA > horizon then return false, sp end
+    local closest = rel + rv * tCA
+    local radius = part.Size.Magnitude * 0.5 + 4
+    return closest.Magnitude <= radius, sp
+end
+
+local function emergencyDodge(myChar, myRoot, now, threatList)
+    local hum = cached.hum
+    if hum and hum.Sit then return false end
+    if G.__FlashbackActive == true then return false end
+    if (now - lastDodgeAt) < CONFIG.SwarmDodgeCooldown then return false end
+    local rootPos = myRoot.Position
+
+    -- prefer moving away from the incoming cloud; candidate ring covers the
+    -- rest when the cloud surrounds the player or has no clear direction
+    local cx, cz, n = 0, 0, 0
+    if threatList then
+        for i = 1, #threatList do
+            local p = threatList[i]
+            if p.Parent then
+                local pp = p.Position
+                cx = cx + pp.X
+                cz = cz + pp.Z
+                n = n + 1
+            end
+        end
+    end
+    local away
+    if n > 0 then
+        away = Vector3.new(rootPos.X - cx / n, 0, rootPos.Z - cz / n)
+    else
+        local bv = myRoot.AssemblyLinearVelocity
+        away = Vector3.new(-bv.X, 0, -bv.Z)
+    end
+    if away.Magnitude < 1 then
+        local look = myRoot.CFrame.LookVector
+        away = Vector3.new(look.X, 0, look.Z)
+    end
+    if away.Magnitude < 0.01 then
+        away = Vector3.new(1, 0, 0)
+    else
+        away = away.Unit
+    end
+
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.FilterDescendantsInstances = {myChar}
+
+    local function pathClear(dir, dist)
+        local o = rootPos + Vector3.new(0, 1.5, 0)
+        local remaining = dist
+        for _ = 1, 6 do
+            local hit = workspace:Raycast(o, dir * remaining, rayParams)
+            if not hit then return true end
+            local inst = hit.Instance
+            if inst.Anchored or inst:IsA("Terrain") or underHumanoid(inst) then
+                return false
+            end
+            local adv = (hit.Position - o):Dot(dir) + 0.5
+            if adv < 0.5 then adv = 0.5 end
+            remaining = remaining - adv
+            if remaining <= 1 then return true end
+            o = o + dir * adv
+        end
+        return true
+    end
+
+    local function probeGround(x, z, fromY)
+        local o = Vector3.new(x, fromY + 12, z)
+        local remaining = 140
+        for _ = 1, 8 do
+            local hit = workspace:Raycast(o, Vector3.new(0, -remaining, 0), rayParams)
+            if not hit then return nil end
+            local inst = hit.Instance
+            if inst:IsA("Terrain") or inst.Anchored then
+                if inst.Name == "WaterLevel" then return nil end
+                -- only a floor-like top counts; a steep roof/wall edge is not
+                -- a landing spot
+                if hit.Normal.Y < 0.7 then return nil end
+                return hit
+            end
+            local down = (o.Y - hit.Position.Y) + 0.2
+            remaining = remaining - down
+            if remaining <= 1 then return nil end
+            o = Vector3.new(x, hit.Position.Y - 0.2, z)
+        end
+        return nil
+    end
+
+    -- a real foothold needs flat ground around the landing point, not a ledge
+    local function hasFoothold(x, y, z)
+        local ok = 0
+        local offsets = {{5, 0}, {-5, 0}, {0, 5}, {0, -5}}
+        for i = 1, 4 do
+            local ox, oz = offsets[i][1], offsets[i][2]
+            local h = workspace:Raycast(Vector3.new(x + ox, y + 6, z + oz),
+                Vector3.new(0, -14, 0), rayParams)
+            if h and h.Normal.Y >= 0.65 and math.abs(h.Position.Y - y) <= 3 then
+                local inst = h.Instance
+                if inst:IsA("Terrain") or inst.Anchored then
+                    ok = ok + 1
+                end
+            end
+        end
+        return ok >= 3
+    end
+
+    local curGround = probeGround(rootPos.X, rootPos.Z, rootPos.Y)
+    local bodyOffset = 3.5
+    if curGround then
+        local d = rootPos.Y - curGround.Position.Y
+        if d >= 2.5 and d <= 9 then bodyOffset = d end
+    end
+
+    local overlapParams = OverlapParams.new()
+    overlapParams.FilterType = Enum.RaycastFilterType.Exclude
+    overlapParams.FilterDescendantsInstances = {myChar}
+    overlapParams.MaxParts = 24
+
+    local angles = {0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180}
+    local dists = {CONFIG.SwarmDodgeDistance, 65, 105, 50, 35}
+    local chosen = nil
+    for _, dist in ipairs(dists) do
+        if not chosen then
+            for _, deg in ipairs(angles) do
+                local rad = math.rad(deg)
+                local cs, sn = math.cos(rad), math.sin(rad)
+                local dir = Vector3.new(away.X * cs - away.Z * sn, 0,
+                    away.X * sn + away.Z * cs)
+                if dir.Magnitude < 0.01 then
+                    dir = Vector3.new(1, 0, 0)
+                else
+                    dir = dir.Unit
+                end
+                local tx = rootPos.X + dir.X * dist
+                local tz = rootPos.Z + dir.Z * dist
+                if pathClear(dir, dist) then
+                    local gh = probeGround(tx, tz, rootPos.Y)
+                    if gh and gh.Position.Y <= rootPos.Y + 15
+                        and gh.Position.Y >= rootPos.Y - 55
+                        and hasFoothold(tx, gh.Position.Y, tz) then
+                        local dest = Vector3.new(tx, gh.Position.Y + bodyOffset + 0.5, tz)
+                        local blocked = false
+                        local okO, hits = pcall(function()
+                            return workspace:GetPartBoundsInRadius(dest, 2, overlapParams)
+                        end)
+                        if okO and type(hits) == "table" then
+                            for _, h in ipairs(hits) do
+                                if h.Anchored or underHumanoid(h) then
+                                    blocked = true
+                                    break
+                                end
+                            end
+                        end
+                        -- do not land inside the incoming pile: a destination
+                        -- near any current threat is no escape at all
+                        if not blocked and threatList then
+                            for ti = 1, #threatList do
+                                local tp = threatList[ti]
+                                if tp.Parent then
+                                    local tpp = tp.Position
+                                    local tdx, tdy, tdz = tpp.X - dest.X, tpp.Y - dest.Y, tpp.Z - dest.Z
+                                    local margin = tp.Size.Magnitude * 0.5 + 12
+                                    if tdx * tdx + tdy * tdy + tdz * tdz < margin * margin then
+                                        blocked = true
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                        if not blocked then
+                            chosen = {pos = dest, dist = dist}
+                        end
+                    end
+                end
+                if chosen then break end
+            end
+        end
+        if chosen then break end
+    end
+    if not chosen then
+        stats.dodgeFails = stats.dodgeFails + 1
+        return false
+    end
+
+    local oldCF = myRoot.CFrame
+    myRoot.CFrame = CFrame.new(chosen.pos) * (oldCF - oldCF.Position)
+    myRoot.AssemblyLinearVelocity = Vector3.zero
+    myRoot.AssemblyAngularVelocity = Vector3.zero
+    lastSafe = {cframe = myRoot.CFrame, vel = Vector3.zero, ang = Vector3.zero}
+    prevVel = Vector3.zero
+    prevJumpPos, prevJumpAt = chosen.pos, os.clock()
+    jumpStreak = 0
+    extStreakCount, extStreakAt = 0, 0
+    extStreakCF, extStreakVel, extStreakAng = nil, nil, nil
+    teleportHoldCF, teleportHoldUntil = nil, 0
+    looseCachedParts, looseCachedAt, looseCachedPos = nil, 0, nil
+    lastDodgeAt = now
+    stats.lastDodgeAt = now
+    stats.dodges = stats.dodges + 1
+    if CONFIG.Verbose then
+        print(string.format("[AntiFling] evade: moved %.0f studs off the incoming pile (%d threats)",
+            chosen.dist, n))
+    end
+    return true
+end
+
+local function scanSwarm(myChar, myRoot)
+    if not CONFIG.SwarmGuard or not CONFIG.Enabled then return end
+    local now = os.clock()
+    if (now - lastSwarmScan) < CONFIG.SwarmInterval then return end
+    lastSwarmScan = now
+    if not myRoot.Parent then return end
+    if swarmParamsChar ~= myChar then
+        swarmParamsChar = myChar
+        swarmParams = OverlapParams.new()
+        swarmParams.FilterType = Enum.RaycastFilterType.Exclude
+        swarmParams.MaxParts = CONFIG.SwarmMaxParts
+        swarmFilterVersion = -1
+    end
+    if swarmFilterVersion ~= queryFilterVersion then
+        swarmFilterVersion = queryFilterVersion
+        swarmParams.FilterDescendantsInstances = queryFilterChars
+    end
+    local range = CONFIG.SwarmRange
+    local tQ = os.clock()
+    local okQ, parts = pcall(function()
+        return workspace:GetPartBoundsInBox(myRoot.CFrame,
+            Vector3.new(range * 2, CONFIG.SwarmHeight * 2, range * 2), swarmParams)
+    end)
+    mark("swarmQuery", tQ)
+    if not okQ or type(parts) ~= "table" then return end
+
+    local tW = os.clock()
+    local myPos = myRoot.Position
+    local myVel = myRoot.AssemblyLinearVelocity
+    local threats = {}
+    local incoming, bigIncoming = 0, 0
+    local closeRecent, closeBig = 0, 0
+    local fastSeen = 0
+    local aimed, aimedBig = 0, 0
+    local myVelX, myVelY, myVelZ = myVel.X, myVel.Y, myVel.Z
+    local myX, myY, myZ = myPos.X, myPos.Y, myPos.Z
+    for _, part in ipairs(parts) do
+        if part.Parent and not ghosted[part] then
+            local pSize = part.Size.Magnitude
+            local pos = part.Position
+            local relx, rely, relz = pos.X - myX, pos.Y - myY, pos.Z - myZ
+            local surface = math.sqrt(relx * relx + rely * rely + relz * relz) - pSize * 0.5
+            -- displacement speed catches CFrame-driven followers whose
+            -- AssemblyLinearVelocity property reads ~0
+            local prev = swarmLastPos[part]
+            local dispX, dispY, dispZ, dispSp = 0, 0, 0, 0
+            if prev then
+                local dt = now - prev.at
+                if dt > 0.004 and dt < 1 then
+                    dispX = (pos.X - prev.x) / dt
+                    dispY = (pos.Y - prev.y) / dt
+                    dispZ = (pos.Z - prev.z) / dt
+                    dispSp = math.sqrt(dispX * dispX + dispY * dispY + dispZ * dispZ)
+                    if dispSp > 4000 then
+                        dispSp, dispX, dispY, dispZ = 0, 0, 0, 0
+                    end
+                end
+                prev.x, prev.y, prev.z, prev.at = pos.X, pos.Y, pos.Z, now
+            else
+                swarmLastPos[part] = {x = pos.X, y = pos.Y, z = pos.Z, at = now}
+            end
+            local frozenPin = part.Anchored and frozenParts[part] ~= nil
+            -- anchored map geometry is only interesting once something moved
+            -- it (a CFrame-driven anchored block)
+            if (not part.Anchored) or frozenPin or dispSp >= CONFIG.SwarmMinSpeed then
+                local lin = part.AssemblyLinearVelocity
+                local sp = lin.Magnitude
+                local effX, effY, effZ = lin.X, lin.Y, lin.Z
+                if dispSp > sp then
+                    effX, effY, effZ = dispX, dispY, dispZ
+                    sp = dispSp
+                end
+                if sp >= CONFIG.SwarmMinSpeed then
+                    swarmRecent[part] = now
+                end
+                if sp >= CONFIG.FastThreatSpeed then
+                    fastSeen = fastSeen + 1
+                end
+                local rvx, rvy, rvz = effX - myVelX, effY - myVelY, effZ - myVelZ
+                local rv2 = rvx * rvx + rvy * rvy + rvz * rvz
+                local isIn = false
+                if rv2 >= 1 then
+                    local rsp2 = rv2
+                    if rsp2 >= CONFIG.SwarmMinSpeed * CONFIG.SwarmMinSpeed then
+                        local tCA = -(relx * rvx + rely * rvy + relz * rvz) / rv2
+                        if tCA >= 0 and tCA <= CONFIG.SwarmHorizon then
+                            local cx = relx + rvx * tCA
+                            local cy = rely + rvy * tCA
+                            local cz = relz + rvz * tCA
+                            local rad = pSize * 0.5 + 4
+                            if cx * cx + cy * cy + cz * cz <= rad * rad then
+                                isIn = true
+                            end
+                        end
+                    end
+                end
+                if isIn then
+                    incoming = incoming + 1
+                    if pSize >= CONFIG.SwarmBigSize then bigIncoming = bigIncoming + 1 end
+                    threats[#threats + 1] = part
+                    swarmRecent[part] = now
+                end
+                local recentAt = swarmRecent[part]
+                if recentAt and (now - recentAt) < 2 and surface < 6 then
+                    closeRecent = closeRecent + 1
+                    if pSize >= CONFIG.SwarmBigSize then closeBig = closeBig + 1 end
+                end
+                -- tpua signature: a BodyPosition whose goal sits on the
+                -- character. BodyPosition drifts slowly near arrival, so
+                -- speed prediction misses the final approach; the goal
+                -- itself is the reliable tell and also catches retargeting.
+                if pSize >= CONFIG.SwarmAimSize and surface < CONFIG.SwarmAimRange then
+                    local bp = part:FindFirstChildWhichIsA("BodyPosition")
+                    if bp and (bp.Position - myPos).Magnitude <= CONFIG.SwarmAimRadius then
+                        aimed = aimed + 1
+                        if pSize >= CONFIG.SwarmBigSize then aimedBig = aimedBig + 1 end
+                        if not isIn then
+                            threats[#threats + 1] = part
+                            swarmRecent[part] = now
+                        end
+                    end
+                end
+            end
+        end
+    end
+    mark("swarmWalk", tW)
+
+    if fastSeen > 0 then
+        if now >= fastAlertUntil then
+            stats.fastAlerts = stats.fastAlerts + 1
+            if CONFIG.Verbose then
+                print(string.format("[AntiFling] fast-part guard ON (%d parts over %d studs/s) - storm stand-down suspended",
+                    fastSeen, CONFIG.FastThreatSpeed))
+            end
+        end
+        fastAlertUntil = math.max(fastAlertUntil, now + CONFIG.FastAlertHold)
+    end
+
+    if incoming >= CONFIG.SwarmMinParts or bigIncoming >= CONFIG.SwarmBigParts
+        or closeRecent >= CONFIG.SwarmMinParts or closeBig >= 1
+        or aimed >= CONFIG.SwarmMinParts or aimedBig >= 1 then
+        emergencyDodge(myChar, myRoot, now, threats)
+    end
 end
 
 local function scanLooseParts(myChar, myRoot)
@@ -896,6 +1315,9 @@ local function scanLooseParts(myChar, myRoot)
     -- fast guard. Displacement speed is checked again in the walk below, so a
     -- CFrame-driven part whose velocity property reads low still triggers it.
     local unanchoredInBox, fastInBox = 0, 0
+    local closeParts, closeBig, incomingInBox = 0, 0, 0
+    local myPosBox = myRoot.Position
+    local myVelBox = myRoot.AssemblyLinearVelocity
     for i = 1, #looseParts do
         local p = looseParts[i]
         -- ghosted parts include player rigs; a crowd of 20 standing still is
@@ -903,8 +1325,23 @@ local function scanLooseParts(myChar, myRoot)
         if p.Parent and not p.Anchored and not ghosted[p] then
             unanchoredInBox = unanchoredInBox + 1
             local pv = p.AssemblyLinearVelocity
-            if pv.X * pv.X + pv.Y * pv.Y + pv.Z * pv.Z
-                >= CONFIG.FastThreatSpeed * CONFIG.FastThreatSpeed then
+            local sp2 = pv:Dot(pv)
+            local pSize = p.Size.Magnitude
+            local rel = p.Position - myPosBox
+            local surface = rel.Magnitude - pSize * 0.5
+            if sp2 >= CONFIG.SwarmMinSpeed * CONFIG.SwarmMinSpeed then
+                swarmRecent[p] = now
+            end
+            local recentAt = swarmRecent[p]
+            if surface < 5 and (sp2 >= CONFIG.LooseArmSpeed * CONFIG.LooseArmSpeed
+                or (recentAt and (now - recentAt) < 2)) then
+                closeParts = closeParts + 1
+                if pSize >= CONFIG.SwarmBigSize then closeBig = closeBig + 1 end
+            end
+            if pSize >= 0.1 and incomingTo(p, myPosBox, myVelBox, 0.25, CONFIG.LooseArmSpeed) then
+                incomingInBox = incomingInBox + 1
+            end
+            if sp2 >= CONFIG.FastThreatSpeed * CONFIG.FastThreatSpeed then
                 fastInBox = fastInBox + 1
             end
         end
@@ -921,6 +1358,16 @@ local function scanLooseParts(myChar, myRoot)
         fastAlertUntil = now + CONFIG.FastAlertHold
     end
     updateStorm(unanchoredInBox, now)
+
+    -- fallback for an incoming cluster that crossed the wide swarm box between
+    -- two samples (or arrived already stopped from BodyPosition): if parts are
+    -- on top of the character, leave before the next server damage tick
+    if incomingInBox >= CONFIG.SwarmMinParts
+        or closeParts >= CONFIG.SwarmMinParts or closeBig >= 1 then
+        if emergencyDodge(myChar, myRoot, now, nil) then
+            return
+        end
+    end
 
     -- forget parts not seen for a while, so a reappearing part's first
     -- displacement reads as new instead of a stale teleport spike
@@ -1548,6 +1995,11 @@ local function onHeartbeat()
     local ta = os.clock()
     updateArmed(root)
     mark("armed", ta)
+    if CONFIG.SwarmGuard and not hum.Sit and G.__FlashbackActive ~= true then
+        local ts = os.clock()
+        scanSwarm(myChar, root)
+        mark("swarm", ts)
+    end
     if CONFIG.LoosePartGuard then
         -- adaptive cadence: 33 Hz is right when there is air around you, but
         -- in a debris storm the box returns hundreds of parts and that cadence
@@ -1965,14 +2417,15 @@ local API = {
     end,
     stats = function()
         return string.format(
-            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s tpSeen=%d shieldHidden=%d storm=%s stormParts=%d fast=%s fastParts=%d fastAlerts=%d",
+            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s tpSeen=%d shieldHidden=%d storm=%s stormParts=%d fast=%s fastParts=%d fastAlerts=%d dodges=%d dodgeFails=%d",
             tostring(CONFIG.Enabled), stats.blocks, stats.lastBlockKind,
             tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil),
             tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount(),
             looseMaxSpeed, looseScanParts, stats.freezes, stats.bodySkips, stats.bodyUnstuck,
             stats.ghostReassert, stats.lastReject, stats.tpSeen, stats.shieldHidden,
             tostring(stormActive), stormUnanchored,
-            tostring(os.clock() < fastAlertUntil), looseFastParts, stats.fastAlerts)
+            tostring(os.clock() < fastAlertUntil), looseFastParts, stats.fastAlerts,
+            stats.dodges, stats.dodgeFails)
     end,
     -- internal state, for catching a live fling that went through. The stats
     -- string only says what happened; this says which window was standing open
@@ -1995,9 +2448,11 @@ local API = {
     perf = function()
         local s = string.format(
             "ghostSweep=%.1f ghostDrain=%.1f release=%.1f closeGhost=%.1f armed=%.1f "
+                .. "swarm=%.1f (q%.1f w%.1f) "
                 .. "loose=%.1f (q%.1f w%.1f n%d) freeze=%.1f (q%.1f w%.1f n%d) hold=%.1f storm=%s parts=%d",
             perf.ghostSweep * 1000, perf.ghostDrain * 1000, perf.release * 1000,
             perf.closeGhost * 1000, perf.armed * 1000,
+            perf.swarm * 1000, perf.swarmQuery * 1000, perf.swarmWalk * 1000,
             perf.loose * 1000, perf.looseQuery * 1000, perf.looseWalk * 1000, looseScanParts,
             perf.freeze * 1000, perf.freezeQuery * 1000, perf.freezeWalk * 1000, freezeBoxParts,
             perf.hold * 1000, tostring(stormActive), stormUnanchored)
