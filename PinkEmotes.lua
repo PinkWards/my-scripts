@@ -90,6 +90,23 @@ local player = Players.LocalPlayer
 local EMOTE_URL = "https://raw.githubusercontent.com/PinkWards/emote-sniper/refs/heads/main/EmoteSniper.json"
 local ANIM_URL = "https://raw.githubusercontent.com/PinkWards/emote-sniper/refs/heads/main/AnimationSniper.json"
 
+-- catalog refresh/cache knobs live on one table so the main chunk stays under
+-- the local-variable limit (Luau stops at 200 locals per function/chunk)
+local Catalog = {
+    robloxEmoteUrl = "https://raw.githubusercontent.com/PinkWards/emote-sniper/refs/heads/main/RobloxEmotes.json",
+    animOffUrl = "https://raw.githubusercontent.com/PinkWards/emote-sniper/refs/heads/main/AnimationSniperoffsale.json",
+    emoteCache = "EmoteSniperCache.json",
+    robloxEmoteCache = "RobloxEmotesCache.json",
+    animCache = "AnimationSniperCache.json",
+    animOffCache = "AnimationSniperOffsaleCache.json",
+}
+
+-- favorite pages + cleanup helpers; Default stays backed by the legacy files
+local Fav = {
+    file = "FavoritePages.json",
+    cleanConfirm = false,
+}
+
 -- ============ STATE ============ --
 local State = {
     tab = "emote",          -- "emote" | "animation" | "custom"
@@ -103,8 +120,19 @@ local State = {
     filteredAnims = {},
     favEmotes = {},
     favAnims = {},
+    favPages = {
+        emote = { Sets = { Default = {} }, Order = {"Default"}, Selected = "Default" },
+        animation = { Sets = { Default = {} }, Order = {"Default"}, Selected = "Default" },
+    },
+    emoteMainData = {},
+    emoteRobloxData = {},
+    animPublicData = {},
+    animOffsaleData = {},
     isLoadingEmotes = false,
     isLoadingAnims = false,
+    emoteFetchRunning = false,
+    animFetchRunning = false,
+    cleaningFavorites = false,
     favSetVersion = 0,
     favFileName = "FavoriteEmotes.json",
     favAnimFileName = "FavoriteAnimation.json",
@@ -192,10 +220,11 @@ end
 
 -- ============ PERSISTENCE ============ --
 local function saveFile(name, data)
-    if writefile then
-        if not isfolder("PinkWards") then pcall(function() makefolder("PinkWards") end) end
-        pcall(function() writefile("PinkWards/" .. name, HttpService:JSONEncode(data)) end)
-    end
+    if not writefile then return end
+    pcall(function()
+        if isfolder and not isfolder("PinkWards") then makefolder("PinkWards") end
+        writefile("PinkWards/" .. name, HttpService:JSONEncode(data))
+    end)
 end
 
 local function loadFile(name)
@@ -215,6 +244,28 @@ local function loadFile(name)
         end
     end
     return {}
+end
+
+local function saveRawFile(name, text)
+    if not writefile then return end
+    pcall(function()
+        if isfolder and not isfolder("PinkWards") then makefolder("PinkWards") end
+        writefile("PinkWards/" .. name, text)
+    end)
+end
+
+local function loadRawFile(name)
+    if not (readfile and isfile) then return nil end
+    local paths = {"PinkWards/" .. name, name}
+    for _, path in ipairs(paths) do
+        local exists = false
+        pcall(function() exists = isfile(path) end)
+        if exists then
+            local ok, body = pcall(readfile, path)
+            if ok and type(body) == "string" and body ~= "" then return body end
+        end
+    end
+    return nil
 end
 
 local function saveLastAnim()
@@ -266,6 +317,90 @@ local function getNormalList()
     State.normalListCacheVersion = version
     State.normalListCacheMode = State.mode
     return result
+end
+
+-- ============ FAVORITE PAGES (profiles) ============ --
+-- Default stays backed by FavoriteEmotes.json / FavoriteAnimation.json so old
+-- versions and manual edits still read it; extra named pages live in
+-- FavoritePages.json. Each mode (emote / animation) has its own page list.
+Fav.normalizeEntries = function(list, mode)
+    local out = {}
+    if type(list) ~= "table" then return out end
+    for _, v in ipairs(list) do
+        if type(v) == "table" and v.id then
+            local entry = {
+                id = v.id,
+                name = v.name or ((mode == "animation" and "Anim_" or "Emote_") .. tostring(v.id)),
+            }
+            if mode == "animation" then entry.bundledItems = v.bundledItems end
+            out[#out + 1] = entry
+        end
+    end
+    return out
+end
+
+Fav.loadPages = function(mode, legacyFile)
+    local defaultList = Fav.normalizeEntries(loadFile(legacyFile), mode)
+    local pages = { Sets = { Default = defaultList }, Order = {"Default"}, Selected = "Default" }
+    local root = loadFile(Fav.file)
+    local saved = type(root) == "table" and root[mode == "animation" and "Anim" or "Emote"] or nil
+    if type(saved) == "table" then
+        local sets = saved.Sets
+        if type(sets) == "table" then
+            for name, data in pairs(sets) do
+                if type(name) == "string" and name ~= "" and name ~= "Default" and type(data) == "table" then
+                    pages.Sets[name] = Fav.normalizeEntries(data, mode)
+                end
+            end
+        end
+        if type(saved.Order) == "table" then
+            local order = {"Default"}
+            local seen = {Default = true}
+            for _, name in ipairs(saved.Order) do
+                if type(name) == "string" and name ~= "Default" and pages.Sets[name] and not seen[name] then
+                    seen[name] = true
+                    order[#order + 1] = name
+                end
+            end
+            local extra = {}
+            for name in pairs(pages.Sets) do
+                if not seen[name] then extra[#extra + 1] = name end
+            end
+            table.sort(extra, function(a, b) return a:lower() < b:lower() end)
+            for _, name in ipairs(extra) do order[#order + 1] = name end
+            pages.Order = order
+        else
+            local extra = {}
+            for name in pairs(pages.Sets) do
+                if name ~= "Default" then extra[#extra + 1] = name end
+            end
+            table.sort(extra, function(a, b) return a:lower() < b:lower() end)
+            for _, name in ipairs(extra) do pages.Order[#pages.Order + 1] = name end
+        end
+        if type(saved.Selected) == "string" and pages.Sets[saved.Selected] then
+            pages.Selected = saved.Selected
+        end
+    end
+    return pages
+end
+
+Fav.saveMode = function(mode)
+    local pages = State.favPages[mode]
+    if not pages then return end
+    local legacyFile = mode == "animation" and State.favAnimFileName or State.favFileName
+    saveFile(legacyFile, pages.Sets.Default or {})
+    local root = loadFile(Fav.file)
+    if type(root) ~= "table" then root = {} end
+    local extraSets = {}
+    for name, list in pairs(pages.Sets) do
+        if name ~= "Default" then extraSets[name] = list end
+    end
+    root[mode == "animation" and "Anim" or "Emote"] = {
+        Order = pages.Order,
+        Selected = pages.Selected,
+        Sets = extraSets,
+    }
+    saveFile(Fav.file, root)
 end
 
 -- ============ EMOTE PLAYBACK ============ --
@@ -953,6 +1088,8 @@ local closePicker
 local refreshCustomLabels
 local setTab
 local searchItems
+local fetchEmotes
+local fetchAnims
 
 -- ============ GUI: CONSTANTS + HELPERS ============ --
 local UI = {}
@@ -1255,6 +1392,44 @@ PageRight.AnchorPoint = Vector2.new(1, 0.5)
 PageRight.Parent = PageFrame
 styleButton(PageRight, ">")
 
+-- favorite page selector (left) + clean deleted favorites (right)
+UI.FavPageBtn = Instance.new("TextButton")
+UI.FavPageBtn.Size = UDim2.new(0.30, 0, 0.88, 0)
+UI.FavPageBtn.Position = UDim2.new(0, 0, 0.5, 0)
+UI.FavPageBtn.AnchorPoint = Vector2.new(0, 0.5)
+UI.FavPageBtn.Parent = PageFrame
+styleButton(UI.FavPageBtn, "Page: Default", 11)
+UI.FavPageBtn.TextTruncate = Enum.TextTruncate.AtEnd
+UI.FavPageBtn.MouseButton1Click:Connect(function()
+    if Fav.openPanel then Fav.openPanel() end
+end)
+
+UI.CleanBtn = Instance.new("TextButton")
+UI.CleanBtn.Size = UDim2.new(0.30, 0, 0.88, 0)
+UI.CleanBtn.Position = UDim2.new(1, 0, 0.5, 0)
+UI.CleanBtn.AnchorPoint = Vector2.new(1, 0.5)
+UI.CleanBtn.Parent = PageFrame
+styleButton(UI.CleanBtn, "Clean Favorites", 11)
+UI.CleanBtn.MouseButton1Click:Connect(function()
+    local btn = UI.CleanBtn
+    if State.cleaningFavorites then return end
+    if not Fav.cleanConfirm then
+        Fav.cleanConfirm = true
+        btn.Text = "CONFIRM?"
+        btn.BackgroundColor3 = Color3.fromRGB(255, 140, 30)
+        task.delay(3, function()
+            if Fav.cleanConfirm and not State.cleaningFavorites and Runtime.alive and Fav.resetCleanButton then
+                Fav.resetCleanButton()
+            end
+        end)
+        return
+    end
+    Fav.cleanConfirm = false
+    btn.Text = "Clean Favorites"
+    btn.BackgroundColor3 = Color3.new(0, 0, 0)
+    if Fav.cleanDeleted then Fav.cleanDeleted() end
+end)
+
 local CustomActions = Instance.new("Frame")
 CustomActions.BackgroundTransparency = 1
 CustomActions.Size = UDim2.new(1, 0, 1, 0)
@@ -1358,6 +1533,188 @@ end
 makeSortOption(1, "Favorites First", "favfirst")
 makeSortOption(2, "A - Z", "az")
 makeSortOption(3, "Z - A", "za")
+
+-- --- Favorite pages panel ---
+Fav.ui = {}
+
+Fav.trimName = function(s)
+    s = tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if #s > 32 then s = s:sub(1, 32) end
+    return s
+end
+
+Fav.ui.Panel = Instance.new("Frame")
+Fav.ui.Panel.Name = "FavoritePagesPanel"
+Fav.ui.Panel.Visible = false
+Fav.ui.Panel.AnchorPoint = Vector2.new(0.5, 0.5)
+Fav.ui.Panel.Position = UDim2.new(0.5, 0, 0.5, 0)
+Fav.ui.Panel.Size = UDim2.new(0.62, 0, 0.72, 0)
+Fav.ui.Panel.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+Fav.ui.Panel.BackgroundTransparency = 0.04
+Fav.ui.Panel.BorderSizePixel = 0
+Fav.ui.Panel.Active = true
+Fav.ui.Panel.ZIndex = 200
+Fav.ui.Panel.Parent = BackFrame
+newCorner(Fav.ui.Panel, 8)
+
+Fav.ui.Title = Instance.new("TextLabel")
+Fav.ui.Title.BackgroundTransparency = 1
+Fav.ui.Title.Position = UDim2.new(0, 14, 0, 10)
+Fav.ui.Title.Size = UDim2.new(1, -70, 0, 26)
+Fav.ui.Title.Font = Enum.Font.GothamBold
+Fav.ui.Title.Text = "FAVORITE PAGES"
+Fav.ui.Title.TextColor3 = Color3.new(1, 1, 1)
+Fav.ui.Title.TextSize = 14
+Fav.ui.Title.TextXAlignment = Enum.TextXAlignment.Left
+Fav.ui.Title.Parent = Fav.ui.Panel
+
+Fav.ui.Close = Instance.new("TextButton")
+Fav.ui.Close.Size = UDim2.new(0, 28, 0, 28)
+Fav.ui.Close.Position = UDim2.new(1, -38, 0, 8)
+Fav.ui.Close.Parent = Fav.ui.Panel
+styleButton(Fav.ui.Close, "X", 12)
+Fav.ui.Close.MouseButton1Click:Connect(function()
+    if Fav.closePanel then Fav.closePanel() end
+end)
+
+Fav.ui.List = Instance.new("ScrollingFrame")
+Fav.ui.List.Name = "PageList"
+Fav.ui.List.Position = UDim2.new(0, 12, 0, 44)
+Fav.ui.List.Size = UDim2.new(1, -24, 0.45, 0)
+Fav.ui.List.BackgroundTransparency = 1
+Fav.ui.List.BorderSizePixel = 0
+Fav.ui.List.CanvasSize = UDim2.new(0, 0, 0, 0)
+Fav.ui.List.AutomaticCanvasSize = Enum.AutomaticSize.Y
+Fav.ui.List.ScrollBarThickness = 3
+Fav.ui.List.ScrollBarImageColor3 = Color3.fromRGB(110, 110, 110)
+Fav.ui.List.Parent = Fav.ui.Panel
+
+Fav.ui.ListLayout = Instance.new("UIListLayout")
+Fav.ui.ListLayout.Padding = UDim.new(0, 3)
+Fav.ui.ListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+Fav.ui.ListLayout.Parent = Fav.ui.List
+
+Fav.ui.NameBox = Instance.new("TextBox")
+Fav.ui.NameBox.BackgroundColor3 = Color3.new(0, 0, 0)
+Fav.ui.NameBox.BackgroundTransparency = 0.15
+Fav.ui.NameBox.BorderSizePixel = 0
+Fav.ui.NameBox.Position = UDim2.new(0, 12, 0.62, 0)
+Fav.ui.NameBox.Size = UDim2.new(1, -24, 0, 28)
+Fav.ui.NameBox.Font = Enum.Font.Gotham
+Fav.ui.NameBox.PlaceholderText = "Page name (new or rename)..."
+Fav.ui.NameBox.PlaceholderColor3 = Color3.fromRGB(140, 140, 140)
+Fav.ui.NameBox.Text = ""
+Fav.ui.NameBox.TextColor3 = Color3.new(1, 1, 1)
+Fav.ui.NameBox.TextSize = 12
+Fav.ui.NameBox.ClearTextOnFocus = false
+Fav.ui.NameBox.Parent = Fav.ui.Panel
+newCorner(Fav.ui.NameBox, 4)
+
+Fav.ui.BtnRow = Instance.new("Frame")
+Fav.ui.BtnRow.BackgroundTransparency = 1
+Fav.ui.BtnRow.Position = UDim2.new(0, 12, 0.62, 34)
+Fav.ui.BtnRow.Size = UDim2.new(1, -24, 0, 30)
+Fav.ui.BtnRow.Parent = Fav.ui.Panel
+
+Fav.ui.BtnLayout = Instance.new("UIListLayout")
+Fav.ui.BtnLayout.FillDirection = Enum.FillDirection.Horizontal
+Fav.ui.BtnLayout.Padding = UDim.new(0, 6)
+Fav.ui.BtnLayout.SortOrder = Enum.SortOrder.LayoutOrder
+Fav.ui.BtnLayout.Parent = Fav.ui.BtnRow
+
+Fav.ui.NewBtn = Instance.new("TextButton")
+Fav.ui.NewBtn.LayoutOrder = 1
+Fav.ui.NewBtn.Size = UDim2.new(0.32, 0, 1, 0)
+Fav.ui.NewBtn.Parent = Fav.ui.BtnRow
+styleButton(Fav.ui.NewBtn, "New", 12)
+Fav.ui.NewBtn.BackgroundColor3 = Color3.fromRGB(0, 110, 200)
+
+Fav.ui.RenameBtn = Instance.new("TextButton")
+Fav.ui.RenameBtn.LayoutOrder = 2
+Fav.ui.RenameBtn.Size = UDim2.new(0.32, 0, 1, 0)
+Fav.ui.RenameBtn.Parent = Fav.ui.BtnRow
+styleButton(Fav.ui.RenameBtn, "Rename", 12)
+Fav.ui.RenameBtn.BackgroundColor3 = Color3.fromRGB(95, 95, 105)
+
+Fav.ui.DeleteBtn = Instance.new("TextButton")
+Fav.ui.DeleteBtn.LayoutOrder = 3
+Fav.ui.DeleteBtn.Size = UDim2.new(0.32, 0, 1, 0)
+Fav.ui.DeleteBtn.Parent = Fav.ui.BtnRow
+styleButton(Fav.ui.DeleteBtn, "Delete", 12)
+Fav.ui.DeleteBtn.BackgroundColor3 = Color3.fromRGB(160, 45, 45)
+
+Fav.ui.Hint = Instance.new("TextLabel")
+Fav.ui.Hint.BackgroundTransparency = 1
+Fav.ui.Hint.Position = UDim2.new(0, 14, 0.62, 70)
+Fav.ui.Hint.Size = UDim2.new(1, -28, 0, 18)
+Fav.ui.Hint.Font = Enum.Font.Gotham
+Fav.ui.Hint.Text = "Default is permanent. Click a page to switch."
+Fav.ui.Hint.TextColor3 = Color3.fromRGB(150, 150, 150)
+Fav.ui.Hint.TextSize = 10
+Fav.ui.Hint.TextXAlignment = Enum.TextXAlignment.Left
+Fav.ui.Hint.Parent = Fav.ui.Panel
+
+Fav.ui.NewBtn.MouseButton1Click:Connect(function()
+    local mode = State.mode == "animation" and "animation" or "emote"
+    local pages = State.favPages[mode]
+    local name = Fav.trimName(Fav.ui.NameBox.Text)
+    if name == "" then notify("Favorites", "Type a page name first", 2); return end
+    if pages.Sets[name] then notify("Favorites", "Page already exists: " .. name, 2); return end
+    pages.Sets[name] = {}
+    pages.Order[#pages.Order + 1] = name
+    table.sort(pages.Order, function(a, b)
+        if a == "Default" then return true end
+        if b == "Default" then return false end
+        return a:lower() < b:lower()
+    end)
+    Fav.ui.NameBox.Text = ""
+    Fav.switchPage(name)
+    Fav.renderPanel()
+end)
+
+Fav.ui.RenameBtn.MouseButton1Click:Connect(function()
+    local mode = State.mode == "animation" and "animation" or "emote"
+    local pages = State.favPages[mode]
+    local old = pages.Selected
+    if old == "Default" then notify("Favorites", "Default cannot be renamed", 2); return end
+    local name = Fav.trimName(Fav.ui.NameBox.Text)
+    if name == "" then notify("Favorites", "Type a new page name first", 2); return end
+    if name == old then notify("Favorites", "That is already the page name", 2); return end
+    if pages.Sets[name] then notify("Favorites", "Page already exists: " .. name, 2); return end
+    pages.Sets[name] = pages.Sets[old]
+    pages.Sets[old] = nil
+    for i, n in ipairs(pages.Order) do
+        if n == old then pages.Order[i] = name; break end
+    end
+    pages.Selected = name
+    Fav.ui.NameBox.Text = ""
+    Fav.saveMode(mode)
+    Fav.paintButton()
+    Fav.renderPanel()
+    notify("Favorites", "Renamed page to: " .. name, 2)
+end)
+
+Fav.ui.DeleteBtn.MouseButton1Click:Connect(function()
+    local mode = State.mode == "animation" and "animation" or "emote"
+    local pages = State.favPages[mode]
+    local old = pages.Selected
+    if old == "Default" then notify("Favorites", "Default cannot be deleted", 2); return end
+    pages.Sets[old] = nil
+    for i = #pages.Order, 1, -1 do
+        if pages.Order[i] == old then table.remove(pages.Order, i) end
+    end
+    pages.Selected = "Default"
+    if mode == "animation" then State.favAnims = pages.Sets.Default else State.favEmotes = pages.Sets.Default end
+    Fav.saveMode(mode)
+    rebuildFavLookup()
+    State.currentPage = 1
+    State.cacheDirty = true
+    Fav.ui.NameBox.Text = ""
+    Fav.paintButton()
+    Fav.renderPanel()
+    if ScreenGui.Enabled then refreshGrid() end
+    notify("Favorites", "Deleted page: " .. old, 2)
+end)
 
 -- ============ GRID POOL ============ --
 local buttonPool = {}
@@ -1531,9 +1888,246 @@ toggleFav = function(id, name, bundled)
         notify("Favorites", "Added: " .. tostring(name), 2)
     end
 
-    saveFile(State.mode == "animation" and State.favAnimFileName or State.favFileName, list)
+    Fav.saveMode(State.mode)
     rebuildFavLookup()
     refreshGrid()
+end
+
+-- ============ FAVORITE PAGES UI / CLEAN ============ --
+Fav.paintButton = function()
+    local mode = State.mode == "animation" and "animation" or "emote"
+    local pages = State.favPages[mode]
+    local name = pages and pages.Selected or "Default"
+    UI.FavPageBtn.Text = "Page: " .. tostring(name)
+end
+
+Fav.switchPage = function(name)
+    local mode = State.mode == "animation" and "animation" or "emote"
+    local pages = State.favPages[mode]
+    if not pages or not pages.Sets[name] then return end
+    pages.Selected = name
+    if mode == "animation" then
+        State.favAnims = pages.Sets[name]
+    else
+        State.favEmotes = pages.Sets[name]
+    end
+    Fav.saveMode(mode)
+    rebuildFavLookup()
+    State.currentPage = 1
+    State.cacheDirty = true
+    Fav.paintButton()
+    if ScreenGui.Enabled then refreshGrid() end
+    notify("Favorites", (mode == "animation" and "Animation" or "Emote") .. " page: " .. name, 2)
+end
+
+Fav.closePanel = function()
+    Fav.ui.Panel.Visible = false
+end
+
+Fav.renderPanel = function()
+    local mode = State.mode == "animation" and "animation" or "emote"
+    local pages = State.favPages[mode]
+    Fav.ui.Title.Text = "FAVORITE PAGES - " .. (mode == "animation" and "ANIMATIONS" or "EMOTES")
+    for _, child in ipairs(Fav.ui.List:GetChildren()) do
+        if child:IsA("TextButton") then child:Destroy() end
+    end
+    for idx, name in ipairs(pages.Order) do
+        local pageName = name
+        local list = pages.Sets[pageName] or {}
+        local row = Instance.new("TextButton")
+        row.Name = "PageRow_" .. idx
+        row.LayoutOrder = idx
+        row.Size = UDim2.new(1, -4, 0, 30)
+        row.BorderSizePixel = 0
+        row.BackgroundColor3 = pageName == pages.Selected and Color3.fromRGB(200, 110, 180) or Color3.fromRGB(32, 32, 36)
+        row.BackgroundTransparency = pageName == pages.Selected and 0.15 or 0.05
+        row.Font = Enum.Font.GothamBold
+        row.Text = (pageName == pages.Selected and "  > " or "    ") .. pageName .. "  (" .. #list .. ")"
+        row.TextColor3 = Color3.new(1, 1, 1)
+        row.TextSize = 12
+        row.TextXAlignment = Enum.TextXAlignment.Left
+        row.TextTruncate = Enum.TextTruncate.AtEnd
+        newCorner(row, 4)
+        row.Parent = Fav.ui.List
+        row.MouseButton1Click:Connect(function()
+            if pageName == pages.Selected then
+                Fav.closePanel()
+                return
+            end
+            Fav.switchPage(pageName)
+            Fav.closePanel()
+        end)
+    end
+    Fav.ui.List.CanvasPosition = Vector2.new(0, 0)
+end
+
+Fav.openPanel = function()
+    if State.tab == "custom" then return end
+    SortFrame.Visible = false
+    Fav.ui.NameBox.Text = ""
+    Fav.renderPanel()
+    Fav.ui.Panel.Visible = true
+end
+
+Fav.resetCleanButton = function()
+    Fav.cleanConfirm = false
+    UI.CleanBtn.Text = "Clean Favorites"
+    UI.CleanBtn.BackgroundColor3 = Color3.new(0, 0, 0)
+end
+
+Fav.cleanDeleted = function()
+    if State.cleaningFavorites then return end
+
+    local emoteIds = {}
+    local animIds = {}
+    local ep = State.favPages.emote
+    local ap = State.favPages.animation
+    if ep then
+        for _, list in pairs(ep.Sets) do
+            if type(list) == "table" then
+                for _, fav in ipairs(list) do
+                    local n = fav and tonumber(fav.id)
+                    if n and n > 0 then emoteIds[tostring(n)] = true end
+                end
+            end
+        end
+    end
+    if ap then
+        for _, list in pairs(ap.Sets) do
+            if type(list) == "table" then
+                for _, fav in ipairs(list) do
+                    local n = fav and tonumber(fav.id)
+                    if n and n > 0 then animIds[tostring(n)] = true end
+                end
+            end
+        end
+    end
+
+    local emoteIdList = {}
+    for id in pairs(emoteIds) do emoteIdList[#emoteIdList + 1] = id end
+    local animIdList = {}
+    for id in pairs(animIds) do animIdList[#animIdList + 1] = id end
+    local totalChecks = #emoteIdList + #animIdList
+    if totalChecks == 0 then
+        notify("Clean Favorites", "No favorites to check!", 3)
+        Fav.resetCleanButton()
+        return
+    end
+
+    State.cleaningFavorites = true
+    UI.CleanBtn.Text = "0%"
+    UI.CleanBtn.BackgroundColor3 = Color3.fromRGB(0, 180, 90)
+    notify("Clean Favorites", "Checking " .. totalChecks .. " favorites...", 3)
+
+    spawnTask(function()
+        local deletedEmotes = {}
+        local deletedAnims = {}
+        local checked = 0
+
+        local function updateProgress()
+            if UI.CleanBtn and UI.CleanBtn.Parent then
+                UI.CleanBtn.Text = math.floor((checked / totalChecks) * 100) .. "%"
+            end
+        end
+
+        local function getThumbJson(url)
+            local body = nil
+            local ok, res = pcall(function() return game:HttpGet(url) end)
+            if ok and type(res) == "string" and #res > 0 then body = res end
+            if not body then
+                local ok2, res2 = pcall(function() return HttpService:GetAsync(url) end)
+                if ok2 and type(res2) == "string" and #res2 > 0 then body = res2 end
+            end
+            if not body then return nil end
+            local ok3, parsed = pcall(function() return HttpService:JSONDecode(body) end)
+            if ok3 and type(parsed) == "table" then return parsed end
+            return nil
+        end
+
+        local function checkBatch(ids, isBundle, deletedOut)
+            local url
+            if isBundle then
+                url = "https://thumbnails.roblox.com/v1/bundles/thumbnails?bundleIds=" .. table.concat(ids, ",") .. "&size=420x420&format=Png"
+            else
+                url = "https://thumbnails.roblox.com/v1/assets?assetIds=" .. table.concat(ids, ",") .. "&size=420x420&format=Png"
+            end
+            local parsed = getThumbJson(url)
+            if parsed and type(parsed.data) == "table" then
+                for _, entry in ipairs(parsed.data) do
+                    local targetId = tostring(entry.targetId)
+                    if entry.state == "Blocked" or entry.state == "Error" or not entry.imageUrl or entry.imageUrl == "" then
+                        deletedOut[targetId] = true
+                    end
+                end
+            end
+            task.wait(0.05)
+        end
+
+        local BATCH = 50
+        for i = 1, #emoteIdList, BATCH do
+            local chunk = {}
+            for j = i, math.min(i + BATCH - 1, #emoteIdList) do chunk[#chunk + 1] = emoteIdList[j] end
+            checkBatch(chunk, false, deletedEmotes)
+            checked = checked + #chunk
+            updateProgress()
+        end
+        for i = 1, #animIdList, BATCH do
+            local chunk = {}
+            for j = i, math.min(i + BATCH - 1, #animIdList) do chunk[#chunk + 1] = animIdList[j] end
+            checkBatch(chunk, true, deletedAnims)
+            checked = checked + #chunk
+            updateProgress()
+        end
+
+        local function prunePages(mode, deletedMap)
+            local pages = State.favPages[mode]
+            local removed = 0
+            if not pages then return 0 end
+            for name, list in pairs(pages.Sets) do
+                if type(list) == "table" then
+                    local newList = {}
+                    for _, fav in ipairs(list) do
+                        local idKey = fav and fav.id and tostring(fav.id)
+                        if idKey and deletedMap[idKey] then
+                            removed = removed + 1
+                        elseif fav then
+                            newList[#newList + 1] = fav
+                        end
+                    end
+                    pages.Sets[name] = newList
+                end
+            end
+            local selected = pages.Selected
+            if not pages.Sets[selected] then
+                selected = "Default"
+                pages.Selected = "Default"
+            end
+            if mode == "animation" then
+                State.favAnims = pages.Sets[selected]
+            else
+                State.favEmotes = pages.Sets[selected]
+            end
+            return removed
+        end
+
+        local removedEmotes = prunePages("emote", deletedEmotes)
+        local removedAnims = prunePages("animation", deletedAnims)
+        Fav.saveMode("emote")
+        Fav.saveMode("animation")
+        rebuildFavLookup()
+        State.currentPage = 1
+        State.cacheDirty = true
+        if ScreenGui.Enabled and State.tab ~= "custom" then
+            if SearchBar.Text ~= "" then
+                pcall(function() searchItems(SearchBar.Text) end)
+            else
+                refreshGrid()
+            end
+        end
+        State.cleaningFavorites = false
+        Fav.resetCleanButton()
+        notify("Clean Favorites", "Removed " .. removedEmotes .. " emote(s) & " .. removedAnims .. " animation(s)", 5)
+    end)
 end
 
 -- ============ TEXT MATCH ============ --
@@ -1690,7 +2284,9 @@ searchItems = function(term)
         local lc = lowerName(item)
         local pos = lc:find(raw, 1, true)
         if pos then
-            hits[#hits + 1] = {item = item, score = 200 + (pos == 1 and 50 or 0) - #lc * 0.25}
+            local sc = 200 + (pos == 1 and 50 or 0) - #lc * 0.25
+            if item.official then sc = sc + 5 end
+            hits[#hits + 1] = {item = item, score = sc}
         end
     end
     if #hits > 0 then
@@ -1728,6 +2324,8 @@ searchItems = function(term)
         if State.searchToken ~= token then return end
         table.sort(found, function(a, b)
             if math.abs(a.score - b.score) > 0.01 then return a.score > b.score end
+            local ao, bo = a.item.official and 1 or 0, b.item.official and 1 or 0
+            if ao ~= bo then return ao > bo end
             return a.len < b.len
         end)
         local out = {}
@@ -1787,24 +2385,13 @@ setTab = function(key)
     PageFrame.Visible = gridTab
     CustomActions.Visible = not gridTab
     EmoteName.Visible = gridTab
+    if Fav.closePanel then Fav.closePanel() end
+    if gridTab and Fav.paintButton then Fav.paintButton() end
 
-    if key == "animation" and #State.animsData == 0 then
-        spawnTask(function()
-            local ok, result = pcall(function() return HttpService:JSONDecode(game:HttpGet(ANIM_URL)) end)
-            if ok and result then
-                local rawList = result.data or result
-                local data = {}
-                for i = 1, #rawList do
-                    local item = rawList[i]; local id = tonumber(item.id)
-                    if id and id > 0 then data[#data + 1] = {id = id, name = item.name or ("Anim_" .. id), bundledItems = item.bundledItems} end
-                end
-                State.animsData = data
-                State.filteredAnims = data
-                State.normalListCacheVersion = -1
-                State.cacheDirty = true
-                refreshGrid()
-            end
-        end)
+    if key == "emote" and #State.emotesData == 0 then
+        fetchEmotes()
+    elseif key == "animation" and #State.animsData == 0 then
+        fetchAnims()
     end
 
     if key == "custom" then
@@ -2124,8 +2711,8 @@ local function paintAutoReapply()
     end
 end
 
-local MODE_LABELS = {pack = "PACK", custom = "CUSTOM", both = "BOTH"}
-local MODE_COLORS = {
+UI.MODE_LABELS = {pack = "PACK", custom = "CUSTOM", both = "BOTH"}
+UI.MODE_COLORS = {
     pack = Color3.fromRGB(70, 130, 220),
     custom = Color3.fromRGB(200, 110, 180),
     both = Color3.fromRGB(35, 140, 55),
@@ -2133,8 +2720,8 @@ local MODE_COLORS = {
 
 local function paintModeButton()
     local mode = State.config.ActiveAnimMode or "both"
-    ModeButton.Text = MODE_LABELS[mode] or "BOTH"
-    ModeButton.BackgroundColor3 = MODE_COLORS[mode] or MODE_COLORS.both
+    ModeButton.Text = UI.MODE_LABELS[mode] or "BOTH"
+    ModeButton.BackgroundColor3 = UI.MODE_COLORS[mode] or UI.MODE_COLORS.both
     ModeButton.TextColor3 = Color3.new(1, 1, 1)
 end
 
@@ -2147,7 +2734,7 @@ ModeButton.MouseButton1Click:Connect(function()
     State.config.ActiveAnimMode = nxt
     SaveConfig()
     paintModeButton()
-    notify("Anim Mode", "Active: " .. MODE_LABELS[nxt] .. " (other layer saved, paused)", 2)
+    notify("Anim Mode", "Active: " .. UI.MODE_LABELS[nxt] .. " (other layer saved, paused)", 2)
     -- rebuild now: stock first, then only the newly active layer(s)
     queueReapplySavedAnimations(true, true)
 end)
@@ -2166,51 +2753,524 @@ ReButton.MouseButton1Click:Connect(function()
 end)
 
 -- ============ DATA FETCH ============ --
-local function fetchEmotes()
-    if State.isLoadingEmotes then return end
-    State.isLoadingEmotes = true
-    local ok, result = pcall(function() return HttpService:JSONDecode(game:HttpGet(EMOTE_URL)) end)
-    if ok and result then
-        local rawList = result.data or result
-        local data = {}
-        for i = 1, #rawList do
-            local item = rawList[i]; local id = tonumber(item.id)
-            if id and id > 0 then data[#data + 1] = {id = id, name = item.name or ("Emote_" .. id)} end
+-- Wrapped in a closure so the loader helpers do not eat the main chunk's
+-- local-variable budget (Luau caps a function at 200 locals).
+fetchEmotes, fetchAnims = (function()
+-- All catalog emotes created by Roblox (creator id 1, asset type 61), baked in as
+-- a fallback so the complete set is present before live refresh or cache.
+local ROBLOX_OFFICIAL_EMOTES = {
+    {3360689775, "Salute"},
+    {5915779043, "Applaud"},
+    {3360692915, "Tilt"},
+    {4849502101, "Sad"},
+    {3576968026, "Shrug"},
+    {3576686446, "Hello"},
+    {3360686498, "Stadium"},
+    {3576823880, "Point2"},
+    {5230661597, "Bored"},
+    {4646306583, "Curtsy"},
+    {4689362868, "Sleep"},
+    {3716636630, "Monkey"},
+    {5104377791, "Hero Landing"},
+    {4849499887, "Happy"},
+    {5917570207, "Floss Dance"},
+    {3576717965, "Shy"},
+    {3823158750, "Godlike"},
+    {3762654854, "Greatest"},
+    {7466046574, "Quiet Waves"},
+    {4212496830, "Zombie"},
+    {4102315500, "Haha"},
+    {3576745472, "Fashionable"},
+    {4940597758, "Cower"},
+    {4272484885, "Baby Dance"},
+    {5915776835, "High Wave"},
+    {4049646104, "Line Dance"},
+    {5938365243, "Dolphin Dance"},
+    {3934986896, "Dizzy"},
+    {4940602656, "Jumping Wave"},
+    {3994130516, "Bodybuilder"},
+    {3994127840, "Celebrate"},
+    {5230615437, "Beckon"},
+    {7202900159, "Wake Up Call - KSI"},
+    {7202898984, "Show Dem Wrists - KSI"},
+    {5915782672, "Rock On"},
+    {3762641826, "Side to Side"},
+    {4940592718, "Confused"},
+    {7405123844, "Dancin' Shoes - Twenty One Pilots"},
+    {6865013133, "Cha Cha"},
+    {7466047578, "Flowing Breeze"},
+    {4849487550, "Agree"},
+    {4272351660, "Fast Hands"},
+    {4212499637, "Dorky Dance"},
+    {6869813008, "Samba"},
+    {7202896732, "Boxing Punch - KSI"},
+    {4849495710, "Disagree"},
+    {3716633898, "Twirl"},
+    {5915773992, "Break Dance"},
+    {4391208058, "Shuffle"},
+    {4849497510, "Power Blast"},
+    {18524331128, "Shrek Roar"},
+    {7422833723, "Saturday Dance - Twenty One Pilots"},
+    {7422841700, "On The Outside - Twenty One Pilots"},
+    {7422843994, "Up and Down - Twenty One Pilots"},
+    {3576747102, "Around Town"},
+    {3570535774, "Top Rock"},
+    {5895009708, "Jumping Cheer"},
+    {3934988903, "Fancy Feet"},
+    {7422838770, "Drummer Moves - Twenty One Pilots"},
+    {4049634387, "Tree"},
+    {3994129128, "Fishing"},
+    {3576721660, "Robot"},
+    {3934984583, "Get Out"},
+    {3576719440, "T"},
+    {4646302011, "Air Dance"},
+    {3570649048, "Jacks"},
+    {6865011755, "Block Partier"},
+    {6532844183, "Drum Solo - Royal Blood"},
+    {5104374556, "Tantrum"},
+    {7466048475, "Swan Dance"},
+    {6532155086, "Rock Guitar - Royal Blood"},
+    {6533100850, "Rock Star - Royal Blood"},
+    {4646306072, "Keeping Time"},
+    {4102317848, "Idol"},
+    {3576751796, "Louder"},
+    {6531538868, "Drum Master - Royal Blood"},
+    {10724098896, "Break Dance Face"},
+    {10724561821, "Greatest Face"},
+    {13694139364, "Man City Scorpion Kick"},
+    {16874600526, "BLACKPINK - Lovesick Girls"},
+    {18855603653, "BLACKPINK As If It's Your Last"},
+    {10724554835, "Flowing Breeze Face"},
+    {10724122704, "Dancin Shoes Face"},
+    {15963348695, "Mean Girls Dance Break"},
+    {10724146852, "Udzals Summoning Face"},
+    {14901371589, "BLACKPINK Shut Down - Part 2"},
+    {14548711723, "BLACKPINK Pink Venom - Straight to Ya Dome"},
+    {10724587450, "Hips Poppin Zara Larsson Face"},
+    {9528291779, "Hwaiting (화이팅)"},
+    {3696763549, "Heisman Pose"},
+    {90569436057900, "Robot M3GAN"},
+    {10724750483, "Sad Face"},
+    {13422286833, "Man City Bicycle Kick"},
+    {10724718533, "Monkey Face"},
+    {10724559140, "Godlike Face"},
+    {10724784852, "Sneaky Face"},
+    {17000058939, "Mini Kong"},
+    {9408642191, "Hyperfast 5G Dance Move"},
+    {135866886533567, "Hollow Horseman - Float"},
+    {16553259683, "BLACKPINK Boombayah Emote"},
+    {16181843366, "BLACKPINK Kill This Love"},
+    {10724583652, "High Wave Face"},
+    {10724762302, "Saturday Dance Face"},
+    {10724725042, "On the Outside Face"},
+    {10724589591, "Holiday Dance LNX Face"},
+    {130046968468383, "Fashion Spin"},
+    {10724745555, "Rock Star Royal Blood Face"},
+    {16874596971, "BLACKPINK - How You Like That"},
+    {9528294735, "Gashina - SUNMI"},
+    {4646296016, "Bunny Hop"},
+    {10724092508, "Wake Up Call Face"},
+    {10724150438, "Twirl Face"},
+    {10724775065, "Shuffle Face"},
+    {10724542904, "Fancy Feet Face"},
+    {10724737263, "Quiet Waves Face"},
+    {3236848555, "Borock's Rage"},
+    {18855609889, "BLACKPINK Don't know what to do"},
+    {10724797869, "T Face"},
+    {15679957363, "BLACKPINK LISA Money"},
+    {15571539403, "Nicki Minaj Anaconda"},
+    {10724137593, "Drummer Moves Face"},
+    {4849493309, "Chicken Dance"},
+    {10724092960, "Borocks Rage Face"},
+    {18305539673, "Vans Ollie"},
+    {10724789914, "Superhero Reveal Face"},
+    {18526410572, "Vroom Vroom"},
+    {10724716280, "Making Faces Face"},
+    {10478377385, "Swag Walk"},
+    {10724570441, "Happy Idle Alt Face"},
+    {10724767724, "Show Dem Wrists Face"},
+    {18443271885, "SpongeBob Dance"},
+    {14548710952, "BLACKPINK Pink Venom - I Bring the Pain Like…"},
+    {10724154153, "Tree Face"},
+    {4391211308, "Y"},
+    {10724082211, "Blah Blah Face"},
+    {16371235025, "Skadoosh Emote - Kung Fu Panda 4"},
+    {10724578114, "Hero Landing Face"},
+    {10724133813, "Drum Master Royal Blood Face"},
+    {10724129066, "Dolphin Dance Face"},
+    {10724743832, "Rock On Face"},
+    {10724726812, "Panini Dance LNX Face"},
+    {14901369589, "BLACKPINK Shut Down - Part 1"},
+    {10724591600, "Huddle Face"},
+    {10724777226, "Shy Face"},
+    {10724787518, "Stadium Face"},
+    {10724113524, "Cha Cha Face"},
+    {10724126829, "Dizzy Face"},
+    {10724712331, "Louder Face"},
+    {82163305721376, "NBA Monster Dunk"},
+    {10724568814, "Happy Idle Face"},
+    {15679958535, "BLACKPINK ROSÉ On The Ground"},
+    {10724747951, "Rodeo Dance LNX Face"},
+    {18666650035, "Olympic Dismount"},
+    {10724782174, "Sleep Face"},
+    {10724611182, "Jacks Face"},
+    {10724580385, "High Hands Face"},
+    {10724780384, "Side to Side Face"},
+    {14548709888, "BLACKPINK Pink Venom - Get em Get em Get em"},
+    {10724117861, "Cobra Arms Tai Verdes Face"},
+    {10724594344, "Hwaiting Face"},
+    {15439454888, "BLACKPINK JISOO Flower"},
+    {10724103239, "Burberry Bloom Face"},
+    {10724087630, "Bodybuilder Face"},
+    {15571536896, "Nicki Minaj That's That Super Bass Emote"},
+    {13694140956, "Man City Backflip"},
+    {10724722774, "Old Town Road Dance LNX Face"},
+    {10724429547, "Tantrum Face"},
+    {10724158202, "Top Rock Face"},
+    {10724769921, "Shrug Face"},
+    {11309309359, "MANIAC - Stray Kids"},
+    {10724754724, "Samba Face"},
+    {10724792751, "Swan Dance Face"},
+    {10724115841, "Chicken Dance Face"},
+    {10724720732, "Na Na Na Face"},
+    {10724739787, "Robot Face"},
+    {10724707416, "Lasso Turn Tai Verdes Face"},
+    {10724100901, "Bunny Hop Face"},
+    {4390121879, "Sandwich Dance"},
+    {10724681291, "Jumping Cheer Face"},
+    {3696764866, "Cha-Cha"},
+    {10724734962, "Power Blast Face"},
+    {10724703650, "Keeping Time Face"},
+    {9983549160, "You can't sit with us - Sunmi"},
+    {79312439851071, "Chappell Roan HOT TO GO!"},
+    {10724119906, "Curtsy Face"},
+    {16553262614, "BLACKPINK DDU-DU DDU-DU"},
+    {9528286240, "Annyeong (안녕)"},
+    {10724107909, "Burberry Reflex Face"},
+    {10724701566, "Jumping Wave Face"},
+    {10724140712, "Drum Solo Royal Blood Face"},
+    {3821527813, "Swish"},
+    {10724764698, "Shiver Face"},
+    {10724795160, "Swish Face"},
+    {10724551787, "Floss Dance Face"},
+    {15439457146, "BLACKPINK JENNIE You and Me"},
+    {10724077540, "Baby Dance Face"},
+    {10724549462, "Fishing Face"},
+    {10724095946, "Boxing Punch Face"},
+    {3696757129, "Hype Dance"},
+    {10724545513, "Fashionable Face"},
+    {10724609066, "It Aint My Fault Zara Larsson Face"},
+    {10724083642, "Y Face"},
+    {10724757383, "Sandwhich Dance Face"},
+    {10724563898, "Haha Face"},
+    {10724547467, "Fast Hands Face"},
+    {10724606884, "Idol Face"},
+    {3576754235, "Sneaky"},
+    {3696759798, "Superhero Reveal"},
+    {10724142022, "Up and Down Face"},
+    {76228547293788, "Thanos Happy Jump"},
+    {3307604888, "Ud'zal's Summoning"},
+    {10724124755, "Disagree Face"},
+    {10724539752, "Drum Solo Royal Blood Face"},
+    {10724105474, "Burberry Gem Face"},
+    {10724596932, "Hype Dance Face"},
+    {10724098469, "Victory ### #### Face"},
+    {10724111025, "Celebrate Face"},
+    {10724572119, "Heisman Pose Face"},
+    {10724599687, "Hyperfast 5G Dance Move Face"},
+    {10724574725, "Hello Face"},
+    {16181840356, "BLACKPINK Ice Cream"},
+    {10724709841, "Line Dance Face"},
+    {10724435211, "Take Me Under Zara Larsson Face"},
+    {10724732638, "Point 2 Face"},
+    {10724556943, "Get Out Face"},
+    {10724752755, "Salute Face"},
+    {10724566501, "Happy Face"},
+    {3696761354, "Air Guitar"},
+    {10724425256, "Tilt Face"},
+    {10724090645, "Bored Face"},
+    {5915780563, "Country Line Dance - Lil Nas X (LNX)"},
+    {10724080069, "Beckon Face"},
+    {10724741789, "Rock Guitar Royal Blood Face"},
+    {10724130955, "Dorky Dance Face"},
+}
+
+-- ============ DATA NORMALIZATION ============ --
+local function extractRawList(decoded)
+    if type(decoded) ~= "table" then return nil end
+    local list = decoded.data
+    if type(list) ~= "table" then list = decoded end
+    return list
+end
+
+local function normalizeEmoteItems(decoded)
+    local list = extractRawList(decoded)
+    local out, seen = {}, {}
+    if type(list) ~= "table" then return out end
+    for _, item in ipairs(list) do
+        local id, name, official
+        if type(item) == "table" then
+            if item.id ~= nil then
+                id = tonumber(item.id)
+                name = item.name
+                official = item.official == true
+            elseif item[1] ~= nil then
+                id = tonumber(item[1])
+                name = item[2]
+                official = item[3] == true
+            end
         end
-        State.emotesData = data
-        State.filteredEmotes = data
+        if id and id > 0 and not seen[id] then
+            seen[id] = true
+            out[#out + 1] = {
+                id = id,
+                name = name or ("Emote_" .. id),
+                official = official or nil,
+            }
+        end
     end
-    State.isLoadingEmotes = false
+    return out
+end
+
+local function normalizeAnimItems(decoded)
+    local list = extractRawList(decoded)
+    local out, seen = {}, {}
+    if type(list) ~= "table" then return out end
+    for _, item in ipairs(list) do
+        if type(item) == "table" then
+            local id = tonumber(item.id)
+            if id and id > 0 and not seen[id] then
+                seen[id] = true
+                out[#out + 1] = {
+                    id = id,
+                    name = item.name or ("Anim_" .. id),
+                    bundledItems = item.bundledItems,
+                }
+            end
+        end
+    end
+    return out
+end
+
+local function readCacheJson(fileName)
+    local body = loadRawFile(fileName)
+    if not body then return nil end
+    local ok, decoded = pcall(function() return HttpService:JSONDecode(body) end)
+    if ok and type(decoded) == "table" then return decoded end
+    return nil
+end
+
+local function httpGetBody(url)
+    local ok, body = pcall(function() return game:HttpGet(url) end)
+    if ok and type(body) == "string" and body ~= "" then return body end
+    local ok2, body2 = pcall(function() return HttpService:GetAsync(url) end)
+    if ok2 and type(body2) == "string" and body2 ~= "" then return body2 end
+    return nil
+end
+
+local function httpGetJson(url)
+    local body = httpGetBody(url)
+    if not body then return nil, nil end
+    local ok, decoded = pcall(function() return HttpService:JSONDecode(body) end)
+    if ok and type(decoded) == "table" then return decoded, body end
+    return nil, nil
+end
+
+-- official Roblox emotes lead the list (flagged so search breaks ties toward them),
+-- followed by every catalog emote not already in that set.
+local function rebuildEmoteData()
+    local officialNames = {}
+    for _, item in ipairs(State.emoteRobloxData) do
+        local id = tonumber(item.id)
+        if id then officialNames[id] = item.name end
+    end
+
+    local merged, seen = {}, {}
+    local function addItem(idValue, name, official)
+        local id = tonumber(idValue)
+        if not id or id <= 0 or seen[id] then return end
+        seen[id] = true
+        merged[#merged + 1] = {
+            id = id,
+            name = name or ("Emote_" .. id),
+            official = official or nil,
+        }
+    end
+
+    for _, pair in ipairs(ROBLOX_OFFICIAL_EMOTES) do
+        local id = tonumber(pair[1])
+        addItem(id, officialNames[id] or pair[2], true)
+    end
+    for _, item in ipairs(State.emoteRobloxData) do
+        addItem(item.id, item.name, true)
+    end
+    for _, item in ipairs(State.emoteMainData) do
+        addItem(item.id, item.name, false)
+    end
+    State.emotesData = merged
+end
+
+local function rebuildAnimData()
+    local merged, seen = {}, {}
+    local function addList(list)
+        for _, item in ipairs(list) do
+            local id = tonumber(item.id)
+            if id and id > 0 then
+                local existing = seen[id]
+                if not existing then
+                    local copy = {
+                        id = id,
+                        name = item.name or ("Anim_" .. id),
+                        bundledItems = item.bundledItems,
+                    }
+                    seen[id] = copy
+                    merged[#merged + 1] = copy
+                elseif not existing.bundledItems and item.bundledItems then
+                    existing.bundledItems = item.bundledItems
+                end
+            end
+        end
+    end
+    addList(State.animPublicData)
+    addList(State.animOffsaleData)
+    State.animsData = merged
+end
+
+local function applyEmoteData()
     State.normalListCacheVersion = -1
     State.cacheDirty = true
-    -- a fetch landing mid-search must re-apply the query, or the grid snaps back
-    -- to the full list underneath the term still sitting in the box
-    if type(SearchBar) == "Instance" and SearchBar.Text ~= "" then
+    local searching = type(SearchBar) == "Instance"
+        and State.tab == "emote" and State.mode == "emote" and SearchBar.Text ~= ""
+    if searching then
+        -- a fetch landing mid-search re-applies the query instead of snapping
+        -- the grid back to the full list under the term still in the box
         pcall(function() searchItems(SearchBar.Text) end)
+    else
+        State.filteredEmotes = State.emotesData
+        if type(ScreenGui) == "Instance" and ScreenGui.Enabled and State.tab == "emote" then
+            refreshGrid()
+        end
     end
 end
 
-local function fetchAnims()
-    if State.isLoadingAnims then return end
-    State.isLoadingAnims = true
-    local ok, result = pcall(function() return HttpService:JSONDecode(game:HttpGet(ANIM_URL)) end)
-    if ok and result then
-        local rawList = result.data or result
-        local data = {}
-        for i = 1, #rawList do
-            local item = rawList[i]; local id = tonumber(item.id)
-            if id and id > 0 then data[#data + 1] = {id = id, name = item.name or ("Anim_" .. id), bundledItems = item.bundledItems} end
-        end
-        State.animsData = data
-        State.filteredAnims = data
-    end
-    State.isLoadingAnims = false
+local function applyAnimData()
     State.normalListCacheVersion = -1
     State.cacheDirty = true
-    if type(SearchBar) == "Instance" and SearchBar.Text ~= "" then
+    local searching = type(SearchBar) == "Instance"
+        and State.tab == "animation" and State.mode == "animation" and SearchBar.Text ~= ""
+    if searching then
         pcall(function() searchItems(SearchBar.Text) end)
+    else
+        State.filteredAnims = State.animsData
+        if type(ScreenGui) == "Instance" and ScreenGui.Enabled and State.tab == "animation" then
+            refreshGrid()
+        end
     end
 end
+
+local function fetchEmotes()
+    if State.emoteFetchRunning then return end
+    State.emoteFetchRunning = true
+    State.isLoadingEmotes = true
+
+    -- cache first: paint from disk without touching the network
+    local cachedMain = normalizeEmoteItems(readCacheJson(Catalog.emoteCache))
+    if #cachedMain > 0 then State.emoteMainData = cachedMain end
+    local cachedRoblox = normalizeEmoteItems(readCacheJson(Catalog.robloxEmoteCache))
+    if #cachedRoblox > 0 then State.emoteRobloxData = cachedRoblox end
+    rebuildEmoteData()
+    applyEmoteData()
+    State.isLoadingEmotes = false
+
+    -- refresh in the background; retry every 3s until each source answers.
+    -- cache + baked official list keep the tab usable offline.
+    spawnTask(function()
+        local needMain, needRoblox = true, true
+        while Runtime.alive and (needMain or needRoblox) do
+            local changed = false
+            if needMain then
+                local decoded, body = httpGetJson(EMOTE_URL)
+                local list = normalizeEmoteItems(decoded)
+                if #list > 0 then
+                    State.emoteMainData = list
+                    if body then saveRawFile(Catalog.emoteCache, body) end
+                    needMain = false
+                    changed = true
+                end
+            end
+            if needRoblox then
+                local decoded, body = httpGetJson(Catalog.robloxEmoteUrl)
+                local list = normalizeEmoteItems(decoded)
+                if #list > 0 then
+                    State.emoteRobloxData = list
+                    if body then saveRawFile(Catalog.robloxEmoteCache, body) end
+                    needRoblox = false
+                    changed = true
+                end
+            end
+            if changed and Runtime.alive then
+                rebuildEmoteData()
+                applyEmoteData()
+            end
+            if needMain or needRoblox then
+                if Runtime.alive then task.wait(3) end
+            end
+        end
+        if Runtime.alive then State.emoteFetchRunning = false end
+    end)
+end
+
+local function fetchAnims()
+    if State.animFetchRunning then return end
+    State.animFetchRunning = true
+
+    local cachedPub = normalizeAnimItems(readCacheJson(Catalog.animCache))
+    if #cachedPub > 0 then State.animPublicData = cachedPub end
+    local cachedOff = normalizeAnimItems(readCacheJson(Catalog.animOffCache))
+    if #cachedOff > 0 then State.animOffsaleData = cachedOff end
+    rebuildAnimData()
+    applyAnimData()
+    State.isLoadingAnims = (#State.animsData == 0)
+
+    spawnTask(function()
+        local needPub, needOff = true, true
+        while Runtime.alive and (needPub or needOff) do
+            local changed = false
+            if needPub then
+                local decoded, body = httpGetJson(ANIM_URL)
+                local list = normalizeAnimItems(decoded)
+                if #list > 0 then
+                    State.animPublicData = list
+                    if body then saveRawFile(Catalog.animCache, body) end
+                    needPub = false
+                    changed = true
+                end
+            end
+            if needOff then
+                local decoded, body = httpGetJson(Catalog.animOffUrl)
+                local list = normalizeAnimItems(decoded)
+                if #list > 0 then
+                    State.animOffsaleData = list
+                    if body then saveRawFile(Catalog.animOffCache, body) end
+                    needOff = false
+                    changed = true
+                end
+            end
+            if changed and Runtime.alive then
+                rebuildAnimData()
+                applyAnimData()
+            end
+            State.isLoadingAnims = false
+            if needPub or needOff then
+                if Runtime.alive then task.wait(3) end
+            end
+        end
+        if Runtime.alive then State.animFetchRunning = false end
+    end)
+end
+
+return fetchEmotes, fetchAnims
+end)()
 
 -- ============ SHOW / HIDE ============ --
 local inputconnect = nil
@@ -2220,6 +3280,7 @@ local function showMenu()
     ScreenGui.Enabled = true
     GuiService:SetEmotesMenuOpen(false)
     SortFrame.Visible = false
+    if Fav.closePanel then Fav.closePanel() end
     paintAutoReapply()
     paintModeButton()
     if State.tab == "custom" then refreshCustomLabels() end
@@ -2246,6 +3307,7 @@ ScreenGui:GetPropertyChangedSignal("Enabled"):Connect(function()
         showMenu()
     else
         SortFrame.Visible = false
+        if Fav.closePanel then Fav.closePanel() end
         if PickerFrame.Visible then closePicker() end
         if inputconnect then pcall(function() inputconnect:Disconnect() end); inputconnect = nil end
     end
@@ -2315,31 +3377,23 @@ spawnTask(function()
     paintModeButton()
     paintTabs()
 
-    local rawEmoteFavs = loadFile(State.favFileName)
-    State.favEmotes = {}
-    if type(rawEmoteFavs) == "table" then
-        for _, v in ipairs(rawEmoteFavs) do
-            if type(v) == "table" and v.id then
-                State.favEmotes[#State.favEmotes + 1] = {id = v.id, name = v.name or ("Emote_" .. tostring(v.id))}
-            end
-        end
-    end
-
-    local rawAnimFavs = loadFile(State.favAnimFileName)
-    State.favAnims = {}
-    if type(rawAnimFavs) == "table" then
-        for _, v in ipairs(rawAnimFavs) do
-            if type(v) == "table" and v.id then
-                State.favAnims[#State.favAnims + 1] = {id = v.id, name = v.name or ("Anim_" .. tostring(v.id)), bundledItems = v.bundledItems}
-            end
-        end
-    end
+    State.favPages.emote = Fav.loadPages("emote", State.favFileName)
+    State.favPages.animation = Fav.loadPages("animation", State.favAnimFileName)
+    State.favEmotes = State.favPages.emote.Sets[State.favPages.emote.Selected] or {}
+    State.favAnims = State.favPages.animation.Sets[State.favPages.animation.Selected] or {}
 
     rebuildFavLookup()
+    Fav.paintButton()
     loadLastAnim()
     fetchEmotes()
     fetchAnims()
-    healSavedBundles()
+    local initDeadline = os.clock() + 15
+    while Runtime.alive and State.isLoadingAnims and os.clock() < initDeadline do
+        task.wait(0.1)
+    end
+    if Runtime.alive then
+        healSavedBundles()
+    end
 
     -- Execute-time restore: put back the last-used pack/custom/mode now that
     -- config, the saved pack, AND the anims cache are all loaded. Rebuild
