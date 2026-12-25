@@ -42,6 +42,12 @@
 -- ReplicationFocus=root, reasserted while the guard is hot; StormSimRadius in
 -- a storm); it never uses workspace focus.
 --
+-- Targeted-part guard: a per-frame pre-physics watch over unanchored parts
+-- inside a 96-stud box ghosts any part moving >= SpearMinSpeed (or jumping in
+-- one frame) before that frame's physics runs, and marks attack evidence so
+-- the root teleport guard rolls back the first throw, not the third. Local
+-- collision writes only; no anchors, no teleports, no map edits.
+--
 -- Toggle: F9. Manual test: getgenv().AntiFling.selfTest()
 -- Stats: getgenv().AntiFling.stats()
 
@@ -184,6 +190,25 @@ local CONFIG = {
     FastGuardMaxParts = 320,      -- query cap for the wide box
     FastAlertHold = 2,            -- seconds the fast guard stays armed after last sighting
 
+    -- targeted-part guard (Super Ring Parts / driven unanchored map parts aimed
+    -- at one player): a per-frame watch, run BEFORE the physics step, over every
+    -- unanchored part in a wide box around your root. A 1000 studs/s part moves
+    -- 30-66 studs per frame, so the calm 20-stud loose box and the slow storm
+    -- cadence can be crossed between scans. This watch refreshes its part list
+    -- on a short cadence, tracks each part's displacement and velocity every
+    -- frame, ghosts any moving part the same frame it moves, and treats a
+    -- teleport jump or a fast approach as attack evidence for the root guards.
+    SpearGuard = true,
+    SpearRange = 96,             -- half-width of the wide watch box
+    SpearHeight = 72,            -- half-height of the wide watch box
+    SpearQueryInterval = 0.05,   -- seconds between wide-box refreshes
+    SpearMaxParts = 320,         -- query cap
+    SpearMinSpeed = 50,          -- unanchored part speed (studs/s) inside the box
+                                  -- that ghosts it before the physics step runs
+    SpearJumpDelta = 40,         -- one-frame position jump inside the box that
+                                  -- counts as a replicated teleport/CFrame push
+    SpearAlertHold = 2,          -- seconds the watch marks attack evidence
+
     -- tpua / disaster follower stop guard: Infinite Yield's `tpua <player>`
     -- (and custom variants) put a BodyPosition / velocity / CFrame driver on
     -- every unanchored BasePart aimed at the target. The character is never
@@ -278,12 +303,14 @@ local CONFIG = {
                                  -- (isJump already proves velocity cannot explain it,
                                  --  so a falling player is covered too -- the old
                                  --  velocity cap above silently skipped them)
-    -- Real teleports are ONE move: the round-start portal, an Infinite Yield
-    -- goto, a lift. Fling scripts teleport you in a loop. So the first external
-    -- move is always allowed and only the repeat is taken back. This is what
-    -- stops the guard from fighting the game itself -- it was blocking the
-    -- waiting-area -> map teleport and leaving the player stuck in the lobby.
-    TeleportRepeatWindow = 1.5,  -- moves closer together than this are one run
+    -- Real teleports (Infinite Yield tp, the round portal, lifts) are ONE move.
+    -- A manual TP can land next to a moving player or debris; that is still a
+    -- manual TP. Only a rapid chain of unexplained CFrame jumps -- three inside
+    -- a fraction of a second, which no hand can click -- is a fling loop. The
+    -- previous 2-jump/1.5 s rule and the attack-evidence first-jump rollback
+    -- snapped IY teleports back to the old spot.
+    TeleportRepeatWindow = 0.4,
+    TeleportRepeatJumps = 3,     -- jumps inside the window before a rollback
     TeleportGuardNearRadius = 15, -- body-fling: a rider this close plants you
     TeleportGuardNearSpeed = 30,  -- ...and only while that rider is actually fast.
                                   -- The lobby crowd at round start is stationary;
@@ -331,6 +358,7 @@ local stats = {
     stops = 0, -- incoming unanchored parts stopped (zero + pin)
     stopThreats = 0, -- scans that found at least one part to stop
     stopAlerts = 0, -- stop guard hot spells (separate from fast-part alerts)
+    spearAlerts = 0, -- targeted-part watch hot spells (moving/teleporting part in range)
 }
 
 local cached = {char = nil, hum = nil, root = nil}
@@ -756,6 +784,7 @@ local perf = {
     ghostSweep = 0, ghostDrain = 0, release = 0, closeGhost = 0,
     armed = 0, loose = 0, freeze = 0, hold = 0,
     looseQuery = 0, freezeQuery = 0, looseWalk = 0, freezeWalk = 0,
+    spear = 0,
 }
 local function mark(name, t0)
     local d = os.clock() - t0
@@ -1274,9 +1303,13 @@ local function stopUnanchoredPart(part, now, charSet, myRoot, myPos, doPin)
             pinnedNow = true
         end
     end
-    -- keep a stopped part solid: if the loose guard had ghosted it, restore
-    -- its CanCollide/CanTouch immediately (no noclip through stopped parts)
-    unGhostStoppedPart(part)
+    -- keep a pinned/stopped hazard solid. A driven map part keeps its ghost:
+    -- our CanCollide=false is often the only thing stopping a replicated
+    -- 1000 studs/s body from hitting us, and restoring collision here handed
+    -- the contact right back while the remote driver kept pushing.
+    if hazard then
+        unGhostStoppedPart(part)
+    end
     local lastStop = stopRecent[part]
     if not lastStop or (now - lastStop) > 2 then
         stats.stops = stats.stops + 1
@@ -1508,6 +1541,22 @@ local function isFastAttackVector(v)
     local fh = CONFIG.FastThreatHorizontal
     return v.Y >= CONFIG.FastThreatSpeed
         or (v.X * v.X + v.Z * v.Z) >= fh * fh
+end
+
+-- Single ghost writer for the loose/targeted part guard: record original
+-- collision on first ghost, keep the record's lastSeen fresh while the part is
+-- still a threat, and only write when the engine currently shows it solid.
+local function ghostLoosePart(part, now)
+    local rec = looseGhosted[part]
+    if not rec then
+        rec = {collide = part.CanCollide, touch = part.CanTouch, lastSeen = now}
+        looseGhosted[part] = rec
+        looseGhostedNum = looseGhostedNum + 1
+    end
+    rec.lastSeen = now
+    if part.CanCollide or part.CanTouch then
+        pcall(writeNoCollide, part)
+    end
 end
 
 local function scanLooseParts(myChar, myRoot)
@@ -1780,27 +1829,19 @@ local function scanLooseParts(myChar, myRoot)
             -- a part the stop guard just stopped stays SOLID (no noclip on
             -- stopped parts); displacement from before the stop must not
             -- immediately ghost it again
+            -- only a part that is actually HELD (anchored pin / frozen hazard)
+            -- stays solid. A driven map part the stop guard zeroed this tick is
+            -- re-accelerated by its remote driver; refusing to ghost it for
+            -- 0.5 s left it solid at attack speed for the whole stop cooldown,
+            -- which is how targeted parts landed.
             local stoppedAt = stopRecent[part]
             local recentlyStopped = stoppedAt and (now - stoppedAt) < 0.5
+                and (part.Anchored or frozenParts[part] ~= nil)
             local shouldGhost = (not recentlyStopped) and (speed > CONFIG.LooseGhostSpeed
                 or (speed > closeSpeed
                     and surfaceDist < closeDist))
             if shouldGhost then
-                local rec = looseGhosted[part]
-                if not rec then
-                    rec = {collide = part.CanCollide, touch = part.CanTouch, lastSeen = now}
-                    looseGhosted[part] = rec
-                    looseGhostedNum = looseGhostedNum + 1
-                end
-                rec.lastSeen = now
-                -- only write on transition. A tornado leaves this branch true
-                -- for every part in the box on every scan, and each write
-                -- rebuilds that part's collision in the engine: 96 parts x 2
-                -- writes x 10 scans/s was thousands of rebuilds a second for
-                -- a state that was already false.
-                if part.CanCollide or part.CanTouch then
-                    pcall(writeNoCollide, part)
-                end
+                ghostLoosePart(part, now)
             end
 
             -- freeze-pin fast path: only freshly spawned HAZARDS near YOU may
@@ -2141,6 +2182,160 @@ local function updateArmed(myRoot)
     end
 end
 
+-- ============ TARGETED-PART GUARD (spear watch) ============ --
+-- Super Ring / driven unanchored parts aimed at one player: the attacker owns
+-- the part and moves it 30-66 studs in a single frame at ~1000 studs/s, so a
+-- box scan that sees it only after it is inside 20 studs, or on the storm
+-- cadence, can miss the frame before contact. This watch refreshes its part
+-- list on a short cadence, then checks every watched part EVERY FRAME BEFORE
+-- PHYSICS (RunService.PreSimulation): any unanchored part moving faster than
+-- SpearMinSpeed, or jumping farther than SpearJumpDelta in one frame, is
+-- ghosted on this client the same frame it moved. Local collision writes only;
+-- no anchors, no position writes, map untouched.
+local spearWatch = setmetatable({}, {__mode = "k"}) -- part -> {x,y,z,at,seen}
+local spearWatchedNum = 0
+local spearQueryParams = nil
+local spearFilterVersion = -1
+local lastSpearQuery = 0
+local spearAlertUntil = 0
+local spearNewQueue = {}
+
+local function queueSpearCandidate(inst)
+    if not CONFIG.SpearGuard or not CONFIG.Enabled then return end
+    if not inst:IsA("BasePart") or inst.Anchored then return end
+    if #spearNewQueue < 128 then
+        spearNewQueue[#spearNewQueue + 1] = inst
+    end
+end
+
+local function resetSpearWatch()
+    spearWatch = setmetatable({}, {__mode = "k"})
+    spearWatchedNum = 0
+    spearAlertUntil = 0
+    lastSpearQuery = 0
+    spearNewQueue = {}
+end
+
+local function spearStep(myChar, myRoot)
+    if not CONFIG.SpearGuard then return end
+    local now = os.clock()
+    local myPos = myRoot.Position
+    local myX, myY, myZ = myPos.X, myPos.Y, myPos.Z
+
+    -- wide refresh: collect every unanchored part inside the watch box
+    if (now - lastSpearQuery) >= CONFIG.SpearQueryInterval then
+        lastSpearQuery = now
+        if not spearQueryParams then
+            spearQueryParams = OverlapParams.new()
+            spearQueryParams.FilterType = Enum.RaycastFilterType.Exclude
+            spearQueryParams.MaxParts = CONFIG.SpearMaxParts
+            spearFilterVersion = -1
+        end
+        if spearFilterVersion ~= queryFilterVersion then
+            spearFilterVersion = queryFilterVersion
+            spearQueryParams.FilterDescendantsInstances = queryFilterChars
+        end
+        local okQ, fresh = pcall(function()
+            return workspace:GetPartBoundsInBox(myRoot.CFrame,
+                Vector3.new(CONFIG.SpearRange * 2, CONFIG.SpearHeight * 2, CONFIG.SpearRange * 2),
+                spearQueryParams)
+        end)
+        if okQ and type(fresh) == "table" then
+            for i = 1, #fresh do
+                local part = fresh[i]
+                if part.Parent and not part.Anchored and not ghosted[part] then
+                    local rec = spearWatch[part]
+                    if rec then
+                        rec.seen = now
+                    else
+                        local pp = part.Position
+                        spearWatch[part] = {x = pp.X, y = pp.Y, z = pp.Z, at = now, seen = now}
+                    end
+                end
+            end
+        end
+        -- parts freshly parented into the world since the last refresh
+        if #spearNewQueue > 0 then
+            local hr = CONFIG.SpearRange + 16
+            local hr2 = hr * hr
+            local hh = CONFIG.SpearHeight + 16
+            for i = 1, #spearNewQueue do
+                local part = spearNewQueue[i]
+                if part.Parent and not part.Anchored and not spearWatch[part]
+                    and part:IsDescendantOf(workspace) and not underHumanoid(part) then
+                    local pp = part.Position
+                    local ddx, ddy, ddz = pp.X - myX, pp.Y - myY, pp.Z - myZ
+                    if math.abs(ddy) <= hh and (ddx * ddx + ddz * ddz) <= hr2 then
+                        spearWatch[part] = {x = pp.X, y = pp.Y, z = pp.Z, at = now, seen = now}
+                    end
+                end
+            end
+            spearNewQueue = {}
+        end
+    end
+
+    local anyThreat = false
+    local anyFastAttack = false
+    local count = 0
+    for part, rec in pairs(spearWatch) do
+        if not part.Parent then
+            spearWatch[part] = nil
+        elseif part.Anchored or ghosted[part] then
+            spearWatch[part] = nil
+        elseif (now - rec.seen) > 1.5 then
+            spearWatch[part] = nil
+        else
+            count = count + 1
+            local pos = part.Position
+            local dx, dy, dz = pos.X - rec.x, pos.Y - rec.y, pos.Z - rec.z
+            local dt = now - rec.at
+            rec.x, rec.y, rec.z, rec.at = pos.X, pos.Y, pos.Z, now
+            local dist2 = dx * dx + dy * dy + dz * dz
+            local jump = dist2 >= CONFIG.SpearJumpDelta * CONFIG.SpearJumpDelta
+            local lv = part.AssemblyLinearVelocity
+            local lx, ly, lz = lv.X, lv.Y, lv.Z
+            local lin2 = lx * lx + ly * ly + lz * lz
+            local speed = math.sqrt(lin2)
+            local dispSpeed = 0
+            if dt > 0.002 then
+                dispSpeed = math.sqrt(dist2) / dt
+                if dispSpeed > speed then speed = dispSpeed end
+            end
+            if jump or speed >= CONFIG.SpearMinSpeed then
+                ghostLoosePart(part, now)
+                anyThreat = true
+                if speed >= CONFIG.FastThreatSpeed then
+                    -- velocity vector, or displacement direction when a
+                    -- CFrame-driven part reads zero velocity
+                    local vx, vy, vz = lx, ly, lz
+                    if lin2 < 1 and dt > 0.0005 then
+                        local inv = 1 / dt
+                        vx, vy, vz = dx * inv, dy * inv, dz * inv
+                    end
+                    if vy >= CONFIG.FastThreatSpeed
+                        or (vx * vx + vz * vz) >= CONFIG.FastThreatHorizontal * CONFIG.FastThreatHorizontal then
+                        anyFastAttack = true
+                    end
+                end
+            end
+        end
+    end
+    spearWatchedNum = count
+    if anyThreat then
+        if now >= spearAlertUntil then
+            stats.spearAlerts = stats.spearAlerts + 1
+        end
+        armedUntil = math.max(armedUntil, now + CONFIG.ArmedDuration)
+        spearAlertUntil = math.max(spearAlertUntil, now + CONFIG.SpearAlertHold)
+        if anyFastAttack then
+            if now >= fastAlertUntil then
+                stats.fastAlerts = stats.fastAlerts + 1
+            end
+            fastAlertUntil = math.max(fastAlertUntil, now + CONFIG.FastAlertHold)
+        end
+    end
+end
+
 -- Escape-menu clipping shield. Roblox parks a full-screen TextButton named
 -- "Modal" inside CoreGui.SettingsShield; when it is left visible, every mouse
 -- button is eaten before the game sees it -- left and right click both dead
@@ -2264,12 +2459,13 @@ local function onHeartbeat()
         -- and make it float).
         local nowSim = os.clock()
         local fastHot = nowSim < fastAlertUntil
+        local spearHot = nowSim < spearAlertUntil
         local stopHot = nowSim < stopHotUntil or stopPinnedNum > 0
-        local wideHot = fastHot or (stopHot and not stormActive)
+        local wideHot = fastHot or spearHot or (stopHot and not stormActive)
         local claimInterval = wideHot and 0.1 or 0.5
         if (nowSim - lastSimClaim) >= claimInterval then
             lastSimClaim = nowSim
-            if fastHot then
+            if fastHot or spearHot then
                 applySimClaim(root, CONFIG.StopClaimRadius)
             elseif stormActive then
                 applySimClaim(root, CONFIG.StormSimRadius)
@@ -2482,33 +2678,15 @@ local function onHeartbeat()
             end
             extStreakCount = extStreakCount + 1
 
-            -- distance to the closest other player, and how fast that body is
-            -- moving, only on a teleport frame. The speed matters: at round
-            -- start the lobby crowd stands around you and the game teleports you
-            -- to the map, which must not read as a body-fling.
-            local nearDist, nearSpeed = 1e9, 0
-            for _, other in ipairs(Players:GetPlayers()) do
-                if other ~= player and other.Character then
-                    local r = other.Character:FindFirstChild("HumanoidRootPart")
-                    if r then
-                        local d = (r.Position - root.Position).Magnitude
-                        if d < nearDist then
-                            nearDist = d
-                            nearSpeed = r.AssemblyLinearVelocity.Magnitude
-                        end
-                    end
-                end
-            end
+            -- A manual TP is allowed unconditionally: one jump is human input,
+            -- even next to a running player or inside a debris storm. Only a
+            -- rapid chain (3+ unexplained jumps inside TeleportRepeatWindow)
+            -- is a teleport-fling loop and gets rolled back to the position
+            -- held from before the chain.
+            local rapidFling = extStreakCount >= CONFIG.TeleportRepeatJumps
 
-            local bodyFling = nearDist <= CONFIG.TeleportGuardNearRadius
-                and nearSpeed > CONFIG.TeleportGuardNearSpeed
-            local repeatFling = extStreakCount >= 2 and nearDist <= CONFIG.TeleportThreatRadius
-            -- four CFrame throws inside 1.5 s is not human input, whoever is around
-            local runFling = extStreakCount >= 4
-
-            if bodyFling or repeatFling or runFling then
-                noteBlock(bodyFling and "teleport-body"
-                    or (repeatFling and "teleport-repeat" or "teleport-run"))
+            if rapidFling then
+                noteBlock("teleport-run")
                 local aCF = extStreakCF or lastSafe.cframe
                 local aVel = extStreakVel or lastSafe.vel
                 local aAng = extStreakAng or lastSafe.ang
@@ -2664,6 +2842,7 @@ local function shutdown()
     restoreGhosted()
     restoreLooseGhosted()
     resetGhostQueue()
+    resetSpearWatch()
     for _, conn in ipairs(Runtime.connections) do
         pcall(function() conn:Disconnect() end)
     end
@@ -2694,6 +2873,7 @@ local API = {
             resetGhostSweep()
             restoreLooseGhosted()
             resetGhostQueue()
+            resetSpearWatch()
         elseif CONFIG.GhostPlayers then
             sweepGhostPlayers()
             drainGhostQueueFully()
@@ -2716,7 +2896,7 @@ local API = {
     end,
     stats = function()
         return string.format(
-            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s tpSeen=%d shieldHidden=%d storm=%s stormParts=%d fast=%s fastParts=%d fastAlerts=%d stops=%d stopThreats=%d stopAlerts=%d",
+            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s tpSeen=%d shieldHidden=%d storm=%s stormParts=%d fast=%s fastParts=%d fastAlerts=%d stops=%d stopThreats=%d stopAlerts=%d spear=%s spearParts=%d spearAlerts=%d",
             tostring(CONFIG.Enabled), stats.blocks, stats.lastBlockKind,
             tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil),
             tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount(),
@@ -2724,7 +2904,8 @@ local API = {
             stats.ghostReassert, stats.lastReject, stats.tpSeen, stats.shieldHidden,
             tostring(stormActive), stormUnanchored,
             tostring(os.clock() < fastAlertUntil), looseFastParts, stats.fastAlerts,
-            stats.stops, stats.stopThreats, stats.stopAlerts)
+            stats.stops, stats.stopThreats, stats.stopAlerts,
+            tostring(os.clock() < spearAlertUntil), spearWatchedNum, stats.spearAlerts)
     end,
     -- internal state, for catching a live fling that went through. The stats
     -- string only says what happened; this says which window was standing open
@@ -2734,10 +2915,11 @@ local API = {
         local _, hum, root = getLocal()
         return string.format(
             "now=%.2f extremeSince=%.2f selfMoveFor=%.2f armedFor=%.2f suspectNearFor=%.2f "
-                .. "teleportOffFor=%.2f anchor=%s flashback=%s sit=%s vel=%.0f",
+                .. "teleportOffFor=%.2f spearFor=%.2f anchor=%s flashback=%s sit=%s vel=%.0f",
             now, extremeSince, math.max(0, selfMoveUntil - now),
             math.max(0, armedUntil - now), math.max(0, suspectNearUntil - now),
-            math.max(0, teleportGuardOff - now), tostring(lastSafe ~= nil),
+            math.max(0, teleportGuardOff - now), math.max(0, spearAlertUntil - now),
+            tostring(lastSafe ~= nil),
             tostring(G.__FlashbackActive), tostring(hum and hum.Sit),
             root and root.AssemblyLinearVelocity.Magnitude or -1)
     end,
@@ -2747,10 +2929,12 @@ local API = {
     perf = function()
         local s = string.format(
             "ghostSweep=%.1f ghostDrain=%.1f release=%.1f closeGhost=%.1f armed=%.1f "
+                .. "spear=%.1f (parts %d) "
                 .. "stop=%.1f (q%.1f w%.1f) "
                 .. "loose=%.1f (q%.1f w%.1f n%d) freeze=%.1f (q%.1f w%.1f n%d) hold=%.1f storm=%s parts=%d",
             perf.ghostSweep * 1000, perf.ghostDrain * 1000, perf.release * 1000,
             perf.closeGhost * 1000, perf.armed * 1000,
+            perf.spear * 1000, spearWatchedNum,
             perf.stop * 1000, perf.stopQuery * 1000, perf.stopWalk * 1000,
             perf.loose * 1000, perf.looseQuery * 1000, perf.looseWalk * 1000, looseScanParts,
             perf.freeze * 1000, perf.freezeQuery * 1000, perf.freezeWalk * 1000, freezeBoxParts,
@@ -2782,7 +2966,34 @@ G.__AntiFlingShutdown = shutdown
 G.AntiFling = API
 
 trackConn(RunService.Heartbeat:Connect(onHeartbeat))
-trackConn(workspace.DescendantAdded:Connect(queueNewStopPart))
+
+local function preStep()
+    if not Runtime.alive or not CONFIG.Enabled or not CONFIG.SpearGuard then return end
+    local myChar, hum, root = getLocal()
+    if not root or not root.Parent or not hum or hum.Health <= 0 then return end
+    local t0 = os.clock()
+    spearStep(myChar, root)
+    mark("spear", t0)
+end
+
+-- before the physics step: a part that moved this frame is ghosted before
+-- the solver can apply its impulse to the character
+local preSimSignal = nil
+do
+    local okP, sigP = pcall(function() return RunService.PreSimulation end)
+    if okP and sigP then preSimSignal = sigP end
+    if not preSimSignal then
+        local okS, sigS = pcall(function() return RunService.Stepped end)
+        if okS and sigS then preSimSignal = sigS end
+    end
+end
+trackConn((preSimSignal or RunService.Heartbeat):Connect(preStep))
+
+local function onDescendantAdded(inst)
+    queueNewStopPart(inst)
+    queueSpearCandidate(inst)
+end
+trackConn(workspace.DescendantAdded:Connect(onDescendantAdded))
 
 trackConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
     if gameProcessed then return end
