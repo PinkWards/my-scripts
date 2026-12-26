@@ -102,6 +102,22 @@ local function doFlip(direction)
     castParams.FilterType = Enum.RaycastFilterType.Exclude
     castParams.FilterDescendantsInstances = { character }
 
+    -- Another player's character is not a static floor: its top moves, so
+    -- predicting touchdown against it snaps the spin to the minimum window and
+    -- pinning our root upright to it fights their motion. Treat those hits as
+    -- air and let the full FlipDuration play out before settling.
+    local function isDynamicFloor(hit)
+        if not hit or not hit.Instance then return false end
+        local model = hit.Instance:FindFirstAncestorOfClass("Model")
+        while model do
+            if model ~= character and model:FindFirstChildOfClass("Humanoid") then
+                return true
+            end
+            model = model.Parent and model.Parent:FindFirstAncestorOfClass("Model")
+        end
+        return false
+    end
+
     local startHit = workspace:Raycast(hrp.Position, DOWN * 14, castParams)
     if humanoid.FloorMaterial ~= Enum.Material.Air and startHit then
         Runtime.standOffset = hrp.Position.Y - startHit.Position.Y
@@ -138,8 +154,9 @@ local function doFlip(direction)
             local airborne = elapsed > 0.08
 
             local floorHit = workspace:Raycast(hrp.Position, DOWN * 14, castParams)
+            local dynamicFloor = isDynamicFloor(floorHit)
             local predictedTouch = nil
-            if airborne and floorHit then
+            if airborne and floorHit and not dynamicFloor then
                 local gap = hrp.Position.Y - floorHit.Position.Y - floorOffset
                 if gap <= 0.05 then
                     predictedTouch = 0
@@ -151,7 +168,7 @@ local function doFlip(direction)
             end
 
             local spinDeadline = spinStart + duration
-            if predictedTouch then
+            if predictedTouch and not dynamicFloor then
                 spinDeadline = math.min(spinDeadline, spinStart + math.max(elapsed + predictedTouch, minSpin))
             end
             local spinWindow = math.max(spinDeadline - spinStart, minSpin)
@@ -160,10 +177,15 @@ local function doFlip(direction)
             if step > applied then
                 applied = step
             end
-            local touching = elapsed >= minSpin and (
-                predictedTouch == 0
-                or (airborne and humanoid.FloorMaterial ~= Enum.Material.Air)
-            )
+            local touching
+            if dynamicFloor then
+                touching = elapsed >= duration
+            else
+                touching = elapsed >= minSpin and (
+                    predictedTouch == 0
+                    or (airborne and humanoid.FloorMaterial ~= Enum.Material.Air)
+                )
+            end
             if touching then
                 applied = FULL_CIRCLE
             end
