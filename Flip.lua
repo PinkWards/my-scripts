@@ -34,6 +34,7 @@ local Runtime = {
     lastFlipEnd = 0,
     spaceHeld = false,
     flipToken = nil,
+    standOffset = 3.2,
     connections = {},
     screenGui = nil,
     refreshMode = nil,
@@ -58,13 +59,19 @@ end
 -- Same mechanics as the original flip script: Jumping, one frame, Sit=true
 -- (which puts the rig in the default sit pose and holds it upright relative to
 -- the root), 360 degrees of root rotation over FlipDuration, then unsit.
--- The rotation is advanced on RenderStepped from the clock instead of
--- task.delay callbacks, so the full 360 always finishes on time even when the
--- task scheduler stalls under load and never leaves the character mid-spin at
--- touchdown. After the spin the root is held upright to the launch yaw until
--- the feet touch the ground, so every flip lands standing. Sit is cleared on
--- every exit path so the character can never be left stuck seated.
+-- Three corrections keep the flip from slipping or tripping on stairs, slopes
+-- and uneven ground:
+--   * Seated state must not kill horizontal motion: the launch momentum is
+--     kept through the spin and restored on unsit, so a running flip carries
+--     across the step or up the slope instead of stalling at its edge.
+--   * The rotation is advanced on RenderStepped from the clock and accelerates
+--     to finish before touchdown, so the seated pose is never still pitched
+--     when the feet hit a step or slope.
+--   * After the spin the root is held upright to the launch yaw until the feet
+--     touch down.
+-- Sit is cleared on every exit path so the character can never be left stuck.
 local FULL_CIRCLE = math.pi * 2
+local DOWN = Vector3.new(0, -1, 0)
 
 local function doFlip(direction)
     if not CONFIG.Enabled or Runtime.flipping or not Runtime.alive then return end
@@ -91,6 +98,16 @@ local function doFlip(direction)
     end
     local yaw = CFrame.lookAt(Vector3.zero, flat.Unit)
 
+    local castParams = RaycastParams.new()
+    castParams.FilterType = Enum.RaycastFilterType.Exclude
+    castParams.FilterDescendantsInstances = { character }
+
+    local startHit = workspace:Raycast(hrp.Position, DOWN * 14, castParams)
+    if humanoid.FloorMaterial ~= Enum.Material.Air and startHit then
+        Runtime.standOffset = hrp.Position.Y - startHit.Position.Y
+    end
+    local floorOffset = Runtime.standOffset
+
     pcall(function()
         humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
         task.wait()
@@ -98,6 +115,8 @@ local function doFlip(direction)
         if not humanoid.Parent or not hrp.Parent then return end
         if humanoid.Health <= 0 or humanoid:GetState() == Enum.HumanoidStateType.Dead then return end
 
+        local launchVelocity = hrp.AssemblyLinearVelocity
+        local moveVelocity = Vector3.new(launchVelocity.X, 0, launchVelocity.Z)
         humanoid.Sit = true
         sat = true
         local spinStart = os.clock()
@@ -106,28 +125,50 @@ local function doFlip(direction)
 
         while Runtime.alive and Runtime.flipToken == token and humanoid.Parent and hrp.Parent
             and humanoid.Health > 0 do
-            local elapsed = os.clock() - spinStart
+            local now = os.clock()
+            local elapsed = now - spinStart
             if elapsed > 6 then
                 break
             end
 
-            local step = math.min(elapsed / duration, 1) * FULL_CIRCLE
-            if step > applied then
-                applied = step
-                if applied < FULL_CIRCLE then
-                    humanoid.Sit = true
-                    hrp.CFrame = CFrame.new(hrp.Position)
-                        * (yaw * CFrame.Angles(sign * applied, 0, 0))
+            local floorHit = workspace:Raycast(hrp.Position, DOWN * 14, castParams)
+            local predictedTouch = nil
+            if floorHit then
+                local gap = hrp.Position.Y - floorHit.Position.Y - floorOffset
+                if gap <= 0.05 then
+                    predictedTouch = 0
+                else
+                    local gravity = math.max(workspace.Gravity, 1)
+                    local vy = hrp.AssemblyLinearVelocity.Y
+                    predictedTouch = (vy + math.sqrt(math.max(vy * vy + 2 * gravity * gap, 0))) / gravity
                 end
             end
 
-            if applied >= FULL_CIRCLE then
-                -- Spin done. Release Sit the moment the 360 completes and keep
-                -- the root upright on the launch yaw while the jump descends,
-                -- so physics cannot tip the body over before touchdown.
+            local spinDeadline = spinStart + duration
+            if predictedTouch then
+                spinDeadline = math.min(spinDeadline, spinStart + math.max(elapsed + predictedTouch, 0.05))
+            end
+            local progress = math.clamp(elapsed / math.max(spinDeadline - spinStart, 0.0001), 0, 1)
+            local step = progress * FULL_CIRCLE
+            if step > applied then
+                applied = step
+            end
+            local touching = predictedTouch == 0
+                or (elapsed > 0.05 and humanoid.FloorMaterial ~= Enum.Material.Air)
+            if touching then
+                applied = FULL_CIRCLE
+            end
+
+            if applied < FULL_CIRCLE then
+                humanoid.Sit = true
+                hrp.CFrame = CFrame.new(hrp.Position) * (yaw * CFrame.Angles(sign * applied, 0, 0))
+            else
                 if sat then
                     sat = false
                     pcall(function() humanoid.Sit = false end)
+                    local current = hrp.AssemblyLinearVelocity
+                    hrp.AssemblyLinearVelocity = Vector3.new(moveVelocity.X, current.Y, moveVelocity.Z)
+                    hrp.AssemblyAngularVelocity = Vector3.zero
                 end
                 hrp.CFrame = CFrame.new(hrp.Position) * yaw
                 local state = humanoid:GetState()
@@ -147,6 +188,7 @@ local function doFlip(direction)
         -- a pitched root behind.
         if not grounded and hrp.Parent then
             pcall(function()
+                hrp.AssemblyAngularVelocity = Vector3.zero
                 hrp.CFrame = CFrame.new(hrp.Position) * yaw
             end)
         end
