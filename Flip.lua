@@ -210,23 +210,6 @@ local function triggerFlip(modeOverride)
     task.spawn(doFlip, modeOverride or CONFIG.Mode)
 end
 
--- Original auxiliary move: one midair hop on C.
-local function doAirjump()
-    if not CONFIG.Enabled or not Runtime.alive then return end
-    local character = localPlayer.Character
-    if not character then return end
-    local humanoid = character:FindFirstChildOfClass("Humanoid")
-    if not humanoid or humanoid.Health <= 0 then return end
-    if humanoid:GetState() == Enum.HumanoidStateType.Dead then return end
-    pcall(function()
-        humanoid:ChangeState(Enum.HumanoidStateType.Seated)
-        task.wait()
-        if humanoid.Parent and humanoid.Health > 0 then
-            humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
-        end
-    end)
-end
-
 -- High-priority CAS bind sinks the default Space jump; when the flip runs,
 -- its own ChangeState("Jumping") is the only jump animation that plays.
 -- Holding Space keeps spaceHeld set, and the RenderStepped watcher below
@@ -266,7 +249,6 @@ track(RunService.RenderStepped:Connect(holdJumpStep))
 local KEY_ACTIONS = {
     FlipFrontKey = Enum.KeyCode.Z,
     FlipBackKey = Enum.KeyCode.X,
-    FlipAirjumpKey = Enum.KeyCode.C,
 }
 
 local function onKeyAction(actionName, inputState, inputObject)
@@ -280,8 +262,6 @@ local function onKeyAction(actionName, inputState, inputObject)
         triggerFlip("Frontflip")
     elseif actionName == "FlipBackKey" then
         triggerFlip("Backflip")
-    elseif actionName == "FlipAirjumpKey" then
-        task.spawn(doAirjump)
     end
     return Enum.ContextActionResult.Sink
 end
