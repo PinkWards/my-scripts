@@ -57,11 +57,14 @@ end
 
 -- Same mechanics as the original flip script: Jumping, one frame, Sit=true
 -- (which puts the rig in the default sit pose and holds it upright relative to
--- the root), then 360 one-degree root CFrame steps over 0.5s via task.delay,
--- then unsit. Sit is always cleared in every exit path so the character can
--- never be left stuck seated.
-local STEP_RADIANS = 0.0174533
-local SPIN_STEPS = 360
+-- the root), 360 degrees of root rotation over FlipDuration, then unsit.
+-- The rotation is advanced on RenderStepped from the clock instead of
+-- task.delay callbacks, so the full 360 always finishes on time even when the
+-- task scheduler stalls under load and never leaves the character mid-spin at
+-- touchdown. After the spin the root is held upright to the launch yaw until
+-- the feet touch the ground, so every flip lands standing. Sit is cleared on
+-- every exit path so the character can never be left stuck seated.
+local FULL_CIRCLE = math.pi * 2
 
 local function doFlip(direction)
     if not CONFIG.Enabled or Runtime.flipping or not Runtime.alive then return end
@@ -79,6 +82,14 @@ local function doFlip(direction)
     Runtime.flipToken = token
     local sign = (direction == "Frontflip") and -1 or 1
     local sat = false
+    local duration = math.max(CONFIG.FlipDuration, 0.1)
+
+    local base = hrp.CFrame
+    local flat = Vector3.new(base.LookVector.X, 0, base.LookVector.Z)
+    if flat.Magnitude < 0.001 then
+        flat = Vector3.new(0, 0, -1)
+    end
+    local yaw = CFrame.lookAt(Vector3.zero, flat.Unit)
 
     pcall(function()
         humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
@@ -89,19 +100,56 @@ local function doFlip(direction)
 
         humanoid.Sit = true
         sat = true
-        local duration = math.max(CONFIG.FlipDuration, 0.1)
-        local stepDelay = duration / SPIN_STEPS
-        for i = 1, SPIN_STEPS do
-            task.delay(i * stepDelay, function()
-                if not Runtime.alive or Runtime.flipToken ~= token then return end
-                if humanoid and hrp and humanoid.Parent and hrp.Parent
-                    and humanoid.Health > 0 then
+        local spinStart = os.clock()
+        local applied = 0
+        local grounded = false
+
+        while Runtime.alive and Runtime.flipToken == token and humanoid.Parent and hrp.Parent
+            and humanoid.Health > 0 do
+            local elapsed = os.clock() - spinStart
+            if elapsed > 6 then
+                break
+            end
+
+            local step = math.min(elapsed / duration, 1) * FULL_CIRCLE
+            if step > applied then
+                applied = step
+                if applied < FULL_CIRCLE then
                     humanoid.Sit = true
-                    hrp.CFrame = hrp.CFrame * CFrame.Angles(sign * STEP_RADIANS, 0, 0)
+                    hrp.CFrame = CFrame.new(hrp.Position)
+                        * (yaw * CFrame.Angles(sign * applied, 0, 0))
                 end
+            end
+
+            if applied >= FULL_CIRCLE then
+                -- Spin done. Release Sit the moment the 360 completes and keep
+                -- the root upright on the launch yaw while the jump descends,
+                -- so physics cannot tip the body over before touchdown.
+                if sat then
+                    sat = false
+                    pcall(function() humanoid.Sit = false end)
+                end
+                hrp.CFrame = CFrame.new(hrp.Position) * yaw
+                local state = humanoid:GetState()
+                if humanoid.FloorMaterial ~= Enum.Material.Air
+                    and state ~= Enum.HumanoidStateType.Jumping
+                    and state ~= Enum.HumanoidStateType.Freefall
+                    and state ~= Enum.HumanoidStateType.Seated then
+                    grounded = true
+                    break
+                end
+            end
+
+            RunService.RenderStepped:Wait()
+        end
+
+        -- Timeout or aborted while airborne: settle upright rather than leaving
+        -- a pitched root behind.
+        if not grounded and hrp.Parent then
+            pcall(function()
+                hrp.CFrame = CFrame.new(hrp.Position) * yaw
             end)
         end
-        task.wait(duration + 0.05)
     end)
 
     if sat and humanoid.Parent then
