@@ -131,9 +131,15 @@ local function doFlip(direction)
                 break
             end
 
+            -- The launch frame still reports the floor under the feet. Ignore
+            -- ground contact until the character has actually left it, or the
+            -- spin is cancelled on frame one and the jump reads as a plain jump.
+            local minSpin = math.min(0.18, duration * 0.5)
+            local airborne = elapsed > 0.08
+
             local floorHit = workspace:Raycast(hrp.Position, DOWN * 14, castParams)
             local predictedTouch = nil
-            if floorHit then
+            if airborne and floorHit then
                 local gap = hrp.Position.Y - floorHit.Position.Y - floorOffset
                 if gap <= 0.05 then
                     predictedTouch = 0
@@ -146,15 +152,18 @@ local function doFlip(direction)
 
             local spinDeadline = spinStart + duration
             if predictedTouch then
-                spinDeadline = math.min(spinDeadline, spinStart + math.max(elapsed + predictedTouch, 0.05))
+                spinDeadline = math.min(spinDeadline, spinStart + math.max(elapsed + predictedTouch, minSpin))
             end
-            local progress = math.clamp(elapsed / math.max(spinDeadline - spinStart, 0.0001), 0, 1)
+            local spinWindow = math.max(spinDeadline - spinStart, minSpin)
+            local progress = math.clamp(elapsed / spinWindow, 0, 1)
             local step = progress * FULL_CIRCLE
             if step > applied then
                 applied = step
             end
-            local touching = predictedTouch == 0
-                or (elapsed > 0.05 and humanoid.FloorMaterial ~= Enum.Material.Air)
+            local touching = elapsed >= minSpin and (
+                predictedTouch == 0
+                or (airborne and humanoid.FloorMaterial ~= Enum.Material.Air)
+            )
             if touching then
                 applied = FULL_CIRCLE
             end
@@ -225,6 +234,10 @@ local function onSpaceAction(actionName, inputState, inputObject)
     end
     if inputState == Enum.UserInputState.Begin then
         Runtime.spaceHeld = true
+        local _, humanoid = getCharacterParts()
+        if humanoid then
+            humanoid.Jump = false
+        end
         triggerFlip()
     else
         Runtime.spaceHeld = false
@@ -233,9 +246,13 @@ local function onSpaceAction(actionName, inputState, inputObject)
 end
 
 local function holdJumpStep()
+    local _, humanoid, hrp = getCharacterParts()
+    -- Clear any jump the engine queued for us even when the bind is inactive.
+    if humanoid and humanoid.Jump and (Runtime.flipping or Runtime.spaceHeld) then
+        humanoid.Jump = false
+    end
     if not Runtime.spaceHeld or not CONFIG.Enabled or Runtime.flipping then return end
     if os.clock() - Runtime.lastFlipEnd < CONFIG.Cooldown then return end
-    local _, humanoid, hrp = getCharacterParts()
     if not humanoid or not hrp then return end
     if humanoid.Health <= 0 then return end
     if humanoid:GetState() ~= Enum.HumanoidStateType.Running then return end
@@ -266,12 +283,16 @@ local function onKeyAction(actionName, inputState, inputObject)
     return Enum.ContextActionResult.Sink
 end
 
+-- Roblox's default jump is bound at priority 3000 (High). Tie it and the
+-- engine occasionally wins the race and plays a vanilla jump, so bind above it.
+local ACTION_PRIORITY = Enum.ContextActionPriority.High.Value + 1000
+
 local function bindSpace()
     ContextActionService:BindActionAtPriority(
         ACTION_NAME,
         onSpaceAction,
         false,
-        Enum.ContextActionPriority.High.Value,
+        ACTION_PRIORITY,
         CONFIG.JumpKey
     )
     for actionName, keyCode in pairs(KEY_ACTIONS) do
@@ -279,7 +300,7 @@ local function bindSpace()
             actionName,
             onKeyAction,
             false,
-            Enum.ContextActionPriority.High.Value,
+            ACTION_PRIORITY,
             keyCode
         )
     end
