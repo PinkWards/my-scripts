@@ -33,6 +33,7 @@ local Runtime = {
     flipping = false,
     lastFlipEnd = 0,
     spaceHeld = false,
+    flipToken = nil,
     connections = {},
     screenGui = nil,
     refreshMode = nil,
@@ -54,142 +55,86 @@ local function getCharacterParts()
     return character, humanoid, hrp
 end
 
--- FallAnim carries root motion that twists the torso back relative to the
--- root, which cancels the spin visually from the apex onward. Stop it while
--- the flip runs so the rig stays rigid to the rotated root.
-local function stopFallAnim(animator)
-    if not animator then return end
-    for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
-        if track.Name == "FallAnim" then
-            pcall(function() track:Stop(0) end)
-        end
-    end
-end
+-- Same mechanics as the original flip script: Jumping, one frame, Sit=true
+-- (which puts the rig in the default sit pose and holds it upright relative to
+-- the root), then 360 one-degree root CFrame steps over 0.5s via task.delay,
+-- then unsit. Sit is always cleared in every exit path so the character can
+-- never be left stuck seated.
+local STEP_RADIANS = 0.0174533
+local SPIN_STEPS = 360
 
--- The original flip spun the character in the default sit pose. Play that
--- same pose as a track on top of the spin instead of setting Humanoid.Sit,
--- which Seated-locked the character after landing and on balloon jumps.
-local function getSitAnimation(character)
-    local animate = character:FindFirstChild("Animate")
-    local sit = animate and animate:FindFirstChild("sit")
-    local anim = sit and sit:FindFirstChild("SitAnim")
-    if anim and anim:IsA("Animation") then
-        return anim
-    end
-    return nil
-end
-
-local function stopOtherTracks(animator, keep)
-    if not animator then return end
-    for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
-        if track ~= keep then
-            pcall(function() track:Stop(0) end)
-        end
-    end
-end
-
--- Full 360-degree rotation around the root's X axis. The root CFrame is
--- rewritten to an absolute orientation every frame (base yaw * pitch) rather
--- than stepped, because the Humanoid's uprighting cancels incremental pitch
--- between frames. Writing absolute keeps the rendered orientation exact and
--- preserves Position and velocity, so gravity and balloon momentum carry
--- through normally. No PlatformStand and no Sit: the jump animation keeps
--- playing and the Humanoid state machine stays live the whole time.
 local function doFlip(direction)
     if not CONFIG.Enabled or Runtime.flipping or not Runtime.alive then return end
     if os.clock() - Runtime.lastFlipEnd < CONFIG.Cooldown then return end
-    local _, humanoid, hrp = getCharacterParts()
+    local character = localPlayer.Character
+    if not character then return end
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local hrp = character:FindFirstChild("HumanoidRootPart")
     if not humanoid or not hrp then return end
     if humanoid.Health <= 0 or humanoid:GetState() == Enum.HumanoidStateType.Dead then return end
-    if humanoid.Sit or humanoid.PlatformStand then return end
+    if humanoid.Sit then return end
 
     Runtime.flipping = true
+    local token = {}
+    Runtime.flipToken = token
     local sign = (direction == "Frontflip") and -1 or 1
-    local total = math.pi * 2
-    local rate = total / math.max(CONFIG.FlipDuration, 0.1)
-    local angle = 0
-    local lastAt = os.clock()
-    local oldAutoRotate = humanoid.AutoRotate
-    local animator = humanoid:FindFirstChildOfClass("Animator")
-    local character = localPlayer.Character
-    local sitTrack = nil
-
-    local base = hrp.CFrame
-    local flat = Vector3.new(base.LookVector.X, 0, base.LookVector.Z)
-    if flat.Magnitude < 0.001 then flat = Vector3.new(0, 0, -1) end
-    local yaw = CFrame.lookAt(Vector3.zero, flat.Unit)
+    local sat = false
 
     pcall(function()
-        humanoid.AutoRotate = false
         humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+        task.wait()
+        if not Runtime.alive or Runtime.flipToken ~= token then return end
+        if not humanoid.Parent or not hrp.Parent then return end
+        if humanoid.Health <= 0 or humanoid:GetState() == Enum.HumanoidStateType.Dead then return end
 
-        if animator and character then
-            local sitAnim = getSitAnimation(character)
-            if sitAnim then
-                sitTrack = animator:LoadAnimation(sitAnim)
-                sitTrack.Priority = Enum.AnimationPriority.Action
-                sitTrack.Looped = true
-                sitTrack:Play(0, 1, 1)
-            end
-        end
-
-        -- Hold FallAnim off from launch until touchdown. It can restart at any
-        -- point in the descent; once it plays, its root motion twists the torso
-        -- off the root, so the stop has to stay live past the last rotation frame.
-        local spinStart = os.clock()
-        local landed = false
-        while not landed and Runtime.alive and humanoid.Parent and hrp.Parent
-            and humanoid.Health > 0 and os.clock() - spinStart < 6 do
-            local now = os.clock()
-            local dt = math.clamp(now - lastAt, 0, 0.1)
-            lastAt = now
-            local step = math.min(total - angle, rate * dt)
-            if step > 0 then
-                angle = angle + step
-                hrp.CFrame = CFrame.new(hrp.Position) * (yaw * CFrame.Angles(sign * angle, 0, 0))
-            end
-            if sitTrack then
-                if sitTrack.IsPlaying then
-                    stopOtherTracks(animator, sitTrack)
-                else
-                    pcall(function() sitTrack:Play(0, 1, 1) end)
+        humanoid.Sit = true
+        sat = true
+        local duration = math.max(CONFIG.FlipDuration, 0.1)
+        local stepDelay = duration / SPIN_STEPS
+        for i = 1, SPIN_STEPS do
+            task.delay(i * stepDelay, function()
+                if not Runtime.alive or Runtime.flipToken ~= token then return end
+                if humanoid and hrp and humanoid.Parent and hrp.Parent
+                    and humanoid.Health > 0 then
+                    humanoid.Sit = true
+                    hrp.CFrame = hrp.CFrame * CFrame.Angles(sign * STEP_RADIANS, 0, 0)
                 end
-            else
-                stopFallAnim(animator)
-            end
-            local state = humanoid:GetState()
-            if angle >= total and humanoid.FloorMaterial ~= Enum.Material.Air
-                and state ~= Enum.HumanoidStateType.Jumping
-                and state ~= Enum.HumanoidStateType.Freefall then
-                landed = true
-            end
-            RunService.RenderStepped:Wait()
+            end)
         end
+        task.wait(duration + 0.05)
     end)
 
-    -- Normal completion ends at yaw * 2pi (same as yaw). Aborted mid-flip
-    -- (unload, death, respawn) also snaps upright so the rig is never left tilted.
-    if hrp.Parent then
-        pcall(function()
-            hrp.CFrame = CFrame.new(hrp.Position) * yaw
-        end)
+    if sat and humanoid.Parent then
+        pcall(function() humanoid.Sit = false end)
     end
-    if sitTrack then
-        pcall(function() sitTrack:Stop(0) end)
+    if Runtime.flipToken == token then
+        Runtime.flipToken = nil
     end
-    if humanoid.Parent then
-        pcall(function() humanoid.AutoRotate = oldAutoRotate end)
-    end
-    -- FallAnim is not replayed after the spin: its root motion is what unwinds
-    -- the torso, and Animate brings fresh locomotion tracks once on the ground.
     Runtime.flipping = false
     Runtime.lastFlipEnd = os.clock()
 end
 
-local function triggerFlip()
+local function triggerFlip(modeOverride)
     if Runtime.flipping then return end
     if os.clock() - Runtime.lastFlipEnd < CONFIG.Cooldown then return end
-    task.spawn(doFlip, CONFIG.Mode)
+    task.spawn(doFlip, modeOverride or CONFIG.Mode)
+end
+
+-- Original auxiliary move: one midair hop on C.
+local function doAirjump()
+    if not CONFIG.Enabled or not Runtime.alive then return end
+    local character = localPlayer.Character
+    if not character then return end
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if not humanoid or humanoid.Health <= 0 then return end
+    if humanoid:GetState() == Enum.HumanoidStateType.Dead then return end
+    pcall(function()
+        humanoid:ChangeState(Enum.HumanoidStateType.Seated)
+        task.wait()
+        if humanoid.Parent and humanoid.Health > 0 then
+            humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+        end
+    end)
 end
 
 -- High-priority CAS bind sinks the default Space jump; when the flip runs,
@@ -228,6 +173,29 @@ end
 
 track(RunService.RenderStepped:Connect(holdJumpStep))
 
+local KEY_ACTIONS = {
+    FlipFrontKey = Enum.KeyCode.Z,
+    FlipBackKey = Enum.KeyCode.X,
+    FlipAirjumpKey = Enum.KeyCode.C,
+}
+
+local function onKeyAction(actionName, inputState, inputObject)
+    if inputState ~= Enum.UserInputState.Begin then
+        return Enum.ContextActionResult.Sink
+    end
+    if UserInputService:GetFocusedTextBox() or not CONFIG.Enabled then
+        return Enum.ContextActionResult.Pass
+    end
+    if actionName == "FlipFrontKey" then
+        triggerFlip("Frontflip")
+    elseif actionName == "FlipBackKey" then
+        triggerFlip("Backflip")
+    elseif actionName == "FlipAirjumpKey" then
+        task.spawn(doAirjump)
+    end
+    return Enum.ContextActionResult.Sink
+end
+
 local function bindSpace()
     ContextActionService:BindActionAtPriority(
         ACTION_NAME,
@@ -236,12 +204,26 @@ local function bindSpace()
         Enum.ContextActionPriority.High.Value,
         CONFIG.JumpKey
     )
+    for actionName, keyCode in pairs(KEY_ACTIONS) do
+        ContextActionService:BindActionAtPriority(
+            actionName,
+            onKeyAction,
+            false,
+            Enum.ContextActionPriority.High.Value,
+            keyCode
+        )
+    end
 end
 
 local function unbindSpace()
     pcall(function()
         ContextActionService:UnbindAction(ACTION_NAME)
     end)
+    for actionName in pairs(KEY_ACTIONS) do
+        pcall(function()
+            ContextActionService:UnbindAction(actionName)
+        end)
+    end
 end
 
 local function buildGui()
@@ -492,7 +474,13 @@ local function shutdown()
     if not Runtime.alive then return end
     Runtime.alive = false
     Runtime.spaceHeld = false
+    Runtime.flipToken = nil
     unbindSpace()
+    local character = localPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        pcall(function() humanoid.Sit = false end)
+    end
     for _, conn in ipairs(Runtime.connections) do
         pcall(function() conn:Disconnect() end)
     end
