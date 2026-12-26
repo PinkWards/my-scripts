@@ -6,7 +6,7 @@
 local CONFIG = {
     Enabled = true,
     Mode = "Backflip",          -- "Backflip" or "Frontflip"
-    FlipDuration = 0.5,         -- seconds for the full 360-degree rotation
+    FlipDuration = 0.4,         -- seconds for the full 360-degree rotation
     Cooldown = 0.15,            -- pause after a flip so spam never stacks rotations
     JumpKey = Enum.KeyCode.Space,
     ToggleGuiKey = Enum.KeyCode.K,
@@ -53,11 +53,26 @@ local function getCharacterParts()
     return character, humanoid, hrp
 end
 
--- Full 360-degree rotation around the root's X axis. AlignOrientation spins
--- the root while the Humanoid stays in normal Jumping/Freefall, so default
--- animations keep playing (PlatformStand left the character stiff, and Sit
--- froze balloon jumps mid-air). Direct CFrame writes get corrected by the
--- Humanoid to ~9 deg, so the aligner is doing the actual work here.
+-- FallAnim carries root motion that twists the torso back relative to the
+-- root, which cancels the spin visually from the apex onward. Stop it while
+-- the flip runs so the rig stays rigid to the rotated root; JumpAnim is left
+-- alone so the body keeps a normal pose instead of freezing.
+local function stopFallAnim(animator)
+    if not animator then return end
+    for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+        if track.Name == "FallAnim" then
+            pcall(function() track:Stop(0) end)
+        end
+    end
+end
+
+-- Full 360-degree rotation around the root's X axis. The root CFrame is
+-- rewritten to an absolute orientation every frame (base yaw * pitch) rather
+-- than stepped, because the Humanoid's uprighting cancels incremental pitch
+-- between frames. Writing absolute keeps the rendered orientation exact and
+-- preserves Position and velocity, so gravity and balloon momentum carry
+-- through normally. No PlatformStand and no Sit: the jump animation keeps
+-- playing and the Humanoid state machine stays live the whole time.
 local function doFlip(direction)
     if not CONFIG.Enabled or Runtime.flipping or not Runtime.alive then return end
     if os.clock() - Runtime.lastFlipEnd < CONFIG.Cooldown then return end
@@ -73,60 +88,55 @@ local function doFlip(direction)
     local angle = 0
     local lastAt = os.clock()
     local oldAutoRotate = humanoid.AutoRotate
+    local animator = humanoid:FindFirstChildOfClass("Animator")
 
-    local look = hrp.CFrame.LookVector
-    local flat = Vector3.new(look.X, 0, look.Z)
+    local base = hrp.CFrame
+    local flat = Vector3.new(base.LookVector.X, 0, base.LookVector.Z)
     if flat.Magnitude < 0.001 then flat = Vector3.new(0, 0, -1) end
     local yaw = CFrame.lookAt(Vector3.zero, flat.Unit)
-
-    local anchor = Instance.new("Attachment")
-    anchor.Name = "FlipAnchor"
-    anchor.Parent = hrp
-
-    local align = Instance.new("AlignOrientation")
-    align.Name = "FlipAlign"
-    align.Mode = Enum.OrientationAlignmentMode.OneAttachment
-    align.Attachment0 = anchor
-    align.RigidityEnabled = true
-    align.Responsiveness = 200
-    align.MaxTorque = math.huge
-    align.MaxAngularVelocity = math.huge
-    align.Parent = hrp
 
     pcall(function()
         humanoid.AutoRotate = false
         humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
 
-        while angle < total and Runtime.alive and humanoid.Parent and hrp.Parent
-            and humanoid.Health > 0 do
+        -- Hold FallAnim off from launch until touchdown. It can restart at any
+        -- point in the descent; once it plays, its root motion twists the torso
+        -- off the root, so the stop has to stay live past the last rotation frame.
+        local spinStart = os.clock()
+        local landed = false
+        while not landed and Runtime.alive and humanoid.Parent and hrp.Parent
+            and humanoid.Health > 0 and os.clock() - spinStart < 6 do
             local now = os.clock()
             local dt = math.clamp(now - lastAt, 0, 0.1)
             lastAt = now
             local step = math.min(total - angle, rate * dt)
             if step > 0 then
                 angle = angle + step
-                align.CFrame = yaw * CFrame.Angles(sign * angle, 0, 0)
+                hrp.CFrame = CFrame.new(hrp.Position) * (yaw * CFrame.Angles(sign * angle, 0, 0))
+            end
+            stopFallAnim(animator)
+            local state = humanoid:GetState()
+            if angle >= total and humanoid.FloorMaterial ~= Enum.Material.Air
+                and state ~= Enum.HumanoidStateType.Jumping
+                and state ~= Enum.HumanoidStateType.Freefall then
+                landed = true
             end
             RunService.RenderStepped:Wait()
         end
     end)
 
-    -- Aborted mid-flip (unload, death, respawn): aim upright for a couple of
-    -- frames before the aligner is removed so the rig is never left tilted.
-    if angle < total and hrp.Parent and align.Parent then
+    -- Normal completion ends at yaw * 2pi (same as yaw). Aborted mid-flip
+    -- (unload, death, respawn) also snaps upright so the rig is never left tilted.
+    if hrp.Parent then
         pcall(function()
-            align.CFrame = yaw
-            RunService.RenderStepped:Wait()
-            RunService.RenderStepped:Wait()
+            hrp.CFrame = CFrame.new(hrp.Position) * yaw
         end)
     end
-
-    align.Enabled = false
-    if align.Parent then align:Destroy() end
-    if anchor.Parent then anchor:Destroy() end
     if humanoid.Parent then
         pcall(function() humanoid.AutoRotate = oldAutoRotate end)
     end
+    -- FallAnim is not replayed after the spin: its root motion is what unwinds
+    -- the torso, and Animate brings fresh locomotion tracks once on the ground.
     Runtime.flipping = false
     Runtime.lastFlipEnd = os.clock()
 end
