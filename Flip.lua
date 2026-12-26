@@ -1,5 +1,5 @@
 -- Flip - replaces the Spacebar jump with a frontflip or backflip.
--- Small draggable GUI toggles Frontflip / Backflip. K hides/shows the GUI.
+-- Compact draggable bar: FRONT / BACK mode, FLIP button, K hides/shows it.
 -- Re-executing shuts the previous copy down cleanly (unbinds Space, removes UI).
 -- Load: loadstring(game:HttpGet("https://raw.githubusercontent.com/PinkWards/my-scripts/main/Flip.lua"))()
 
@@ -7,6 +7,7 @@ local CONFIG = {
     Enabled = true,
     Mode = "Backflip",          -- "Backflip" or "Frontflip"
     FlipDuration = 0.5,         -- seconds for the full 360-degree rotation
+    Cooldown = 0.15,            -- pause after a flip so spam never stacks rotations
     JumpKey = Enum.KeyCode.Space,
     ToggleGuiKey = Enum.KeyCode.K,
     GuiEnabled = true,
@@ -15,7 +16,6 @@ local CONFIG = {
 local Players = game:GetService("Players")
 local ContextActionService = game:GetService("ContextActionService")
 local UserInputService = game:GetService("UserInputService")
-local TweenService = game:GetService("TweenService")
 local RunService = game:GetService("RunService")
 
 local localPlayer = Players.LocalPlayer
@@ -31,6 +31,7 @@ end
 local Runtime = {
     alive = true,
     flipping = false,
+    lastFlipEnd = 0,
     connections = {},
     screenGui = nil,
     refreshMode = nil,
@@ -52,56 +53,87 @@ local function getCharacterParts()
     return character, humanoid, hrp
 end
 
--- Full 360-degree rotation around the root's X axis. Sit holds the rig still
--- while the root CFrame turns; the original 360 delayed writes are replaced
--- by one frame-paced loop so no tick is lost on lag and the cleanup always
--- unsits the humanoid.
+-- Full 360-degree rotation around the root's X axis. AlignOrientation spins
+-- the root while the Humanoid stays in normal Jumping/Freefall, so default
+-- animations keep playing (PlatformStand left the character stiff, and Sit
+-- froze balloon jumps mid-air). Direct CFrame writes get corrected by the
+-- Humanoid to ~9 deg, so the aligner is doing the actual work here.
 local function doFlip(direction)
     if not CONFIG.Enabled or Runtime.flipping or not Runtime.alive then return end
+    if os.clock() - Runtime.lastFlipEnd < CONFIG.Cooldown then return end
     local _, humanoid, hrp = getCharacterParts()
     if not humanoid or not hrp then return end
     if humanoid.Health <= 0 or humanoid:GetState() == Enum.HumanoidStateType.Dead then return end
-    if humanoid.Sit then return end -- already seated in a chair/vehicle
+    if humanoid.Sit or humanoid.PlatformStand then return end
 
     Runtime.flipping = true
-    local sat = false
+    local sign = (direction == "Frontflip") and -1 or 1
+    local total = math.pi * 2
+    local rate = total / math.max(CONFIG.FlipDuration, 0.1)
+    local angle = 0
+    local lastAt = os.clock()
+    local oldAutoRotate = humanoid.AutoRotate
+
+    local look = hrp.CFrame.LookVector
+    local flat = Vector3.new(look.X, 0, look.Z)
+    if flat.Magnitude < 0.001 then flat = Vector3.new(0, 0, -1) end
+    local yaw = CFrame.lookAt(Vector3.zero, flat.Unit)
+
+    local anchor = Instance.new("Attachment")
+    anchor.Name = "FlipAnchor"
+    anchor.Parent = hrp
+
+    local align = Instance.new("AlignOrientation")
+    align.Name = "FlipAlign"
+    align.Mode = Enum.OrientationAlignmentMode.OneAttachment
+    align.Attachment0 = anchor
+    align.RigidityEnabled = true
+    align.Responsiveness = 200
+    align.MaxTorque = math.huge
+    align.MaxAngularVelocity = math.huge
+    align.Parent = hrp
+
     pcall(function()
+        humanoid.AutoRotate = false
         humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
-        task.wait()
-        if not Runtime.alive or not humanoid.Parent or not hrp.Parent then return end
-        if humanoid.Health <= 0 or humanoid:GetState() == Enum.HumanoidStateType.Dead then return end
 
-        humanoid.Sit = true
-        sat = true
-
-        local sign = (direction == "Frontflip") and -1 or 1
-        local total = math.pi * 2
-        local rate = total / math.max(CONFIG.FlipDuration, 0.1)
-        local remaining = total
-        local lastAt = os.clock()
-
-        while remaining > 0 and Runtime.alive and humanoid.Parent and hrp.Parent
+        while angle < total and Runtime.alive and humanoid.Parent and hrp.Parent
             and humanoid.Health > 0 do
             local now = os.clock()
             local dt = math.clamp(now - lastAt, 0, 0.1)
             lastAt = now
-            local step = math.min(remaining, rate * dt)
-            remaining = remaining - step
-            humanoid.Sit = true
-            hrp.CFrame = hrp.CFrame * CFrame.Angles(sign * step, 0, 0)
+            local step = math.min(total - angle, rate * dt)
+            if step > 0 then
+                angle = angle + step
+                align.CFrame = yaw * CFrame.Angles(sign * angle, 0, 0)
+            end
             RunService.RenderStepped:Wait()
         end
-        task.wait(0.05)
     end)
 
-    if sat and humanoid and humanoid.Parent then
-        pcall(function() humanoid.Sit = false end)
+    -- Aborted mid-flip (unload, death, respawn): aim upright for a couple of
+    -- frames before the aligner is removed so the rig is never left tilted.
+    if angle < total and hrp.Parent and align.Parent then
+        pcall(function()
+            align.CFrame = yaw
+            RunService.RenderStepped:Wait()
+            RunService.RenderStepped:Wait()
+        end)
+    end
+
+    align.Enabled = false
+    if align.Parent then align:Destroy() end
+    if anchor.Parent then anchor:Destroy() end
+    if humanoid.Parent then
+        pcall(function() humanoid.AutoRotate = oldAutoRotate end)
     end
     Runtime.flipping = false
+    Runtime.lastFlipEnd = os.clock()
 end
 
 local function triggerFlip()
     if Runtime.flipping then return end
+    if os.clock() - Runtime.lastFlipEnd < CONFIG.Cooldown then return end
     task.spawn(doFlip, CONFIG.Mode)
 end
 
@@ -144,19 +176,16 @@ local function buildGui()
     end
 
     local colors = {
-        base = Color3.fromHex("181825"),
-        mantle = Color3.fromHex("13131a"),
-        outline = Color3.fromHex("1e1e2e"),
-        text = Color3.fromHex("cdd6f4"),
-        surface0 = Color3.fromHex("313244"),
-        subtext1 = Color3.fromRGB(186, 194, 222),
-        overlay2 = Color3.fromRGB(108, 112, 134),
-        red = Color3.fromRGB(243, 139, 168),
-        green = Color3.fromRGB(166, 227, 161),
+        base = Color3.fromRGB(11, 11, 13),
+        outline = Color3.fromRGB(255, 255, 255),
+        text = Color3.fromRGB(236, 236, 240),
+        muted = Color3.fromRGB(128, 128, 136),
+        activeBg = Color3.fromRGB(240, 240, 243),
+        activeText = Color3.fromRGB(10, 10, 12),
     }
 
-    local isCollapsed = false
-    local expandedHeight = 178
+    local panelWidth = 156
+    local panelHeight = 28
 
     local screenGui = Instance.new("ScreenGui")
     screenGui.Name = "FlipUI"
@@ -166,115 +195,95 @@ local function buildGui()
     screenGui.DisplayOrder = 999999999
     Runtime.screenGui = screenGui
 
-    local mainFrame = Instance.new("Frame")
-    mainFrame.Name = "MainFrame"
-    mainFrame.Size = UDim2.new(0, 220, 0, expandedHeight)
-    mainFrame.Position = UDim2.new(0.5, -110, 0.5, -89)
-    mainFrame.BackgroundColor3 = colors.base
-    mainFrame.BorderSizePixel = 0
-    mainFrame.ClipsDescendants = true
-    mainFrame.Parent = screenGui
+    local bar = Instance.new("Frame")
+    bar.Name = "FlipBar"
+    bar.Size = UDim2.new(0, panelWidth, 0, panelHeight)
+    bar.Position = UDim2.new(0.5, -panelWidth / 2, 0, 44)
+    bar.BackgroundColor3 = colors.base
+    bar.BackgroundTransparency = 0.08
+    bar.BorderSizePixel = 0
+    bar.Active = true
+    bar.Parent = screenGui
 
-    local mainCorner = Instance.new("UICorner")
-    mainCorner.CornerRadius = UDim.new(0, 10)
-    mainCorner.Parent = mainFrame
+    local barCorner = Instance.new("UICorner")
+    barCorner.CornerRadius = UDim.new(0, 4)
+    barCorner.Parent = bar
 
-    local mainStroke = Instance.new("UIStroke")
-    mainStroke.Color = colors.outline
-    mainStroke.Thickness = 2
-    mainStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-    mainStroke.Parent = mainFrame
+    local barStroke = Instance.new("UIStroke")
+    barStroke.Color = colors.outline
+    barStroke.Transparency = 0.84
+    barStroke.Thickness = 1
+    barStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    barStroke.Parent = bar
 
-    local titleBarFrame = Instance.new("Frame")
-    titleBarFrame.Name = "TitleBarFrame"
-    titleBarFrame.Size = UDim2.new(1, 0, 0, 35)
-    titleBarFrame.BackgroundColor3 = colors.mantle
-    titleBarFrame.BorderSizePixel = 0
-    titleBarFrame.Active = true
-    titleBarFrame.ClipsDescendants = true
-    titleBarFrame.Parent = mainFrame
+    local padding = Instance.new("UIPadding")
+    padding.PaddingLeft = UDim.new(0, 4)
+    padding.PaddingRight = UDim.new(0, 4)
+    padding.PaddingTop = UDim.new(0, 3)
+    padding.PaddingBottom = UDim.new(0, 3)
+    padding.Parent = bar
 
-    local titleBarCorner = Instance.new("UICorner")
-    titleBarCorner.CornerRadius = UDim.new(0, 10)
-    titleBarCorner.Parent = titleBarFrame
+    local layout = Instance.new("UIListLayout")
+    layout.FillDirection = Enum.FillDirection.Horizontal
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.VerticalAlignment = Enum.VerticalAlignment.Center
+    layout.Padding = UDim.new(0, 3)
+    layout.Parent = bar
 
-    local bottomCornerRectifier = Instance.new("Frame")
-    bottomCornerRectifier.Name = "BottomCornerRectifier"
-    bottomCornerRectifier.Parent = titleBarFrame
-    bottomCornerRectifier.BackgroundColor3 = colors.mantle
-    bottomCornerRectifier.BorderSizePixel = 0
-    bottomCornerRectifier.ZIndex = 2
-    bottomCornerRectifier.Size = UDim2.new(1, 0, 0.5, 0)
-    bottomCornerRectifier.Position = UDim2.new(0, 0, 0.5, 0)
+    -- Tiny 2-column grip on the left; the whole bar is also draggable.
+    local grip = Instance.new("Frame")
+    grip.Name = "Grip"
+    grip.LayoutOrder = 1
+    grip.Size = UDim2.new(0, 6, 0, 22)
+    grip.BackgroundTransparency = 1
+    grip.Parent = bar
+    for col = 0, 1 do
+        for row = 0, 2 do
+            local dot = Instance.new("Frame")
+            dot.Name = "Dot"
+            dot.Size = UDim2.new(0, 2, 0, 2)
+            dot.Position = UDim2.new(0, col * 4, 0, 3 + row * 6)
+            dot.BackgroundColor3 = colors.muted
+            dot.BackgroundTransparency = 0.35
+            dot.BorderSizePixel = 0
+            dot.Parent = grip
+        end
+    end
 
-    local titleLabel = Instance.new("TextLabel")
-    titleLabel.Name = "TitleLabel"
-    titleLabel.Size = UDim2.new(1, -45, 1, 0)
-    titleLabel.Position = UDim2.new(0, 12, 0, 0)
-    titleLabel.BackgroundTransparency = 1
-    titleLabel.Text = "Flip"
-    titleLabel.TextColor3 = colors.text
-    titleLabel.Font = Enum.Font.GothamBold
-    titleLabel.TextSize = 22
-    titleLabel.TextXAlignment = Enum.TextXAlignment.Left
-    titleLabel.ZIndex = 3
-    titleLabel.Parent = titleBarFrame
+    local modeButtons = {}
+    local hovered = {}
 
-    local collapseButton = Instance.new("TextButton")
-    collapseButton.Name = "CollapseButton"
-    collapseButton.Size = UDim2.new(0, 22, 0, 22)
-    collapseButton.Position = UDim2.new(1, -28, 0.5, -11)
-    collapseButton.BackgroundTransparency = 1
-    collapseButton.Text = "-"
-    collapseButton.TextColor3 = colors.subtext1
-    collapseButton.Font = Enum.Font.GothamBold
-    collapseButton.TextSize = 20
-    collapseButton.ZIndex = 3
-    collapseButton.Parent = titleBarFrame
+    local function styleModeButton(button, isActive)
+        if isActive then
+            button.BackgroundTransparency = 0
+            button.BackgroundColor3 = colors.activeBg
+            button.TextColor3 = colors.activeText
+        elseif hovered[button] then
+            button.BackgroundTransparency = 0.88
+            button.BackgroundColor3 = colors.outline
+            button.TextColor3 = colors.text
+        else
+            button.BackgroundTransparency = 1
+            button.TextColor3 = colors.muted
+        end
+    end
 
-    local divider = Instance.new("Frame")
-    divider.Name = "DividerLine"
-    divider.Parent = mainFrame
-    divider.BackgroundColor3 = colors.outline
-    divider.BorderSizePixel = 0
-    divider.Size = UDim2.new(1, 0, 0, 2)
-    divider.Position = UDim2.new(0, 0, 0, 35)
-    divider.ZIndex = 2
-
-    local content = Instance.new("Frame")
-    content.Name = "Content"
-    content.Position = UDim2.new(0, 10, 0, 45)
-    content.Size = UDim2.new(1, -20, 0, expandedHeight - 55)
-    content.BackgroundTransparency = 1
-    content.Parent = mainFrame
-
-    local modeRow = Instance.new("Frame")
-    modeRow.Name = "ModeRow"
-    modeRow.Size = UDim2.new(1, 0, 0, 34)
-    modeRow.BackgroundTransparency = 1
-    modeRow.Parent = content
-
-    local modeLayout = Instance.new("UIListLayout")
-    modeLayout.FillDirection = Enum.FillDirection.Horizontal
-    modeLayout.SortOrder = Enum.SortOrder.LayoutOrder
-    modeLayout.Padding = UDim.new(0, 8)
-    modeLayout.Parent = modeRow
-
-    local function makeModeButton(name, text, order, modeValue)
+    local function makeModeButton(name, text, order, width, modeValue)
         local button = Instance.new("TextButton")
         button.Name = name
         button.LayoutOrder = order
-        button.Size = UDim2.new(0.5, -4, 1, 0)
-        button.BackgroundColor3 = colors.surface0
+        button.Size = UDim2.new(0, width, 0, 22)
+        button.BackgroundTransparency = 1
+        button.BorderSizePixel = 0
         button.Text = text
-        button.TextColor3 = colors.text
-        button.TextSize = 15
-        button.Font = Enum.Font.GothamBold
+        button.TextColor3 = colors.muted
+        button.TextSize = 10
+        button.Font = Enum.Font.RobotoMono
         button.AutoButtonColor = false
-        button.Parent = modeRow
+        button.Parent = bar
 
         local corner = Instance.new("UICorner")
-        corner.CornerRadius = UDim.new(0, 8)
+        corner.CornerRadius = UDim.new(0, 3)
         corner.Parent = button
 
         track(button.MouseButton1Click:Connect(function()
@@ -282,78 +291,87 @@ local function buildGui()
             if Runtime.refreshMode then Runtime.refreshMode() end
         end))
         track(button.MouseEnter:Connect(function()
-            if CONFIG.Mode ~= modeValue then
-                TweenService:Create(button, TweenInfo.new(0.15), {BackgroundColor3 = colors.overlay2}):Play()
-            end
+            hovered[button] = true
+            styleModeButton(button, CONFIG.Mode == modeValue)
         end))
         track(button.MouseLeave:Connect(function()
-            if CONFIG.Mode ~= modeValue then
-                TweenService:Create(button, TweenInfo.new(0.15), {BackgroundColor3 = colors.surface0}):Play()
-            end
+            hovered[button] = nil
+            styleModeButton(button, CONFIG.Mode == modeValue)
         end))
+
+        modeButtons[modeValue] = button
         return button
     end
 
-    local frontButton = makeModeButton("FrontflipButton", "Frontflip", 1, "Frontflip")
-    local backButton = makeModeButton("BackflipButton", "Backflip", 2, "Backflip")
-
-    local hintLabel = Instance.new("TextLabel")
-    hintLabel.Name = "HintLabel"
-    hintLabel.Size = UDim2.new(1, 0, 0, 22)
-    hintLabel.Position = UDim2.new(0, 0, 0, 44)
-    hintLabel.BackgroundTransparency = 1
-    hintLabel.Text = "Space = selected flip   |   K = hide GUI"
-    hintLabel.TextColor3 = colors.subtext1
-    hintLabel.Font = Enum.Font.Gotham
-    hintLabel.TextSize = 12
-    hintLabel.TextXAlignment = Enum.TextXAlignment.Left
-    hintLabel.Parent = content
+    makeModeButton("FrontflipButton", "FRONT", 2, 42, "Frontflip")
+    makeModeButton("BackflipButton", "BACK", 3, 40, "Backflip")
 
     local actionButton = Instance.new("TextButton")
     actionButton.Name = "FlipNowButton"
-    actionButton.Size = UDim2.new(1, 0, 0, 30)
-    actionButton.Position = UDim2.new(0, 0, 0, 74)
-    actionButton.BackgroundColor3 = colors.surface0
-    actionButton.Text = "Flip now"
+    actionButton.LayoutOrder = 4
+    actionButton.Size = UDim2.new(0, 38, 0, 22)
+    actionButton.BackgroundTransparency = 1
+    actionButton.BorderSizePixel = 0
+    actionButton.Text = "FLIP"
     actionButton.TextColor3 = colors.text
-    actionButton.TextSize = 15
-    actionButton.Font = Enum.Font.Gotham
+    actionButton.TextSize = 10
+    actionButton.Font = Enum.Font.RobotoMono
     actionButton.AutoButtonColor = false
-    actionButton.Parent = content
+    actionButton.Parent = bar
 
     local actionCorner = Instance.new("UICorner")
-    actionCorner.CornerRadius = UDim.new(0, 8)
+    actionCorner.CornerRadius = UDim.new(0, 3)
     actionCorner.Parent = actionButton
 
+    local actionHovered = false
+    local function styleActionButton()
+        if actionHovered then
+            actionButton.BackgroundTransparency = 0.88
+            actionButton.BackgroundColor3 = colors.outline
+        else
+            actionButton.BackgroundTransparency = 1
+        end
+    end
     track(actionButton.MouseButton1Click:Connect(function()
         triggerFlip()
     end))
     track(actionButton.MouseEnter:Connect(function()
-        TweenService:Create(actionButton, TweenInfo.new(0.15), {BackgroundColor3 = colors.overlay2}):Play()
+        actionHovered = true
+        styleActionButton()
     end))
     track(actionButton.MouseLeave:Connect(function()
-        TweenService:Create(actionButton, TweenInfo.new(0.15), {BackgroundColor3 = colors.surface0}):Play()
+        actionHovered = false
+        styleActionButton()
     end))
 
+    local hideHint = Instance.new("TextLabel")
+    hideHint.Name = "HideHint"
+    hideHint.LayoutOrder = 5
+    hideHint.Size = UDim2.new(0, 8, 0, 22)
+    hideHint.BackgroundTransparency = 1
+    hideHint.Text = "K"
+    hideHint.TextColor3 = colors.muted
+    hideHint.TextTransparency = 0.25
+    hideHint.TextSize = 9
+    hideHint.Font = Enum.Font.RobotoMono
+    hideHint.Parent = bar
+
     Runtime.refreshMode = function()
-        local frontOn = CONFIG.Mode == "Frontflip"
-        frontButton.BackgroundColor3 = frontOn and colors.green or colors.surface0
-        frontButton.TextColor3 = frontOn and colors.mantle or colors.text
-        backButton.BackgroundColor3 = (not frontOn) and colors.red or colors.surface0
-        backButton.TextColor3 = (not frontOn) and colors.mantle or colors.text
-        actionButton.Text = "Flip now (" .. CONFIG.Mode .. ")"
+        for value, button in pairs(modeButtons) do
+            styleModeButton(button, CONFIG.Mode == value)
+        end
     end
     Runtime.refreshMode()
 
     local isDragging = false
     local dragStart, startPos
 
-    track(titleBarFrame.InputBegan:Connect(function(input)
+    track(bar.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1
             or input.UserInputType == Enum.UserInputType.Touch then
             isDragging = true
             dragStart = input.Position
-            startPos = mainFrame.AbsolutePosition
+            startPos = bar.AbsolutePosition
         end
     end))
 
@@ -361,7 +379,7 @@ local function buildGui()
         if isDragging and (input.UserInputType == Enum.UserInputType.MouseMovement
             or input.UserInputType == Enum.UserInputType.Touch) then
             local delta = input.Position - dragStart
-            mainFrame.Position = UDim2.fromOffset(startPos.X + delta.X, startPos.Y + delta.Y)
+            bar.Position = UDim2.fromOffset(startPos.X + delta.X, startPos.Y + delta.Y)
         end
     end))
 
@@ -370,35 +388,6 @@ local function buildGui()
             or input.UserInputType == Enum.UserInputType.Touch then
             isDragging = false
         end
-    end))
-
-    local function toggleCollapse()
-        isDragging = false
-        isCollapsed = not isCollapsed
-        local targetSize
-        if isCollapsed then
-            targetSize = UDim2.new(0, 220, 0, 35)
-            divider.Visible = false
-            content.Visible = false
-            bottomCornerRectifier.Visible = false
-            collapseButton.Text = "+"
-        else
-            targetSize = UDim2.new(0, 220, 0, expandedHeight)
-            divider.Visible = true
-            content.Visible = true
-            bottomCornerRectifier.Visible = true
-            collapseButton.Text = "-"
-        end
-        TweenService:Create(mainFrame, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-            {Size = targetSize}):Play()
-    end
-
-    track(collapseButton.MouseButton1Click:Connect(toggleCollapse))
-    track(collapseButton.MouseEnter:Connect(function()
-        collapseButton.TextColor3 = colors.red
-    end))
-    track(collapseButton.MouseLeave:Connect(function()
-        collapseButton.TextColor3 = colors.subtext1
     end))
 
     return screenGui
