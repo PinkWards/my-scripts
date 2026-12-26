@@ -6,7 +6,7 @@
 local CONFIG = {
     Enabled = true,
     Mode = "Backflip",          -- "Backflip" or "Frontflip"
-    FlipDuration = 0.4,         -- seconds for the full 360-degree rotation
+    FlipDuration = 0.5,         -- seconds for the full 360-degree rotation
     Cooldown = 0.15,            -- pause after a flip so spam never stacks rotations
     JumpKey = Enum.KeyCode.Space,
     ToggleGuiKey = Enum.KeyCode.K,
@@ -32,6 +32,7 @@ local Runtime = {
     alive = true,
     flipping = false,
     lastFlipEnd = 0,
+    spaceHeld = false,
     connections = {},
     screenGui = nil,
     refreshMode = nil,
@@ -55,12 +56,33 @@ end
 
 -- FallAnim carries root motion that twists the torso back relative to the
 -- root, which cancels the spin visually from the apex onward. Stop it while
--- the flip runs so the rig stays rigid to the rotated root; JumpAnim is left
--- alone so the body keeps a normal pose instead of freezing.
+-- the flip runs so the rig stays rigid to the rotated root.
 local function stopFallAnim(animator)
     if not animator then return end
     for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
         if track.Name == "FallAnim" then
+            pcall(function() track:Stop(0) end)
+        end
+    end
+end
+
+-- The original flip spun the character in the default sit pose. Play that
+-- same pose as a track on top of the spin instead of setting Humanoid.Sit,
+-- which Seated-locked the character after landing and on balloon jumps.
+local function getSitAnimation(character)
+    local animate = character:FindFirstChild("Animate")
+    local sit = animate and animate:FindFirstChild("sit")
+    local anim = sit and sit:FindFirstChild("SitAnim")
+    if anim and anim:IsA("Animation") then
+        return anim
+    end
+    return nil
+end
+
+local function stopOtherTracks(animator, keep)
+    if not animator then return end
+    for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+        if track ~= keep then
             pcall(function() track:Stop(0) end)
         end
     end
@@ -89,6 +111,8 @@ local function doFlip(direction)
     local lastAt = os.clock()
     local oldAutoRotate = humanoid.AutoRotate
     local animator = humanoid:FindFirstChildOfClass("Animator")
+    local character = localPlayer.Character
+    local sitTrack = nil
 
     local base = hrp.CFrame
     local flat = Vector3.new(base.LookVector.X, 0, base.LookVector.Z)
@@ -98,6 +122,16 @@ local function doFlip(direction)
     pcall(function()
         humanoid.AutoRotate = false
         humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+
+        if animator and character then
+            local sitAnim = getSitAnimation(character)
+            if sitAnim then
+                sitTrack = animator:LoadAnimation(sitAnim)
+                sitTrack.Priority = Enum.AnimationPriority.Action
+                sitTrack.Looped = true
+                sitTrack:Play(0, 1, 1)
+            end
+        end
 
         -- Hold FallAnim off from launch until touchdown. It can restart at any
         -- point in the descent; once it plays, its root motion twists the torso
@@ -114,7 +148,15 @@ local function doFlip(direction)
                 angle = angle + step
                 hrp.CFrame = CFrame.new(hrp.Position) * (yaw * CFrame.Angles(sign * angle, 0, 0))
             end
-            stopFallAnim(animator)
+            if sitTrack then
+                if sitTrack.IsPlaying then
+                    stopOtherTracks(animator, sitTrack)
+                else
+                    pcall(function() sitTrack:Play(0, 1, 1) end)
+                end
+            else
+                stopFallAnim(animator)
+            end
             local state = humanoid:GetState()
             if angle >= total and humanoid.FloorMaterial ~= Enum.Material.Air
                 and state ~= Enum.HumanoidStateType.Jumping
@@ -131,6 +173,9 @@ local function doFlip(direction)
         pcall(function()
             hrp.CFrame = CFrame.new(hrp.Position) * yaw
         end)
+    end
+    if sitTrack then
+        pcall(function() sitTrack:Stop(0) end)
     end
     if humanoid.Parent then
         pcall(function() humanoid.AutoRotate = oldAutoRotate end)
@@ -149,18 +194,39 @@ end
 
 -- High-priority CAS bind sinks the default Space jump; when the flip runs,
 -- its own ChangeState("Jumping") is the only jump animation that plays.
+-- Holding Space keeps spaceHeld set, and the RenderStepped watcher below
+-- re-triggers on every touchdown so hold-jump chains flips like vanilla jump.
 local function onSpaceAction(actionName, inputState, inputObject)
     if UserInputService:GetFocusedTextBox() then
+        Runtime.spaceHeld = false
         return Enum.ContextActionResult.Pass
     end
     if not CONFIG.Enabled then
+        Runtime.spaceHeld = false
         return Enum.ContextActionResult.Pass
     end
     if inputState == Enum.UserInputState.Begin then
+        Runtime.spaceHeld = true
         triggerFlip()
+    else
+        Runtime.spaceHeld = false
     end
     return Enum.ContextActionResult.Sink
 end
+
+local function holdJumpStep()
+    if not Runtime.spaceHeld or not CONFIG.Enabled or Runtime.flipping then return end
+    if os.clock() - Runtime.lastFlipEnd < CONFIG.Cooldown then return end
+    local _, humanoid, hrp = getCharacterParts()
+    if not humanoid or not hrp then return end
+    if humanoid.Health <= 0 then return end
+    if humanoid:GetState() ~= Enum.HumanoidStateType.Running then return end
+    if humanoid.FloorMaterial == Enum.Material.Air then return end
+    if humanoid.Sit or humanoid.PlatformStand then return end
+    triggerFlip()
+end
+
+track(RunService.RenderStepped:Connect(holdJumpStep))
 
 local function bindSpace()
     ContextActionService:BindActionAtPriority(
@@ -425,6 +491,7 @@ bindSpace()
 local function shutdown()
     if not Runtime.alive then return end
     Runtime.alive = false
+    Runtime.spaceHeld = false
     unbindSpace()
     for _, conn in ipairs(Runtime.connections) do
         pcall(function() conn:Disconnect() end)
@@ -458,6 +525,9 @@ local API = {
     toggleGui = toggleGui,
     setEnabled = function(on)
         CONFIG.Enabled = on and true or false
+        if not CONFIG.Enabled then
+            Runtime.spaceHeld = false
+        end
         if CONFIG.Enabled then
             bindSpace()
         else
