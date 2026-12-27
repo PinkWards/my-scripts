@@ -50,6 +50,9 @@ local CONFIG = {
     HopSeen = {},              -- array of job ids already visited/attempted (capped)
     LastJobId = nil,           -- the job we were in when the last hop fired
     PendingHop = false,        -- last action was a hop; verified on the next load
+    PrivateServerMode = nil,   -- true = sweeps/hops stay in the saved private server; nil/false = public pool
+    PrivateServerId = nil,     -- remembered VIP server id, captured on load inside a private server
+    PrivateServerOwnerId = 0,  -- UserId that owns the remembered private server
     FpsBooster = true,         -- AFK roaming perf: 30fps cap, shadows/effects off, light stream sweep, distant horses de-animated (all restored on toggle-off)
     AfkExploreMinRarities = {Epic = true, Legendary = true, Mythic = true, Divine = true, Secret = true, Luminous = true, Event = true, Exclusive = true, Developer = true}, -- Highest mode: keep exploring until one of these tiers is around (empty = any)
     LassoFollowDist = 14,      -- studs to hold from the horse while it runs (snap range is 28)
@@ -155,6 +158,9 @@ local function saveEspConfig()
             HopSeen = CONFIG.HopSeen,
             LastJobId = CONFIG.LastJobId,
             PendingHop = CONFIG.PendingHop,
+            PrivateServerMode = CONFIG.PrivateServerMode,
+            PrivateServerId = CONFIG.PrivateServerId,
+            PrivateServerOwnerId = CONFIG.PrivateServerOwnerId,
             WildHuntAuto = CONFIG.WildHuntAuto,
         }))
     end)
@@ -253,6 +259,9 @@ local function loadEspConfig()
     end
     if type(data.LastJobId) == "string" and #data.LastJobId > 8 then CONFIG.LastJobId = data.LastJobId end
     if type(data.PendingHop) == "boolean" then CONFIG.PendingHop = data.PendingHop end
+    if type(data.PrivateServerMode) == "boolean" then CONFIG.PrivateServerMode = data.PrivateServerMode end
+    if type(data.PrivateServerId) == "string" and #data.PrivateServerId > 4 then CONFIG.PrivateServerId = data.PrivateServerId end
+    if type(data.PrivateServerOwnerId) == "number" then CONFIG.PrivateServerOwnerId = data.PrivateServerOwnerId end
     if type(data.WildHuntAuto) == "boolean" then CONFIG.WildHuntAuto = data.WildHuntAuto end
     -- A persisted profile flag has to win over persisted sets. The GUI writes
     -- Rarities/AfkHuntRarities on its own and never touches SecretOnly, so the
@@ -276,6 +285,118 @@ local function loadEspConfig()
 end
 
 loadEspConfig()
+
+-- ============ PRIVATE SERVER ============ --
+-- game.PrivateServerId / PrivateServerOwnerId are server-side properties: the
+-- engine does not replicate them to clients, so reading game.PrivateServerId
+-- from an exploit thread returns "" even when you are inside a VIP server.
+-- The routing id is the private server access code (a GUID, identical to
+-- DataModel.PrivateServerId since the 2026 TeleportOptions.VipServerId flow),
+-- captured from the first source that has it:
+--   1. game.PrivateServerId when the engine exposes it,
+--   2. executor workspace file sunlit_private_server.txt (bare code or link),
+--   3. CONFIG.PrivateServerId persisted by setPrivateServerId / rejoin.
+local PRIVATE_SERVER_FILE = "sunlit_private_server.txt"
+local PRIVATE_ID_PATTERN = "^[%w%-]+$"
+
+local function normalizePrivateId(raw)
+    if type(raw) ~= "string" then return nil end
+    local s = raw:match("^%s*(.-)%s*$")
+    if type(s) ~= "string" or #s < 8 or #s > 80 then return nil end
+    if not s:match(PRIVATE_ID_PATTERN) then return nil end
+    return s
+end
+
+local function currentPrivateServerId()
+    local ok, id = pcall(function() return game.PrivateServerId end)
+    if ok then
+        id = normalizePrivateId(id)
+        if id then return id end
+    end
+    return nil
+end
+
+local function isPrivateServer()
+    return currentPrivateServerId() ~= nil
+end
+
+local function readPrivateServerFile()
+    if type(readfile) ~= "function" then return nil end
+    local ok, data = pcall(readfile, PRIVATE_SERVER_FILE)
+    if not ok or type(data) ~= "string" then return nil end
+    -- a bare code, a share link, or a PlaceLauncher URL all work
+    local code = data:match("[?&]privateServerLinkCode=([%w%-]+)")
+        or data:match("[?&]accessCode=([%w%-]+)")
+        or data:match("([%w%-]+)%s*$")
+    return normalizePrivateId(code)
+end
+
+-- A file the user wrote is the freshest declaration of which server is theirs;
+-- CONFIG is only overwritten when the file carries a valid code.
+local function loadPrivateServerFile()
+    local id = readPrivateServerFile()
+    if not id then return false end
+    local changed = CONFIG.PrivateServerId ~= id
+    CONFIG.PrivateServerId = id
+    if CONFIG.PrivateServerMode == nil then
+        CONFIG.PrivateServerMode = true
+        changed = true
+    end
+    if changed then saveEspConfig() end
+    return true
+end
+
+-- Capture from the engine when the build exposes it; a saved on/off choice is
+-- never overwritten.
+local function rememberPrivateServer()
+    local id = currentPrivateServerId()
+    if not id then return false end
+    local changed = CONFIG.PrivateServerId ~= id
+    CONFIG.PrivateServerId = id
+    local okOwner, owner = pcall(function() return game.PrivateServerOwnerId end)
+    if okOwner then CONFIG.PrivateServerOwnerId = tonumber(owner) or 0 end
+    if CONFIG.PrivateServerMode == nil then
+        CONFIG.PrivateServerMode = true
+        changed = true
+    end
+    if changed then saveEspConfig() end
+    return true
+end
+
+local function setPrivateServerId(raw, opts)
+    local id = normalizePrivateId(raw)
+    if not id then return false, "not a private server id / access code" end
+    CONFIG.PrivateServerId = id
+    CONFIG.PrivateServerMode = true
+    saveEspConfig()
+    if not (opts and opts.file == false) and type(writefile) == "function" then
+        pcall(writefile, PRIVATE_SERVER_FILE, id .. "\n")
+    end
+    return true
+end
+
+local function privateModeActive()
+    return CONFIG.PrivateServerMode == true
+        and (currentPrivateServerId() ~= nil or CONFIG.PrivateServerId ~= nil)
+end
+
+local function privateServerInfo()
+    local here = currentPrivateServerId()
+    local saved = CONFIG.PrivateServerId
+    local src = "none"
+    if saved then
+        src = readPrivateServerFile() == saved and "file" or "config"
+    end
+    local mine = here ~= nil and CONFIG.PrivateServerOwnerId ~= 0
+        and CONFIG.PrivateServerOwnerId == player.UserId
+    return string.format("inPrivate=%s here=%s saved=%s src=%s mine=%s mode=%s",
+        tostring(here ~= nil), here and here:sub(1, 8) or "none",
+        saved and saved:sub(1, 8) or "none", src,
+        tostring(mine), tostring(CONFIG.PrivateServerMode == true))
+end
+
+rememberPrivateServer()
+loadPrivateServerFile()
 
 local Runtime = {alive = true, connections = {}, scanThread = nil, guiThread = nil, streamThread = nil, afkThread = nil}
 local guiWindow = nil
@@ -1912,7 +2033,12 @@ end
 -- The script has to come back on its own after the hop. queue_on_teleport is
 -- the executor hook for that; without it the autoexec loader is the fallback.
 local function queueRerunOnJoin()
-    local loader = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/PinkWards/my-scripts/main/SunlitMeadowESP.lua", true))()'
+    -- Prefer the workspace copy (kept current beside sunlit_private_server.txt):
+    -- it survives teleports on disk and may carry local-only changes such as
+    -- private-server support that the GitHub mirror does not have yet.
+    local loader = 'local ok, src = pcall(readfile, "SunlitMeadowESP.lua"); '
+        .. 'if ok and type(src) == "string" and #src > 1000 then return assert(loadstring(src))() end; '
+        .. 'return assert(loadstring(game:HttpGet("https://raw.githubusercontent.com/PinkWards/my-scripts/main/SunlitMeadowESP.lua", true)))()'
     -- appended, never a literal with possible nils: a hole in the first
     -- position stops ipairs before it ever reaches a real function
     local candidates = {}
@@ -1939,8 +2065,82 @@ end
 -- which is why the same job id used to print over and over.
 local hopInFlight = false
 
+-- Rejoin the saved private server. TeleportOptions.VipServerId is the modern
+-- VIP routing field (only one routing field may be set; VipServerId = the
+-- DataModel.PrivateServerId of the target). TeleportToPlaceInstance by JobId
+-- and a plain Teleport are the fallbacks. PendingHop stays false: a private
+-- rejoin can land back in the same JobId, and verifyLanding would otherwise
+-- re-fire the hop forever.
+local function rejoinPrivateServer(reason)
+    if hopInFlight then return false end
+    local id = currentPrivateServerId() or CONFIG.PrivateServerId
+    if not id then
+        print("[SunlitESP] no private server remembered - join your private server once to capture it")
+        return false
+    end
+    local queued = queueRerunOnJoin()
+    print(string.format("[SunlitESP] %s -> private server %s (%s)%s",
+        tostring(reason or "rejoin"), id:sub(1, 8),
+        currentPrivateServerId() and "here" or "remembered",
+        queued and " (re-run queued)" or " (autoexec loader resumes on join)"))
+    CONFIG.PrivateServerId = id
+    CONFIG.PendingHop = false
+    CONFIG.LastJobId = nil
+    markJobSeen(game.JobId)
+    saveEspConfig()
+
+    local TS = game:GetService("TeleportService")
+    local attempts = {}
+    if type(TS.TeleportAsync) == "function" then
+        attempts[#attempts + 1] = function()
+            local opts = Instance.new("TeleportOptions")
+            opts.VipServerId = id
+            return TS:TeleportAsync(game.PlaceId, {player}, opts)
+        end
+    end
+    if type(TS.TeleportToPrivateServer) == "function" then
+        attempts[#attempts + 1] = function()
+            return TS:TeleportToPrivateServer(game.PlaceId, id, {player})
+        end
+    end
+    local hereJob = game.JobId
+    if type(hereJob) == "string" and #hereJob > 8 and currentPrivateServerId() then
+        attempts[#attempts + 1] = function()
+            return TS:TeleportToPlaceInstance(game.PlaceId, hereJob, player)
+        end
+    end
+    attempts[#attempts + 1] = function() return TS:Teleport(game.PlaceId, player) end
+
+    -- A VIP teleport that is refused fires TeleportInitFailed instead of
+    -- throwing; without this the in-flight guard would stay stuck forever.
+    if type(TS.TeleportInitFailed) == "Event" then
+        local conn
+        conn = TS.TeleportInitFailed:Connect(function(_, result, errMsg)
+            hopInFlight = false
+            print(string.format("[SunlitESP] private rejoin rejected (%s): %s",
+                tostring(result), tostring(errMsg)))
+            pcall(function() conn:Disconnect() end)
+        end)
+        table.insert(Runtime.connections, conn)
+    end
+
+    local lastErr = nil
+    hopInFlight = true
+    local accepted = false
+    for _, attempt in ipairs(attempts) do
+        local ok, err = pcall(attempt)
+        if ok then accepted = true break end
+        lastErr = err
+    end
+    if accepted then return true end
+    hopInFlight = false
+    print("[SunlitESP] private rejoin failed: " .. tostring(lastErr))
+    return false
+end
+
 local function hopServer(reason)
     if hopInFlight then return false end
+    if privateModeActive() then return rejoinPrivateServer(reason) end
     local job, why, candidates = freshServerJobId()
     local queued = queueRerunOnJoin()
     if job then
@@ -2014,6 +2214,9 @@ local function verifyLanding()
 end
 
 local function hopLedgerInfo()
+    if privateModeActive() then
+        return string.format("%s ledger=%d", privateServerInfo(), #CONFIG.HopSeen)
+    end
     local here = game.JobId
     local fresh, why, candidates = freshServerJobId()
     return string.format("here=%s seen=%s ledger=%d fresh=%s candidates=%s%s",
@@ -2034,6 +2237,7 @@ end
 
 local function maybeAutoHop()
     if not CONFIG.AutoHopEnabled then return end
+    if privateModeActive() then return end -- stay inside the private server; rejoin is manual
     if game.PlaceId ~= 78513108392366 then return end
     if hopInFlight then return end -- a teleport is already in handshake
     if afk.catchId then return end -- never interrupt a catch in progress
@@ -2627,6 +2831,24 @@ local API = {
     hopNow = function() return hopServer("manual hop") end,
     hopLedgerInfo = function() return hopLedgerInfo() end,
     resetHopLedger = function() return resetHopLedger() end,
+    rejoinPrivate = function() return rejoinPrivateServer("api rejoin") end,
+    privateServerInfo = function() return privateServerInfo() end,
+    setPrivateServerMode = function(on)
+        CONFIG.PrivateServerMode = on and true or false
+        if CONFIG.PrivateServerMode then rememberPrivateServer() end
+        saveEspConfig()
+        print("[SunlitESP] Private Server Mode " .. (CONFIG.PrivateServerMode and "ON" or "OFF") .. " - " .. privateServerInfo())
+        return CONFIG.PrivateServerMode
+    end,
+    setPrivateServerId = function(id)
+        local ok, err = setPrivateServerId(id)
+        if ok then
+            print("[SunlitESP] private server id stored (" .. CONFIG.PrivateServerId:sub(1, 8) .. ") - " .. privateServerInfo())
+        else
+            print("[SunlitESP] setPrivateServerId rejected: " .. tostring(err))
+        end
+        return ok
+    end,
     diag = function()
         local now = os.clock()
         local errs = {}
@@ -3161,10 +3383,34 @@ local function buildGui()
         end,
     })
 
+    afkTab:Toggle({
+        Title = "Private Server Mode",
+        Desc = "Find and farm in your own private server: hop/rejoin stays in it instead of moving to public servers",
+        Value = CONFIG.PrivateServerMode == true,
+        Callback = function(state)
+            CONFIG.PrivateServerMode = state
+            if state and currentPrivateServerId() then rememberPrivateServer() end
+            saveEspConfig()
+            print("[SunlitESP] Private Server Mode " .. (state and "ON" or "OFF") .. " - " .. privateServerInfo())
+        end,
+    })
+
+    afkTab:Button({
+        Title = "Rejoin Private Server",
+        Icon = "forward",
+        Desc = "Teleport back into your private server (id from game.PrivateServerId, sunlit_private_server.txt, or SunlitESP.setPrivateServerId)",
+        Callback = function()
+            print("[SunlitESP] " .. privateServerInfo())
+            if not rejoinPrivateServer("manual rejoin") then
+                print("[SunlitESP] rejoin refused - see the line above")
+            end
+        end,
+    })
+
     afkTab:Button({
         Title = "Hop Now",
         Icon = "forward",
-        Desc = "Leave for a job the ledger has never seen, ignoring the sweep gate",
+        Desc = "Leave for a job the ledger has never seen, ignoring the sweep gate (Private Server Mode rejoins your private server instead)",
         Callback = function()
             local info = hopLedgerInfo()
             print("[SunlitESP] " .. info)
@@ -3639,4 +3885,4 @@ Runtime.afkThread = task.spawn(function()
 end)
 pcall(function() rescan(false) end)
 
-print("[SunlitESP] loaded - mini GUI (WindUI) | getgenv().SunlitESP.list()")
+print("[SunlitESP] loaded - mini GUI (WindUI) | getgenv().SunlitESP.list() | " .. privateServerInfo())
