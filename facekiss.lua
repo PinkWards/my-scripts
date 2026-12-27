@@ -13,7 +13,7 @@ local HEIGHT_OFFSET  = 1
 local THRUST_DIST   = 2.0
 local THRUST_FREQ   = 25
 local LERP_SPEED    = 40
-local TOGGLE_KEY    = Enum.KeyCode.Z
+local TOGGLE_KEY    = Enum.KeyCode.F8
 
 -- State
 local isActive        = false
@@ -39,14 +39,17 @@ end
 -- Noclip  (FIXED)
 -- ══════════════════════════════════════
 local function startNoclip()
-    if noclipConn then noclipConn:Disconnect() end
+    if noclipConn then
+        noclipConn:Disconnect()
+        noclipConn = nil
+    end
 
-    -- Save original CanCollide states ONCE before we start zeroing them
-    table.clear(savedCanCollide)
+    -- Save each part's original CanCollide once; restarting noclip on the same
+    -- character must not overwrite the saved value with the already-zeroed one.
     local char = LocalPlayer.Character
     if char then
         for _, part in ipairs(char:GetDescendants()) do
-            if part:IsA("BasePart") then
+            if part:IsA("BasePart") and savedCanCollide[part] == nil then
                 savedCanCollide[part] = part.CanCollide
             end
         end
@@ -267,8 +270,11 @@ end))
 -- Respawn
 -- ══════════════════════════════════════
 track(LocalPlayer.CharacterAdded:Connect(function(newChar)
-    newChar:WaitForChild("HumanoidRootPart")
+    -- Drop the old rig's noclip loop before the new character is touched, or
+    -- its first frames get zeroed and saved as if non-collide were original.
+    stopNoclip()
     if not isActive then return end
+    newChar:WaitForChild("HumanoidRootPart")
     task.wait(0.2)
     lock(newChar)
     startNoclip()
@@ -295,4 +301,4 @@ getgenv()._fk_cleanup = function()
     unlock(LocalPlayer.Character)
 end
 
-print("[FaceKiss] Ready — press Z to toggle")
+print("[FaceKiss] Ready — press F8 to toggle")
