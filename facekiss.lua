@@ -4,8 +4,16 @@ local RunService       = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local LocalPlayer      = Players.LocalPlayer
 
--- Cleanup previous execution
-if getgenv()._fk_cleanup then pcall(getgenv()._fk_cleanup) end
+-- Cleanup every previous execution, including leaked copies whose single
+-- _fk_cleanup slot was overwritten by a later run.
+local G = getgenv()
+local priorCleanups = G._fk_cleanups
+if type(priorCleanups) == "table" then
+    for i = #priorCleanups, 1, -1 do pcall(priorCleanups[i]) end
+    table.clear(priorCleanups)
+elseif type(G._fk_cleanup) == "function" then
+    pcall(G._fk_cleanup)
+end
 
 -- Config
 local FACE_OFFSET   = -0.7
@@ -99,6 +107,26 @@ local function repairNativeCollision(char)
         end
     end
 end
+
+-- While facekiss is not active, no copy of this script (old or new) is allowed
+-- to hold the rig non-collide against anchored map geometry.
+track(RunService.Stepped:Connect(function()
+    if isActive then return end
+    local char = LocalPlayer.Character
+    if not char then return end
+    local cp = char:FindFirstChild("CollisionPart")
+    if cp and cp:IsA("BasePart") then
+        if not cp.CanCollide then cp.CanCollide = true end
+        return
+    end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum and hum.RigType == Enum.HumanoidRigType.R6 then
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if hrp and hrp:IsA("BasePart") and not hrp.CanCollide then
+            hrp.CanCollide = true
+        end
+    end
+end))
 
 -- ══════════════════════════════════════
 -- Character Lock / Unlock
@@ -316,16 +344,27 @@ end))
 -- ══════════════════════════════════════
 -- Cleanup for re-execution
 -- ══════════════════════════════════════
-getgenv()._fk_cleanup = function()
+local function cleanup()
     isActive = false
-    getgenv().facekissactive = false
+    G.facekissactive = false
     for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
     table.clear(conns)
     mainConn = nil
+    noclipConn = nil
     stopNoclip()
     repairNativeCollision(LocalPlayer.Character)
     unlock(LocalPlayer.Character)
+    if G._fk_cleanup == cleanup then G._fk_cleanup = nil end
+    if type(G._fk_cleanups) == "table" then
+        for i = #G._fk_cleanups, 1, -1 do
+            if G._fk_cleanups[i] == cleanup then table.remove(G._fk_cleanups, i) end
+        end
+    end
 end
+
+G._fk_cleanup = cleanup
+if type(G._fk_cleanups) ~= "table" then G._fk_cleanups = {} end
+table.insert(G._fk_cleanups, cleanup)
 
 pcall(repairNativeCollision, LocalPlayer.Character)
 print("[FaceKiss] Ready — press F8 to toggle")

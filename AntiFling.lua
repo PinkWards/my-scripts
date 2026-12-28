@@ -1551,6 +1551,8 @@ local function ghostLoosePart(part, now)
     -- map/world geometry is never ghosted: a collapsing tower floor is not
     -- fling debris, and making it non-collide turns walls and floors into noclip
     if isMapPart(part) then return end
+    -- anchored geometry is a wall/floor by definition, never fling debris
+    if part.Anchored then return end
     -- every character rig belongs to a player, never to the loose-part guard:
     -- ghosting your own torso/root turns the loose guard into permanent noclip
     if underHumanoid(part) then return end
