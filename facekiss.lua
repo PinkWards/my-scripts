@@ -21,7 +21,7 @@ local HEIGHT_OFFSET  = 1
 local THRUST_DIST   = 2.0
 local THRUST_FREQ   = 25
 local LERP_SPEED    = 40
-local TOGGLE_KEY    = Enum.KeyCode.F8
+local TOGGLE_KEY    = Enum.KeyCode.Z
 
 -- State
 local isActive        = false
@@ -367,4 +367,4 @@ if type(G._fk_cleanups) ~= "table" then G._fk_cleanups = {} end
 table.insert(G._fk_cleanups, cleanup)
 
 pcall(repairNativeCollision, LocalPlayer.Character)
-print("[FaceKiss] Ready — press F8 to toggle")
+print("[FaceKiss] Ready — press Z to toggle")
