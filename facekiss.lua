@@ -79,9 +79,25 @@ local function stopNoclip()
         end
     end
     table.clear(savedCanCollide)
+end
 
-    -- ★ BuildRigFromAttachments() REMOVED — it was creating
-    --   duplicate Motor6D joints every call, corrupting physics.
+-- Legacy builds zeroed every rig part and then saved the zeroed value as the
+-- "original", leaving a character permanently non-collide with no active loop.
+-- Repair the engine collision proxy on load/respawn so re-running this script
+-- fixes a rig already damaged by an older copy instead of requiring a rejoin.
+local function repairNativeCollision(char)
+    if not char then return end
+    local cp = char:FindFirstChild("CollisionPart")
+    if cp and cp:IsA("BasePart") and not cp.CanCollide then
+        cp.CanCollide = true
+    end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum and hum.RigType == Enum.HumanoidRigType.R6 then
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if hrp and hrp:IsA("BasePart") and not hrp.CanCollide then
+            hrp.CanCollide = true
+        end
+    end
 end
 
 -- ══════════════════════════════════════
@@ -235,6 +251,7 @@ local function toggle()
         isActive = true
         getgenv().facekissactive = true
 
+        repairNativeCollision(LocalPlayer.Character)
         lock(LocalPlayer.Character)
         startNoclip()
 
@@ -273,9 +290,17 @@ track(LocalPlayer.CharacterAdded:Connect(function(newChar)
     -- Drop the old rig's noclip loop before the new character is touched, or
     -- its first frames get zeroed and saved as if non-collide were original.
     stopNoclip()
-    if not isActive then return end
+    if not isActive then
+        task.defer(function()
+            newChar:WaitForChild("HumanoidRootPart", 5)
+            task.wait(0.25)
+            repairNativeCollision(newChar)
+        end)
+        return
+    end
     newChar:WaitForChild("HumanoidRootPart")
     task.wait(0.2)
+    repairNativeCollision(newChar)
     lock(newChar)
     startNoclip()
     if isTargetAlive() then
@@ -298,7 +323,9 @@ getgenv()._fk_cleanup = function()
     table.clear(conns)
     mainConn = nil
     stopNoclip()
+    repairNativeCollision(LocalPlayer.Character)
     unlock(LocalPlayer.Character)
 end
 
+pcall(repairNativeCollision, LocalPlayer.Character)
 print("[FaceKiss] Ready — press F8 to toggle")

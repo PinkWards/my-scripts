@@ -1374,7 +1374,8 @@ local function scanStopIncoming(myChar, myRoot)
                     -- still held: counted for the ON log
                     heldNow = heldNow + 1
                 end
-            elseif not isCharDescendant(part, charSet) then
+            elseif not isCharDescendant(part, charSet)
+                and not (stormQuiet and isMapPart(part)) then
                 if not pinned and stopPinned[part] then
                     stopPinned[part] = nil
                     stopPinnedNum = math.max(0, stopPinnedNum - 1)
@@ -1547,6 +1548,12 @@ end
 -- collision on first ghost, keep the record's lastSeen fresh while the part is
 -- still a threat, and only write when the engine currently shows it solid.
 local function ghostLoosePart(part, now)
+    -- map/world geometry is never ghosted: a collapsing tower floor is not
+    -- fling debris, and making it non-collide turns walls and floors into noclip
+    if isMapPart(part) then return end
+    -- every character rig belongs to a player, never to the loose-part guard:
+    -- ghosting your own torso/root turns the loose guard into permanent noclip
+    if underHumanoid(part) then return end
     local rec = looseGhosted[part]
     if not rec then
         rec = {collide = part.CanCollide, touch = part.CanTouch, lastSeen = now}
@@ -1666,13 +1673,20 @@ local function scanLooseParts(myChar, myRoot)
     for i = 1, #looseParts do
         local p = looseParts[i]
         -- ghosted parts include player rigs; a crowd of 20 standing still is
-        -- 300 unanchored parts and must never read as a storm
-        if p.Parent and not p.Anchored and not ghosted[p] then
+        -- 300 unanchored parts and must never read as a storm. A fresh
+        -- respawn can sit outside the 0.5 s query filter, so check the
+        -- Humanoid ancestor directly instead of trusting charSet alone.
+        if p.Parent and not p.Anchored and not ghosted[p] and not underHumanoid(p) then
             unanchoredInBox = unanchoredInBox + 1
-            local pv = p.AssemblyLinearVelocity
-            if pv:Dot(pv) >= CONFIG.FastThreatSpeed * CONFIG.FastThreatSpeed
-                and isFastAttackVector(pv) then
-                fastInBox = fastInBox + 1
+            -- collapsing map geometry is not an attack: a disaster throwing
+            -- tower floors at 1500 studs/s must not re-arm the fast guard and
+            -- force 33 Hz wide scans over hundreds of parts
+            if not isMapPart(p) then
+                local pv = p.AssemblyLinearVelocity
+                if pv:Dot(pv) >= CONFIG.FastThreatSpeed * CONFIG.FastThreatSpeed
+                    and isFastAttackVector(pv) then
+                    fastInBox = fastInBox + 1
+                end
             end
         end
     end
@@ -1717,7 +1731,10 @@ local function scanLooseParts(myChar, myRoot)
         -- anchored parts cannot be flung: no physics, no assembly to drag you.
         -- Walking them was the bulk of this scan in a built-up map, where most
         -- of the box is static geometry (16.7 ms of CPU at 20-33 Hz measured).
-        if part.Parent and not part.Anchored and not ghosted[part] then
+        -- Map geometry is skipped whole: it is never ghosted, and reading its
+        -- speed/CFrame every scan is what dropped an unanchored map to 12 fps.
+        if part.Parent and not part.Anchored and not ghosted[part] and not isMapPart(part)
+            and not underHumanoid(part) then
             -- contact velocity at your position: linear part velocity plus the
             -- surface sweep from assembly spin, omega x (you - part centre).
             -- The box query already proves proximity by overlap, so no centre
@@ -2203,6 +2220,7 @@ local spearNewQueue = {}
 local function queueSpearCandidate(inst)
     if not CONFIG.SpearGuard or not CONFIG.Enabled then return end
     if not inst:IsA("BasePart") or inst.Anchored then return end
+    if isMapPart(inst) or underHumanoid(inst) then return end
     if #spearNewQueue < 128 then
         spearNewQueue[#spearNewQueue + 1] = inst
     end
@@ -2243,7 +2261,8 @@ local function spearStep(myChar, myRoot)
         if okQ and type(fresh) == "table" then
             for i = 1, #fresh do
                 local part = fresh[i]
-                if part.Parent and not part.Anchored and not ghosted[part] then
+                if part.Parent and not part.Anchored and not ghosted[part] and not isMapPart(part)
+                    and not underHumanoid(part) then
                     local rec = spearWatch[part]
                     if rec then
                         rec.seen = now
@@ -2262,7 +2281,8 @@ local function spearStep(myChar, myRoot)
             for i = 1, #spearNewQueue do
                 local part = spearNewQueue[i]
                 if part.Parent and not part.Anchored and not spearWatch[part]
-                    and part:IsDescendantOf(workspace) and not underHumanoid(part) then
+                    and part:IsDescendantOf(workspace) and not underHumanoid(part)
+                    and not isMapPart(part) then
                     local pp = part.Position
                     local ddx, ddy, ddz = pp.X - myX, pp.Y - myY, pp.Z - myZ
                     if math.abs(ddy) <= hh and (ddx * ddx + ddz * ddz) <= hr2 then
@@ -2280,7 +2300,7 @@ local function spearStep(myChar, myRoot)
     for part, rec in pairs(spearWatch) do
         if not part.Parent then
             spearWatch[part] = nil
-        elseif part.Anchored or ghosted[part] then
+        elseif part.Anchored or ghosted[part] or isMapPart(part) or underHumanoid(part) then
             spearWatch[part] = nil
         elseif (now - rec.seen) > 1.5 then
             spearWatch[part] = nil
@@ -2969,6 +2989,10 @@ trackConn(RunService.Heartbeat:Connect(onHeartbeat))
 
 local function preStep()
     if not Runtime.alive or not CONFIG.Enabled or not CONFIG.SpearGuard then return end
+    -- quiet storm: map geometry is excluded from the spear watch, and the
+    -- 192x144x192 refresh query every 0.05 s was 16 ms/frame with nothing to
+    -- watch. A real fast attack (fastAlertUntil hot) still runs the full guard.
+    if stormActive and os.clock() >= fastAlertUntil then return end
     local myChar, hum, root = getLocal()
     if not root or not root.Parent or not hum or hum.Health <= 0 then return end
     local t0 = os.clock()
