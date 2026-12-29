@@ -2,7 +2,7 @@
 -- Load: loadstring(game:HttpGet("https://raw.githubusercontent.com/PinkWards/my-scripts/main/Velo.lua"))()
 
 local PLACE_ID = 140143617091915
-local VERSION = "1.6"
+local VERSION = "1.7"
 local G = getgenv()
 
 -- Re-execution: restore stock bike config, remove drawings, close previous UI.
@@ -98,12 +98,12 @@ local state = {
     espDistance = 600,
 }
 
--- Speed cap scales to 2x stock at 5x (~230 km/h). Thrust is fed into the
--- simulation before Dynamics.step so course progress, collisions and the
--- speedometer all read the same real speed.
+-- Speed cap scales to 3x stock at 5x (96 m/s / ~312 km/h). Thrust is fed
+-- into the simulation before Dynamics.step so course progress, collisions
+-- and the speedometer all read the same real speed.
 local function capMultiplier(mult)
     mult = math.clamp(mult or 1, 1, 5)
-    return 1 + (mult - 1) * 0.25
+    return 1 + (mult - 1) * 0.5
 end
 
 local function speedCap(mult)
@@ -236,11 +236,9 @@ local function installDynamicsHooks()
                         local current = tonumber(a1.speed) or 0
 
                         -- Ride.rideClub scrubs ~10% of speed once per rendered
-                        -- frame while pedaling (outside Dynamics.step). Undo that
-                        -- drop so the thrust actually accumulates across frames.
-                        local pedaling = type(a2) == "table"
-                            and (a2.pedal == true or a2.sprint == true)
-                        if state.noFalls and pedaling and lastStepSpeed
+                        -- frame (outside Dynamics.step). This is the hidden
+                        -- speed limiter; cancel it every frame while boosting.
+                        if lastStepSpeed
                             and current > 0.3 and current < lastStepSpeed - 0.03
                             and current >= lastStepSpeed * 0.5 then
                             lastRestored = lastRestored + (lastStepSpeed - current)
@@ -249,9 +247,9 @@ local function installDynamicsHooks()
                         end
 
                         if mult > 1 and current > 0.3 then
-                            -- (mult - 1) * 5 m/s^2: 5x adds 20 m/s per second,
-                            -- reaching the 64 m/s cap in ~3 seconds.
-                            local pushed = math.min(cap, current + (mult - 1) * 5.0 * dt)
+                            -- (mult - 1) * 8 m/s^2: 5x adds 32 m/s per second,
+                            -- reaching the 96 m/s cap in ~3 seconds.
+                            local pushed = math.min(cap, current + (mult - 1) * 8.0 * dt)
                             lastBoostApplied = lastBoostApplied + (pushed - current)
                             a1.speed = pushed
                         end
