@@ -2,7 +2,7 @@
 -- Load: loadstring(game:HttpGet("https://raw.githubusercontent.com/PinkWards/my-scripts/main/Velo.lua"))()
 
 local PLACE_ID = 140143617091915
-local VERSION = "1.5"
+local VERSION = "1.6"
 local G = getgenv()
 
 -- Re-execution: restore stock bike config, remove drawings, close previous UI.
@@ -185,6 +185,8 @@ end
 local dynamicsOriginals = {}
 local dynamicsInstalled = false
 local lastBoostApplied = 0
+local lastStepSpeed = nil
+local lastRestored = 0
 
 local function clearCrashState(a1)
     a1.down = 0
@@ -232,6 +234,20 @@ local function installDynamicsHooks()
                         local mult = math.clamp(state.speedMultiplier, 1, 5)
                         local cap = speedCap(mult)
                         local current = tonumber(a1.speed) or 0
+
+                        -- Ride.rideClub scrubs ~10% of speed once per rendered
+                        -- frame while pedaling (outside Dynamics.step). Undo that
+                        -- drop so the thrust actually accumulates across frames.
+                        local pedaling = type(a2) == "table"
+                            and (a2.pedal == true or a2.sprint == true)
+                        if state.noFalls and pedaling and lastStepSpeed
+                            and current > 0.3 and current < lastStepSpeed - 0.03
+                            and current >= lastStepSpeed * 0.5 then
+                            lastRestored = lastRestored + (lastStepSpeed - current)
+                            current = lastStepSpeed
+                            a1.speed = current
+                        end
+
                         if mult > 1 and current > 0.3 then
                             -- (mult - 1) * 5 m/s^2: 5x adds 20 m/s per second,
                             -- reaching the 64 m/s cap in ~3 seconds.
@@ -250,6 +266,12 @@ local function installDynamicsHooks()
 
                         if state.noFalls then
                             clearCrashState(a1)
+                        end
+
+                        if state.speedEnabled then
+                            lastStepSpeed = tonumber(a1.speed)
+                        else
+                            lastStepSpeed = nil
                         end
 
                         if state.infiniteStamina then
@@ -610,6 +632,7 @@ function api.stats()
         stockMaxSpeed = originals.MaxSpeed,
         boostCap = speedCap(state.speedEnabled and state.speedMultiplier or 1),
         boostAdded = lastBoostApplied,
+        scrubRestored = lastRestored,
         stockNoFalls = originals.NoFalls,
         dynamicsHooked = dynamicsInstalled,
     }
