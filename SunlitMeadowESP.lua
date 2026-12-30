@@ -541,8 +541,16 @@ end
 local canonicalByCategory = nil
 local starTagCache = setmetatable({}, {__mode = "k"}) -- model -> tag info table | false
 
+-- Wild coat values carry a shade suffix ("RoseGoldDun_Light") and the older
+-- tables sometimes stored a trailing index ("VarnishRoan_3"); strip both
+-- before normalizing or "rosegolddunlight" never equals "rose gold dun".
 local function normAlleleName(s)
-    return s:lower():gsub("[%s%-_]+", ""):gsub("%d+$", "")
+    return s:lower()
+        :gsub("_[%d]+$", "")
+        :gsub("_light$", "")
+        :gsub("_dark$", "")
+        :gsub("[%s%-_]+", "")
+        :gsub("%d+$", "")
 end
 
 local function buildCanonical()
@@ -578,16 +586,17 @@ local function canonicalAllele(cat, v)
     if not map then return v end
     local key = normAlleleName(v)
     if map[key] then return map[key] end
-    local matches = {}
+    -- Longest affix match wins. Shortest picked "Rose Gold" for
+    -- "RoseGoldDun_Light" and tagged every Rose Gold Dun as a Secret coat.
+    local bestKey, bestId = nil, nil
     for k, defId in pairs(map) do
         if k:sub(1, #key) == key or key:sub(1, #k) == k then
-            table.insert(matches, {k = k, id = defId})
+            if not bestKey or #k > #bestKey then
+                bestKey, bestId = k, defId
+            end
         end
     end
-    if #matches > 0 then
-        table.sort(matches, function(a, b) return #a.k < #b.k end)
-        return matches[1].id
-    end
+    if bestId then return bestId end
     return v
 end
 
@@ -686,6 +695,8 @@ end
 local function classifyFromAttributes(at, model)
     local tag = wildTagInfo(model)
     local detailCoat = tag and tag.detail and tag.detail:match("^%s*([^|]+)")
+    local detailCoatName = detailCoat and detailCoat:gsub("%s*%b()%s*$", ""):match("^%s*(.-)%s*$")
+    if detailCoatName == "" then detailCoatName = nil end
     local info = {
         breed = at.Breed or (tag and tag.title) or "?",
         coat = detailCoat or cleanCoatName(at.Coat),
@@ -707,12 +718,15 @@ local function classifyFromAttributes(at, model)
             end
             local patternSrc = (mode == "canon") and at.Pattern or (at.Pattern or at.Appaloosa)
             local whiteSrc = (mode == "canon") and (at.White or at.Appaloosa) or at.White
+            -- The Tag detail line is stamped from the full mount data; prefer
+            -- its coat name over the suffix-carrying attribute when present.
+            local coatSrc = detailCoatName or at.Coat
             return {
                 species = "Horse",
                 breed = at.Breed,
                 eyes = allele("Eyes", at.Eyes, at.Eyes),
                 genes = {
-                    Base = {allele("Base", at.Coat, "None")},
+                    Base = {allele("Base", coatSrc, "None")},
                     Pattern = {allele("Pattern", patternSrc, "None")},
                     Marking = {allele("Marking", at.Markings, "None")},
                     Shade = {allele("Shade", at.Shade, "None")},
@@ -2303,35 +2317,184 @@ local function queueRerunOnJoin()
     return false
 end
 
+-- A character in the middle of an action must never be yanked off by a hop
+-- without the player saying so. Catches (afk.catchId), a live bond round or a
+-- Wild Hunt work are hard blocks -- those are never interrupted. Everything
+-- else that ties the character up (roping/chasing a wild, riding a mount,
+-- sitting in a seat) asks first: evalHopGate returns the reason, maybeAutoHop
+-- shows the prompt, and only the prompt's "Hop now" calls hopServer again
+-- with confirmed=true. Manual API.hopNow() while busy hits the same prompt.
+local function characterBusyReason()
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if afk.catchId then return "catch in progress" end
+    if afk.bondRound then return "bond round in progress" end
+    if afk.wildHuntCatch then return "Wild Hunt catch in progress" end
+    if afk.targetEntry then
+        local tag = afk.targetEntry.info and (afk.targetEntry.info.tag or afk.targetEntry.info.id)
+        return "roping a wild horse" .. (tag and (" (" .. tostring(tag) .. ")") or "")
+    end
+    if followState.target then return "chasing a lassoed horse" end
+    if findLassoTarget() then return "lassoed horse on the line" end
+    if hum and hum.Sit then return "riding a mount" end
+    if char and char:FindFirstChildOfClass("VehicleSeat") then return "seated in a vehicle" end
+    return nil
+end
+
+local hopPromptGui, hopPromptReason = nil, nil
+
+local function closeBusyHopPrompt()
+    if hopPromptGui then pcall(function() hopPromptGui:Destroy() end) end
+    hopPromptGui, hopPromptReason = nil, nil
+end
+
+local function promptBusyHop(reason, onConfirm)
+    reason = tostring(reason or "busy")
+    if hopPromptGui and hopPromptReason == reason then return true end
+    closeBusyHopPrompt()
+    local pg = player:FindFirstChild("PlayerGui")
+    if not pg then
+        print("[SunlitESP] hop paused - character busy: " .. reason .. " (no PlayerGui for prompt)")
+        return false
+    end
+    local ok, err = pcall(function()
+        local sg = Instance.new("ScreenGui")
+        sg.Name = "SunlitESPHopPrompt"
+        sg.ResetOnSpawn = false
+        sg.IgnoreGuiInset = true
+        sg.DisplayOrder = 200
+        sg.Parent = pg
+
+        local frame = Instance.new("Frame")
+        frame.Size = UDim2.fromOffset(440, 170)
+        frame.Position = UDim2.new(0.5, -220, 0.42, -85)
+        frame.BackgroundColor3 = Color3.fromRGB(20, 21, 27)
+        frame.BackgroundTransparency = 0.03
+        frame.BorderSizePixel = 0
+        frame.Active = true
+        frame.Parent = sg
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 10)
+        corner.Parent = frame
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = Color3.fromRGB(70, 72, 86)
+        stroke.Thickness = 1
+        stroke.Parent = frame
+
+        local title = Instance.new("TextLabel")
+        title.Size = UDim2.new(1, -36, 0, 34)
+        title.Position = UDim2.fromOffset(18, 12)
+        title.BackgroundTransparency = 1
+        title.Font = Enum.Font.GothamBold
+        title.TextSize = 18
+        title.TextXAlignment = Enum.TextXAlignment.Left
+        title.TextColor3 = Color3.fromRGB(245, 245, 250)
+        title.Text = "Auto Hop paused"
+        title.Parent = frame
+
+        local body = Instance.new("TextLabel")
+        body.Size = UDim2.new(1, -36, 0, 54)
+        body.Position = UDim2.fromOffset(18, 48)
+        body.BackgroundTransparency = 1
+        body.Font = Enum.Font.Gotham
+        body.TextSize = 14
+        body.TextWrapped = true
+        body.TextXAlignment = Enum.TextXAlignment.Left
+        body.TextYAlignment = Enum.TextYAlignment.Top
+        body.TextColor3 = Color3.fromRGB(200, 202, 212)
+        body.Text = "Character is busy: " .. reason .. ".\nHop anyway and interrupt it?"
+        body.Parent = frame
+
+        local function makeButton(text, x, bg)
+            local b = Instance.new("TextButton")
+            b.Size = UDim2.fromOffset(190, 40)
+            b.Position = UDim2.new(0, x, 1, -54)
+            b.BackgroundColor3 = bg
+            b.BorderSizePixel = 0
+            b.AutoButtonColor = true
+            b.Font = Enum.Font.GothamSemibold
+            b.TextSize = 15
+            b.TextColor3 = Color3.fromRGB(250, 250, 252)
+            b.Text = text
+            b.Parent = frame
+            local c = Instance.new("UICorner")
+            c.CornerRadius = UDim.new(0, 8)
+            c.Parent = b
+            return b
+        end
+
+        local confirm = makeButton("Hop now", 18, Color3.fromRGB(180, 56, 56))
+        local wait = makeButton("Wait", 232, Color3.fromRGB(58, 62, 78))
+
+        confirm.Activated:Connect(function()
+            if hopPromptGui ~= sg then return end
+            closeBusyHopPrompt()
+            print("[SunlitESP] hop confirmed while busy: " .. reason)
+            if onConfirm then onConfirm() end
+        end)
+        wait.Activated:Connect(function()
+            if hopPromptGui ~= sg then return end
+            closeBusyHopPrompt()
+            nextHopAt = os.clock() + 120
+            print("[SunlitESP] hop postponed - character busy: " .. reason)
+        end)
+
+        hopPromptGui, hopPromptReason = sg, reason
+    end)
+    if not ok then
+        print("[SunlitESP] hop paused - character busy: " .. reason .. " (prompt failed: " .. tostring(err) .. ")")
+        return false
+    end
+    print("[SunlitESP] hop paused - character busy: " .. reason .. " (confirmation prompt shown)")
+    return true
+end
+
 -- Teleport, strongest targeting first. TeleportOptions.ServerInstanceId is the
--- only path that names an exact instance through the modern API;
+-- only path that names an exact public instance through the modern API;
 -- TeleportToPlaceInstance is the legacy equivalent. Plain Teleport() cannot
 -- name a job at all, so it is the last resort -- and its result is verified on
 -- the far side rather than trusted here.
 --
--- hopInFlight: a successful TeleportAsync/Teleport does not stop the script
--- instantly -- the process keeps ticking for seconds while the handshake runs.
--- Without this flag the AFK loop re-fires hopServer every 250 ms in that gap,
--- which is why the same job id used to print over and over.
+-- hopInFlight: a successful Teleport does not stop the script instantly -- the
+-- process keeps ticking for seconds while the handshake runs. Without this
+-- flag the AFK loop re-fires hopServer every 250 ms in that gap, which is why
+-- the same job id used to print over and over.
 local hopInFlight = false
 
--- Rejoin the saved private server. TeleportOptions.VipServerId is the modern
--- VIP routing field (only one routing field may be set; VipServerId = the
--- DataModel.PrivateServerId of the target). TeleportToPlaceInstance by JobId
--- and a plain Teleport are the fallbacks. PendingHop stays false: a private
--- rejoin can land back in the same JobId, and verifyLanding would otherwise
--- re-fire the hop forever.
-local function rejoinPrivateServer(reason)
+-- Rejoin the saved private server. Verified on this client (2026-12-30):
+--   * TeleportAsync / TeleportToPrivateServer are server-only: the client
+--     rejects them ("must be called from a Server").
+--   * TeleportToPlaceInstance(placeId, <private JobId>, player) is refused by
+--     the engine with Unauthorized: "Can't join private instance through
+--     specific joins" -- specific joins cannot target a VIP instance at all.
+--   * Plain TeleportService:Teleport(game.PlaceId, player) while inside the
+--     VIP server keeps the VIP routing and lands back in the SAME private
+--     server instance (verified: same JobId after the rejoin). That is the
+--     only client-side path that works.
+-- So: no TeleportToPlaceInstance attempt (it only produces the Unauthorized
+-- toast), no TeleportAsync (server-only), and no random public fallback in
+-- private mode -- plain same-place Teleport is the private rejoin.
+local function rejoinPrivateServer(reason, confirmed)
     if hopInFlight then return false end
-    local id = currentPrivateServerId() or CONFIG.PrivateServerId
+    if afk.catchId or afk.wildHuntCatch then
+        print("[SunlitESP] private rejoin blocked: catch in progress")
+        return false
+    end
+    if not confirmed then
+        local busy = characterBusyReason()
+        if busy then
+            promptBusyHop(busy, function() rejoinPrivateServer(reason, true) end)
+            return false
+        end
+    end
+    local id = CONFIG.PrivateServerId or currentPrivateServerId()
     if not id then
-        print("[SunlitESP] no private server remembered - join your private server once to capture it")
+        print("[SunlitESP] no private server remembered - join your private server once or set the id")
         return false
     end
     local queued = queueRerunOnJoin()
-    print(string.format("[SunlitESP] %s -> private server %s (%s)%s",
+    print(string.format("[SunlitESP] %s -> private server %s via same-place Teleport%s",
         tostring(reason or "rejoin"), id:sub(1, 8),
-        currentPrivateServerId() and "here" or "remembered",
         queued and " (re-run queued)" or " (autoexec loader resumes on join)"))
     CONFIG.PrivateServerId = id
     CONFIG.PendingHop = false
@@ -2340,29 +2503,8 @@ local function rejoinPrivateServer(reason)
     saveEspConfig()
 
     local TS = game:GetService("TeleportService")
-    local attempts = {}
-    if type(TS.TeleportAsync) == "function" then
-        attempts[#attempts + 1] = function()
-            local opts = Instance.new("TeleportOptions")
-            opts.VipServerId = id
-            return TS:TeleportAsync(game.PlaceId, {player}, opts)
-        end
-    end
-    if type(TS.TeleportToPrivateServer) == "function" then
-        attempts[#attempts + 1] = function()
-            return TS:TeleportToPrivateServer(game.PlaceId, id, {player})
-        end
-    end
-    local hereJob = game.JobId
-    if type(hereJob) == "string" and #hereJob > 8 and currentPrivateServerId() then
-        attempts[#attempts + 1] = function()
-            return TS:TeleportToPlaceInstance(game.PlaceId, hereJob, player)
-        end
-    end
-    attempts[#attempts + 1] = function() return TS:Teleport(game.PlaceId, player) end
-
-    -- A VIP teleport that is refused fires TeleportInitFailed instead of
-    -- throwing; without this the in-flight guard would stay stuck forever.
+    -- A refused VIP teleport fires TeleportInitFailed instead of throwing;
+    -- without this the in-flight guard would stay stuck forever.
     if type(TS.TeleportInitFailed) == "Event" then
         local conn
         conn = TS.TeleportInitFailed:Connect(function(_, result, errMsg)
@@ -2373,24 +2515,28 @@ local function rejoinPrivateServer(reason)
         end)
         table.insert(Runtime.connections, conn)
     end
-
-    local lastErr = nil
     hopInFlight = true
-    local accepted = false
-    for _, attempt in ipairs(attempts) do
-        local ok, err = pcall(attempt)
-        if ok then accepted = true break end
-        lastErr = err
-    end
-    if accepted then return true end
+    local ok, err = pcall(function() return TS:Teleport(game.PlaceId, player) end)
+    if ok then return true end
     hopInFlight = false
-    print("[SunlitESP] private rejoin failed: " .. tostring(lastErr))
+    print("[SunlitESP] private rejoin failed: " .. tostring(err))
     return false
 end
 
-local function hopServer(reason)
+local function hopServer(reason, confirmed)
     if hopInFlight then return false end
-    if privateModeActive() then return rejoinPrivateServer(reason) end
+    if afk.catchId or afk.wildHuntCatch then
+        print("[SunlitESP] hop blocked: catch in progress")
+        return false
+    end
+    if not confirmed then
+        local busy = characterBusyReason()
+        if busy then
+            promptBusyHop(busy, function() hopServer(reason, true) end)
+            return false
+        end
+    end
+    if privateModeActive() then return rejoinPrivateServer(reason, true) end
     local job, why, candidates = freshServerJobId()
     local queued = queueRerunOnJoin()
     if job then
@@ -2533,12 +2679,24 @@ local function evalHopGate()
         return false, "wanted target nearby, hunting it"
     end
     if wildHuntIncoming() then return false, "Wild Hunt imminent/active" end
+    -- Catch/bond/Wild Hunt already returned above. Roping, a live lasso chase
+    -- or riding a mount still leaves the character mid-action: the gate asks
+    -- for confirmation instead of firing the hop by itself.
+    local busy = characterBusyReason()
+    if busy then return false, "character busy: " .. busy, target, busy end
     return true, "ready: full sweep dry for " .. tostring(target), target
 end
 
 local function maybeAutoHop()
-    local ready, _, target = evalHopGate()
-    if not ready then return end
+    local ready, _, target, busy = evalHopGate()
+    if not ready then
+        if busy then
+            promptBusyHop(busy, function()
+                hopServer("confirmed hop while busy (" .. tostring(busy) .. ")", true)
+            end)
+        end
+        return
+    end
     local now = os.clock()
     -- Private Server Mode rejoins the saved private server (hopServer routes
     -- there); public mode picks a fresh public job from the ledger-filtered list.
@@ -3016,6 +3174,7 @@ local function shutdown()
     if Runtime.hudThread then pcall(function() task.cancel(Runtime.hudThread) end) end
     if hudGui then pcall(function() hudGui:Destroy() end); hudGui, hudLabel = nil, nil end
     if guiWindow then pcall(function() guiWindow:Destroy() end); guiWindow = nil end
+    closeBusyHopPrompt()
     if followState.savedWalkSpeed then
         local c = player.Character
         local h = c and c:FindFirstChildOfClass("Humanoid")
@@ -3207,9 +3366,15 @@ local API = {
     secretFarm = function(on) return applySecretProfile(on ~= false) end,
     setRouteMode = function(mode) return setRouteMode(mode) end,
     hopNow = function() return hopServer("manual hop") end,
+    confirmHop = function()
+        closeBusyHopPrompt()
+        return hopServer("api confirmed hop", true)
+    end,
+    busyState = function() return characterBusyReason() or "idle" end,
     hopGate = function()
-        local ready, why = evalHopGate()
-        return (ready and "READY" or "WAIT") .. " - " .. tostring(why)
+        local ready, why, _, busy = evalHopGate()
+        local status = ready and "READY" or (busy and "CONFIRM" or "WAIT")
+        return status .. " - " .. tostring(why)
     end,
     hopLedgerInfo = function() return hopLedgerInfo() end,
     resetHopLedger = function() return resetHopLedger() end,
