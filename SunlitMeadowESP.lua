@@ -70,7 +70,7 @@ local CONFIG = {
     LassoFollowSpeed = 85,     -- WalkSpeed while following (realistic sprint, restored after)
     ShowWild = true,
     ShowTracers = true,        -- lines from bottom-center of screen to each horse
-    ShowHud = true,            -- on-screen readout: what the hunt wants, sweep progress, live wild count
+    ShowHud = false,           -- status readout removed; kept false so old persisted configs stay inert
     WholeMapStream = true,     -- preload minimap zones so wilds show from anywhere
     StreamingRadius = 1024,    -- client StreamingTargetRadius while ESP runs (restored on unload)
     StreamRequestTimeout = 3,  -- seconds cap per zone preload request (keeps the sweep cycling)
@@ -191,7 +191,7 @@ local function saveEspConfig()
             AutoTpMode = CONFIG.AutoTpMode,
             Enabled = CONFIG.Enabled,
             ShowTracers = CONFIG.ShowTracers,
-            ShowHud = CONFIG.ShowHud,
+            ShowHud = false,
             WholeMapStream = CONFIG.WholeMapStream,
             AutoLassoFollow = CONFIG.AutoLassoFollow,
             AfkEnabled = CONFIG.AfkEnabled,
@@ -245,7 +245,8 @@ local function loadEspConfig()
     end
     if type(data.Enabled) == "boolean" then CONFIG.Enabled = data.Enabled end
     if type(data.ShowTracers) == "boolean" then CONFIG.ShowTracers = data.ShowTracers end
-    if type(data.ShowHud) == "boolean" then CONFIG.ShowHud = data.ShowHud end
+    -- ShowHud removed: a persisted true from an older build is ignored
+    CONFIG.ShowHud = false
     if type(data.WholeMapStream) == "boolean" then CONFIG.WholeMapStream = data.WholeMapStream end
     if type(data.AutoLassoFollow) == "boolean" then CONFIG.AutoLassoFollow = data.AutoLassoFollow end
     if data.AfkTargetMode == "selected" or data.AfkTargetMode == "highest" then
@@ -952,15 +953,50 @@ local function infoForWild(model, at)
     return info, height
 end
 
+-- Sweep evidence for the Auto Hop gate: every wild streamed in during a route
+-- lap is checked against the wanted set (hunt stars override; Highest mode
+-- uses the explore-min bar, or any wild when that bar is empty; otherwise
+-- the main Stars/Specials selection). The lap counts as dry only when no
+-- qualifying wild was seen from the first stop through the last.
+local sweepFound, sweepFoundAt = false, 0
+local function sweepWantedSet()
+    local huntSet = CONFIG.AfkHuntRarities
+    if type(huntSet) == "table" and next(huntSet) then return huntSet, false, true end
+    if CONFIG.AfkTargetMode == "highest" then
+        local minSet = CONFIG.AfkExploreMinRarities
+        if type(minSet) == "table" and next(minSet) then return minSet, false, true end
+        return nil, true, true
+    end
+    -- Selected mode with nothing ticked hunts nothing: an empty set is never
+    -- "dry enough to hop", because there is no want to search other servers for.
+    local set = CONFIG.Rarities
+    if type(set) == "table" and next(set) then return set, false, true end
+    return nil, false, false
+end
+
+local function noteWildSeen(info)
+    if sweepFound or type(info) ~= "table" then return end
+    local set, any, configured = sweepWantedSet()
+    if not configured then return end
+    if any or (set and matchesRarity(set, info)) then
+        sweepFound = true
+        sweepFoundAt = os.clock()
+        print(string.format("[SunlitESP] sweep sighting: %s", tostring(info.tag or info.id)))
+    end
+end
+
 local function collectEntries(includeBelowMin)
     local out = {}
 
-    if CONFIG.ShowWild then
-        local wild = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("WildMounts")
-        if wild then
-            for _, model in ipairs(wild:GetChildren()) do
-                if model:IsA("Model") then
-                    local info, height = infoForWild(model, model:GetAttributes())
+    -- Sweep evidence is gathered even with the wild ESP hidden: Auto Hop's
+    -- gate reads what was streamed, not what was drawn.
+    local wild = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("WildMounts")
+    if wild then
+        for _, model in ipairs(wild:GetChildren()) do
+            if model:IsA("Model") then
+                local info, height = infoForWild(model, model:GetAttributes())
+                noteWildSeen(info)
+                if CONFIG.ShowWild then
                     local mid = model:GetAttribute("MountId")
                     if includeBelowMin or matchesRarity(CONFIG.Rarities, info) then
                         out[#out + 1] = {model = model, key = model, kind = "wild", info = info, height = height, mountId = mid and tostring(mid) or nil}
@@ -1630,7 +1666,7 @@ local afk = {
     targetEntry = nil, targetSince = 0, lastTpAt = 0, lastLassoAt = 0,
     lassoAttempts = 0, lassoEquipped = false, lastPatAt = 0, catchStartedAt = 0,
     lastResult = nil, exploreIdx = 0, exploreArrivedAt = 0, exploreRetryAt = 0,
-    routeCursor = 0, sweepDoneAt = nil, exploreWild = 0, exploreGrowAt = 0,
+    routeCursor = 0, sweepDoneAt = nil, sweepHadTarget = false, exploreWild = 0, exploreGrowAt = 0,
     wildHuntCatch = false,
 }
 local afkBlacklist = {}
@@ -1800,10 +1836,13 @@ local function pickAfkTargetRaw(root)
         return best
     end
     if CONFIG.AfkTargetMode == "selected" then
+        -- selected mode hunts the ticked Stars/Specials only: falling back to
+        -- any wild used to keep the loop busy on junk horses and the map was
+        -- never reported dry for the sweep -> hop gate
         for _, e in ipairs(all) do
             if matchesRarity(CONFIG.Rarities, e.info) then consider(e) end
         end
-        if best then return best end
+        return best
     end
     for _, e in ipairs(all) do consider(e) end
     return best
@@ -1813,7 +1852,7 @@ end
 -- worth settling for, so report no target and let exploration move on.
 local function pickAfkTarget(root)
     local best = pickAfkTargetRaw(root)
-    if best and CONFIG.AfkExplore and CONFIG.AfkTargetMode == "highest"
+    if best and (CONFIG.AfkExplore or CONFIG.AutoHopEnabled) and CONFIG.AfkTargetMode == "highest"
         and not (CONFIG.AfkHuntRarities and next(CONFIG.AfkHuntRarities)) then
         local minSet = CONFIG.AfkExploreMinRarities
         if minSet and next(minSet) and not matchesRarity(minSet, best.info) then
@@ -2065,17 +2104,25 @@ end
 local function nextRouteStop(now)
     local idxs = buildRoute()
     if not idxs or #idxs == 0 then return nil end
+    if (afk.routeCursor or 0) == 0 then sweepFound = false end
     afk.routeCursor = (afk.routeCursor or 0) + 1
     if afk.routeCursor > #idxs then
         afk.routeCursor = 1
         afk.sweepDoneAt = now
-        print("[SunlitESP] route complete - full sweep of every marker")
+        afk.sweepHadTarget = sweepFound
+        spendNote = nil
+        sweepFound = false
+        sweepFoundAt = 0
+        print(string.format("[SunlitESP] route complete - full sweep of every marker (%s)",
+            afk.sweepHadTarget and "wanted horse seen this lap" or "no wanted horse seen"))
     end
     return idxs[afk.routeCursor], #idxs
 end
 
 local function exploreStep(char, root, hum, now)
-    if not CONFIG.AfkExplore then return end
+    -- Auto Hop's gate is a completed route lap, so the sweep must run whenever
+    -- hopping is armed even if the standalone Explore toggle is off
+    if not CONFIG.AfkExplore and not CONFIG.AutoHopEnabled then return end
     local zones = getAfkZones()
     if #zones == 0 then return end
 
@@ -2232,12 +2279,16 @@ end
 -- The script has to come back on its own after the hop. queue_on_teleport is
 -- the executor hook for that; without it the autoexec loader is the fallback.
 local function queueRerunOnJoin()
-    -- Prefer the workspace copy (kept current beside sunlit_private_server.txt):
-    -- it survives teleports on disk and may carry local-only changes such as
-    -- private-server support that the GitHub mirror does not have yet.
-    local loader = 'local ok, src = pcall(readfile, "SunlitMeadowESP.lua"); '
-        .. 'if ok and type(src) == "string" and #src > 1000 then return assert(loadstring(src))() end; '
-        .. 'return assert(loadstring(game:HttpGet("https://raw.githubusercontent.com/PinkWards/my-scripts/main/SunlitMeadowESP.lua", true)))()'
+    -- Fresh GitHub copy first: the workspace file survives teleports but goes
+    -- stale every time the repo is updated from the dev folder (a stale copy
+    -- loaded an old build after a hop). Local readfile is the offline fallback.
+    local loader = 'local src; '
+        .. 'local ok, body = pcall(function() return game:HttpGet("https://raw.githubusercontent.com/PinkWards/my-scripts/main/SunlitMeadowESP.lua?t=" .. os.time()) end); '
+        .. 'if ok and type(body) == "string" and #body > 1000 then src = body end; '
+        .. 'if not src then local okL, localSrc = pcall(readfile, "SunlitMeadowESP.lua"); '
+        .. 'if okL and type(localSrc) == "string" and #localSrc > 1000 then src = localSrc end end; '
+        .. 'assert(src, "SunlitMeadowESP source unavailable after teleport"); '
+        .. 'return assert(loadstring(src))()'
     -- appended, never a literal with possible nils: a hole in the first
     -- position stops ipairs before it ever reaches a real function
     local candidates = {}
@@ -2434,36 +2485,71 @@ local function resetHopLedger()
     return #CONFIG.HopSeen
 end
 
-local function maybeAutoHop()
-    if not CONFIG.AutoHopEnabled then return end
-    if privateModeActive() then return end -- stay inside the private server; rejoin is manual
-    if game.PlaceId ~= 78513108392366 then return end
-    if hopInFlight then return end -- a teleport is already in handshake
-    if afk.catchId then return end -- never interrupt a catch in progress
+-- The whole Auto Hop decision in one place, read by the loop and by
+-- API.hopGate(). Returns ready, reason, target.
+local function evalHopGate()
+    if not CONFIG.AutoHopEnabled then return false, "hop off" end
+    if game.PlaceId ~= 78513108392366 then return false, "wrong place" end
+    if hopInFlight then return false, "teleport already in flight" end
+    if afk.catchId then return false, "catch in progress" end
     local now = os.clock()
     if hopSessionStart == 0 then hopSessionStart = now end
-    if now < nextHopAt then return end
+    if now < nextHopAt then return false, string.format("cooldown %.0fs", nextHopAt - now) end
     local target = CONFIG.SecretOnly and "Secret" or raritySetString()
-    if (now - hopSessionStart) < CONFIG.HopMinStay then return end
+    if (now - hopSessionStart) < CONFIG.HopMinStay then
+        return false, string.format("min stay %.0fs left", CONFIG.HopMinStay - (now - hopSessionStart))
+    end
     -- Roam first, hop second: only a COMPLETED route with nothing qualifying
     -- found earns a hop, and only while that result is still fresh.
-    if not afk.sweepDoneAt then return end
+    if not afk.sweepDoneAt then
+        return false, string.format("sweep %d/%d incomplete", afk.routeCursor or 0, #(buildRoute() or {}))
+    end
     if (now - afk.sweepDoneAt) > CONFIG.HopSweepFresh then
         -- stale evidence: force a fresh pass rather than hopping on old news
         afk.sweepDoneAt = nil
         afk.routeCursor = 0
-        return
+        return false, "sweep stale, rerunning"
+    end
+    if afk.sweepHadTarget then
+        -- the lap saw a wanted horse (streamed at some stop); this map is not
+        -- dry, so run another lap instead of leaving a server that delivered
+        afk.sweepDoneAt = nil
+        afk.sweepHadTarget = false
+        afk.routeCursor = 0
+        return false, "sweep saw a wanted horse, running another lap"
+    end
+    local _, _, configured = sweepWantedSet()
+    if not configured then return false, "no rarities ticked" end
+    if privateModeActive() and not (currentPrivateServerId() or CONFIG.PrivateServerId) then
+        return false, "private mode but no server id remembered"
     end
     local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
-    if not root then return end
-    if pickAfkTarget(root) ~= nil then return end
-    if wildHuntIncoming() then return end -- Wild Hunt imminent/active: stay for it
-    if not hopServer("full sweep, no " .. tostring(target) .. " here") then
-        -- Nothing fresh in the public list. Waiting is correct: re-teleporting
-        -- into a ledger job is the one outcome this whole path exists to avoid.
-        nextHopAt = now + 120
+    if not root then return false, "no character" end
+    if pickAfkTarget(root) ~= nil then
+        -- a wanted horse is standing right here: hunt it, and clear the dry
+        -- lap so the next gate needs a fresh sweep
+        afk.sweepDoneAt = nil
+        afk.routeCursor = 0
+        return false, "wanted target nearby, hunting it"
+    end
+    if wildHuntIncoming() then return false, "Wild Hunt imminent/active" end
+    return true, "ready: full sweep dry for " .. tostring(target), target
+end
+
+local function maybeAutoHop()
+    local ready, _, target = evalHopGate()
+    if not ready then return end
+    local now = os.clock()
+    -- Private Server Mode rejoins the saved private server (hopServer routes
+    -- there); public mode picks a fresh public job from the ledger-filtered list.
+    local ok = hopServer("full sweep, no " .. tostring(target) .. " here")
+    if ok then
+        nextHopAt = now + 30 -- safety net if the teleport never takes
         return
     end
+    -- Nothing fresh in the public list (or no private id remembered). Waiting
+    -- is correct: re-teleporting into a ledger job is the outcome this path avoids.
+    nextHopAt = now + 120
 end
 
 -- ============ WILD HUNT AUTO ============ --
@@ -2646,7 +2732,15 @@ local function afkStep()
         if afk.wildHuntCatch and afk.catchId then wildHuntLive = true end
     end
 
-    if not CONFIG.AfkEnabled and not wildHuntLive then return end
+    if not CONFIG.AfkEnabled and not wildHuntLive then
+        -- Auto Hop alone still needs the route sweep to complete so its gate
+        -- has a full-lap result to read; it never starts a catch on its own.
+        if CONFIG.AutoHopEnabled and root and hum and hum.Health > 0 and not hum.Sit
+            and not afk.targetEntry and not afk.catchId then
+            exploreStep(char, root, hum, now)
+        end
+        return
+    end
     if not root or not hum or hum.Health <= 0 or hum.Sit then return end
 
     if afk.catchId then
@@ -2779,11 +2873,26 @@ local function afkStep()
 end
 
 local function afkStatus()
-    return string.format("afk=%s mode=%s catchId=%s phase=%s target=%s lastResult=%s",
+    local sweep = "incomplete"
+    if afk.sweepDoneAt then
+        sweep = afk.sweepHadTarget and "seen-wanted" or "dry"
+    end
+    return string.format("afk=%s mode=%s catchId=%s phase=%s target=%s lastResult=%s sweep=%s cursor=%d/%d hop=%s private=%s",
         tostring(CONFIG.AfkEnabled), CONFIG.AfkTargetMode, tostring(afk.catchId),
         tostring(afk.chasePhase),
         afk.targetEntry and tostring(afk.targetEntry.info.tag or afk.targetEntry.info.id) or "none",
-        tostring(afk.lastResult))
+        tostring(afk.lastResult), sweep, afk.routeCursor or 0, #(buildRoute() or {}),
+        CONFIG.AutoHopEnabled and "armed" or "off", tostring(privateModeActive()))
+end
+
+-- New evidence invalidates any completed sweep: the hop gate must not read a
+-- dry lap recorded under an older selection / route / setting.
+local function invalidateSweep()
+    afk.sweepDoneAt = nil
+    afk.sweepHadTarget = false
+    afk.routeCursor = 0
+    sweepFound = false
+    sweepFoundAt = 0
 end
 
 local function toggleGuiWindow()
@@ -2844,8 +2953,7 @@ local function applySecretProfile(on)
     end
     route = nil
     afk.targetEntry = nil
-    afk.routeCursor = 0
-    afk.sweepDoneAt = nil
+    invalidateSweep()
     saveEspConfig()
     rescan(false)
     -- the dropdowns are only pointers at CONFIG; re-point them at what changed
@@ -2871,8 +2979,7 @@ local function setRouteMode(mode)
     CONFIG.RouteMode = mode
     route = nil
     afkZones = nil
-    afk.routeCursor = 0
-    afk.sweepDoneAt = nil
+    invalidateSweep()
     saveEspConfig()
     print("[SunlitESP] route mode " .. mode .. " (next stop rebuilds the path)")
     return true
@@ -3046,6 +3153,7 @@ local API = {
         end
         if not (only and n == 1) then CONFIG.SecretOnly = false end
         CONFIG.Rarities = set
+        invalidateSweep()
         saveEspConfig()
         rescan(false)
         print("[SunlitESP] Rarities: " .. raritySetString())
@@ -3059,6 +3167,14 @@ local API = {
         return CONFIG.AfkEnabled
     end,
     afkStatus = function() return afkStatus() end,
+    setAutoHop = function(on)
+        CONFIG.AutoHopEnabled = on and true or false
+        nextHopAt = 0
+        hopSessionStart = 0
+        saveEspConfig()
+        print("[SunlitESP] Auto-hop " .. (CONFIG.AutoHopEnabled and "ON" or "OFF") .. " | gate: " .. tostring(select(2, evalHopGate())))
+        return CONFIG.AutoHopEnabled
+    end,
     setHuntRarities = function(list)
         if type(list) ~= "table" then return false end
         local set = {}
@@ -3070,6 +3186,7 @@ local API = {
         if afk.targetEntry and not matchesRarity(set, afk.targetEntry.info) then
             afk.targetEntry = nil
         end
+        invalidateSweep()
         saveEspConfig()
         print("[SunlitESP] AFK hunt rarities: " .. huntSetString())
         return true
@@ -3082,6 +3199,7 @@ local API = {
             if id then set[id] = true end
         end
         CONFIG.AfkExploreMinRarities = set
+        invalidateSweep()
         saveEspConfig()
         print("[SunlitESP] AFK explore min rarities: " .. exploreMinString())
         return true
@@ -3089,6 +3207,10 @@ local API = {
     secretFarm = function(on) return applySecretProfile(on ~= false) end,
     setRouteMode = function(mode) return setRouteMode(mode) end,
     hopNow = function() return hopServer("manual hop") end,
+    hopGate = function()
+        local ready, why = evalHopGate()
+        return (ready and "READY" or "WAIT") .. " - " .. tostring(why)
+    end,
     hopLedgerInfo = function() return hopLedgerInfo() end,
     resetHopLedger = function() return resetHopLedger() end,
     rejoinPrivate = function() return rejoinPrivateServer("api rejoin") end,
@@ -3122,10 +3244,12 @@ local API = {
     end,
     routeInfo = function()
         local idxs = buildRoute()
-        return string.format("mode=%s fill=%s stops=%d cursor=%d swept=%s",
+        local sweep = "incomplete"
+        if afk.sweepDoneAt then sweep = afk.sweepHadTarget and "seen-wanted" or "dry" end
+        return string.format("mode=%s fill=%s stops=%d cursor=%d swept=%s sweep=%s",
             tostring(CONFIG.RouteMode), tostring(CONFIG.RouteFill),
             idxs and #idxs or 0, afk.routeCursor or 0,
-            tostring(afk.sweepDoneAt ~= nil))
+            tostring(afk.sweepDoneAt ~= nil), sweep)
     end,
     setHuntRarity = function(id)
         if id == "Any" then return getgenv().SunlitESP.setHuntRarities({}) end
@@ -3361,6 +3485,7 @@ local function buildGui()
                 if not (only and n == 1) then CONFIG.SecretOnly = false end
             end
             CONFIG.Rarities = set
+            invalidateSweep()
             saveEspConfig()
             rescan(false)
         end,
@@ -3393,17 +3518,6 @@ local function buildGui()
         Value = CONFIG.ShowTracers,
         Callback = function(state)
             CONFIG.ShowTracers = state
-            saveEspConfig()
-        end,
-    })
-
-    tab:Toggle({
-        Title = "Status Readout",
-        Desc = "On-screen line: what the hunt wants, sweep progress, wilds streamed here",
-        Value = CONFIG.ShowHud,
-        Callback = function(state)
-            CONFIG.ShowHud = state
-            if hudGui and not state then hudGui.Enabled = false end
             saveEspConfig()
         end,
     })
@@ -3468,6 +3582,7 @@ local function buildGui()
         Value = CONFIG.AfkTargetMode == "highest" and "Highest available" or "Selected rarities",
         Callback = function(selected)
             CONFIG.AfkTargetMode = selected == "Highest available" and "highest" or "selected"
+            invalidateSweep()
             saveEspConfig()
             print("[SunlitESP] AFK target mode: " .. CONFIG.AfkTargetMode)
         end,
@@ -3506,6 +3621,7 @@ local function buildGui()
             if afk.targetEntry and not matchesRarity(set, afk.targetEntry.info) then
                 afk.targetEntry = nil
             end
+            invalidateSweep()
             saveEspConfig()
             print("[SunlitESP] AFK hunt rarities: " .. huntSetString())
         end,
@@ -3573,7 +3689,7 @@ local function buildGui()
         Callback = function(state)
             CONFIG.RouteFill = state
             route = nil
-            afk.routeCursor = 0
+            invalidateSweep()
             saveEspConfig()
         end,
     })
@@ -3586,7 +3702,7 @@ local function buildGui()
         Callback = function(value)
             CONFIG.RouteCover = value
             route = nil
-            afk.routeCursor = 0
+            invalidateSweep()
             saveEspConfig()
         end,
     })
@@ -3624,6 +3740,7 @@ local function buildGui()
                 set[selected] = true
             end
             CONFIG.AfkExploreMinRarities = set
+            invalidateSweep()
             saveEspConfig()
             print("[SunlitESP] AFK explore min rarities: " .. exploreMinString())
         end,
@@ -3672,7 +3789,7 @@ local function buildGui()
 
     afkTab:Toggle({
         Title = "Auto Server Hop",
-        Desc = "Hop to a fresh server only after a full sweep finds none of your selected rarities here (never mid-catch)",
+        Desc = "After a full sweep finds none of your toggled rarities: rejoin private server (Private Server Mode) or hop to a fresh public server; never mid-catch",
         Value = CONFIG.AutoHopEnabled,
         Callback = function(state)
             CONFIG.AutoHopEnabled = state
@@ -3806,29 +3923,6 @@ local function buildGui()
     print("[SunlitESP] mini GUI loaded (WindUI)")
 end
 
--- ============ STATUS HUD ============
--- A blank ESP is indistinguishable from a dead script when the rarity filter
--- matches nothing on this server. This keeps the state on screen: what the
--- hunt is looking for, where the sweep is, and how many wilds are streamed in
--- right now. Deliberately not a WindUI window -- it must survive a failed
--- library load, which is exactly when a readout is worth having.
--- GetRealPhysicsFPS reports the physics step rate, which reads ~5 under a
--- capped client and looks like the script is dying. Measure real frames.
-local hudFps = 0
-local hudLastFrame = os.clock()
-trackConn(RunService.RenderStepped:Connect(function()
-    local now = os.clock()
-    local dt = now - hudLastFrame
-    hudLastFrame = now
-    if dt > 0 then hudFps = hudFps * 0.9 + (1 / dt) * 0.1 end
-end))
-
-local function hudParent()
-    -- PlayerGui, not gethui(): this executor's gethui() is a ScreenGui inside
-    -- CoreGui, and a ScreenGui parented to another ScreenGui is never drawn.
-    return player:FindFirstChild("PlayerGui")
-end
-
 -- WindUI resolves gethui() once while its chunk runs and parents its
 -- ScreenGuis there. When the temporary gethui swap above could not take
 -- (executor keeps gethui outside getgenv), they land in a container that may
@@ -3854,67 +3948,14 @@ local function rehomeGuis()
     return moved
 end
 
-local function ensureHud()
-    if hudGui and hudGui.Parent then return true end
-    local parent = hudParent()
-    if not parent then return false end
-    local existing = parent:FindFirstChild("SunlitESPHud")
-    if existing then existing:Destroy() end
-    local sg = Instance.new("ScreenGui")
-    sg.Name = "SunlitESPHud"
-    sg.ResetOnSpawn = false
-    sg.IgnoreGuiInset = true
-    sg.DisplayOrder = 999999
-    local lbl = Instance.new("TextLabel")
-    lbl.Name = "Readout"
-    lbl.Position = UDim2.fromOffset(10, 44)   -- clear of the Roblox topbar
-    lbl.Size = UDim2.fromOffset(470, 62)
-    lbl.BackgroundColor3 = Color3.fromRGB(12, 12, 16)
-    lbl.BackgroundTransparency = 0.2
-    lbl.BorderSizePixel = 0
-    lbl.Font = Enum.Font.Code
-    lbl.TextSize = 14
-    lbl.TextXAlignment = Enum.TextXAlignment.Left
-    lbl.TextYAlignment = Enum.TextYAlignment.Top
-    lbl.TextColor3 = Color3.fromRGB(228, 228, 238)
-    lbl.TextWrapped = false
-    lbl.RichText = false
-    lbl.Text = "Sunlit ESP starting"
-    lbl.Parent = sg
-    sg.Parent = parent
-    hudGui, hudLabel = sg, lbl
-    return true
-end
-
+-- ============ STATUS HUD (REMOVED) ============
+-- The on-screen readout is gone and is not drawn again. This scrubber only
+-- tears down any SunlitESPHud ScreenGui left behind by an older build.
 local function refreshHud()
-    if not CONFIG.ShowHud then
-        if hudGui then hudGui.Enabled = false end
-        return
-    end
-    if not ensureHud() then return end
-    hudGui.Enabled = true
-    local wilds, drawn, bestIdx, bestTier = 0, 0, 0, "-"
-    for _, e in ipairs(collectEntries(true)) do
-        if e.kind == "wild" then
-            wilds = wilds + 1
-            if matchesRarity(CONFIG.Rarities, e.info) then drawn = drawn + 1 end
-            if e.info.index > bestIdx then bestIdx, bestTier = e.info.index, (e.info.tag or e.info.id) end
-        end
-    end
-    local idxs = buildRoute()
-    local total = idxs and #idxs or 0
-    local mode = CONFIG.SecretOnly and "SECRET" or "HUNT"
-    local wanted = CONFIG.SecretOnly and "Secret" or huntSetString()
-    local line1 = string.format("%s %s  sweep %d/%d  esp %d", mode, wanted,
-        afk.routeCursor or 0, total, drawn)
-    local line2 = string.format("near: best %s of %d wilds  ledger %d", bestTier, wilds, #CONFIG.HopSeen)
-    local line3 = string.format("fps %.0f  afk %s  hop %s  booster %s",
-        hudFps,
-        CONFIG.AfkEnabled and "on" or "off",
-        CONFIG.AutoHopEnabled and "on" or "off",
-        CONFIG.FpsBooster and "on" or "off")
-    local text = line1 .. "\n" .. line2 .. "\n" .. line3
-    if hudLabel.Text ~= text then hudLabel.Text = text end
+    if hudGui then pcall(function() hudGui:Destroy() end); hudGui, hudLabel = nil, nil end
+    local pg = player:FindFirstChild("PlayerGui")
+    local legacy = pg and pg:FindFirstChild("SunlitESPHud")
+    if legacy then pcall(function() legacy:Destroy() end) end
 end
 
 -- WindUI builds a "This tab is Empty" placeholder inside every tab container on
