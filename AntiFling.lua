@@ -958,20 +958,32 @@ end
 -- A model with a Humanoid cannot be stale.
 local modelHumanoidCache = setmetatable({}, {__mode = "k"})
 local function modelHasHumanoid(model)
-    local v = modelHumanoidCache[model]
-    if v == nil then
-        v = model:FindFirstChildOfClass("Humanoid") ~= nil
-        modelHumanoidCache[model] = v
+    -- Only cache TRUE. A freshly spawned character can have its parts
+    -- (notably the engine's CollisionPart) parented before its Humanoid; a
+    -- cached false then stuck forever and let the loose/spear guard ghost the
+    -- player's own collider -> respawn fell through the floor. Cache miss
+    -- while there is no Humanoid is cheap (one ClassName lookup).
+    if modelHumanoidCache[model] == true then
+        return true
     end
+    local v = model:FindFirstChildOfClass("Humanoid") ~= nil
+    if v then modelHumanoidCache[model] = true end
     return v
 end
 
 local partHumanoidParent = setmetatable({}, {__mode = "k"})
 local partHumanoidVal = setmetatable({}, {__mode = "k"})
+
+local function forgetHumanoidCaches()
+    modelHumanoidCache = setmetatable({}, {__mode = "k"})
+    partHumanoidParent = setmetatable({}, {__mode = "k"})
+    partHumanoidVal = setmetatable({}, {__mode = "k"})
+end
+
 local function underHumanoid(part)
     local par = part.Parent
-    if partHumanoidParent[part] == par then
-        return partHumanoidVal[part] == true
+    if partHumanoidParent[part] == par and partHumanoidVal[part] == true then
+        return true
     end
     local anc = par
     local result = false
@@ -982,8 +994,14 @@ local function underHumanoid(part)
         end
         anc = anc.Parent
     end
-    partHumanoidParent[part] = par
-    partHumanoidVal[part] = result
+    -- Cache only TRUE: false can flip the moment a Humanoid is parented in.
+    if result then
+        partHumanoidParent[part] = par
+        partHumanoidVal[part] = true
+    else
+        partHumanoidParent[part] = nil
+        partHumanoidVal[part] = nil
+    end
     return result
 end
 
@@ -1606,6 +1624,9 @@ end
 local function ghostLoosePart(part, now, bodyChecked)
     -- anchored geometry is a wall/floor by definition, never fling debris
     if part.Anchored then return end
+    -- never ghost ANY part of our own rig (CollisionPart is the only collider
+    -- in this game; disabling it drops us through the spawn platform)
+    if player.Character and part:IsDescendantOf(player.Character) then return end
     -- every character rig belongs to a player, never to the loose-part guard:
     -- ghosting your own torso/root turns the loose guard into permanent noclip
     if not bodyChecked and underHumanoid(part) then return end
@@ -3320,6 +3341,9 @@ end
 trackConn((preSimSignal or RunService.Heartbeat):Connect(preStep))
 
 local function onDescendantAdded(inst)
+    if inst:IsA("Humanoid") then
+        forgetHumanoidCaches()
+    end
     queueNewStopPart(inst)
     queueSpearCandidate(inst)
 end
