@@ -610,6 +610,22 @@ end
 -- our character (carry scripts weld their root or a tool handle onto you).
 local function breakForeignJoints(myChar, otherChar)
     if not myChar then return end
+    -- Only joints to ANOTHER player's rig or a held Tool count as foreign.
+    -- A part outside my character that isn't anyone else's (Korblox overlay
+    -- welded to RightUpperLeg, custom accessories, local visual clones) must
+    -- be left alone or the anti-rider rips the overlay off mid-air.
+    local function isForeign(part)
+        if part == nil then return false end
+        if otherChar and part:IsDescendantOf(otherChar) then return true end
+        for _, o in ipairs(Players:GetPlayers()) do
+            if o ~= player and o.Character and part:IsDescendantOf(o.Character) then
+                return true
+            end
+        end
+        local tool = part:FindFirstAncestorOfClass("Tool")
+        if tool and not tool:IsDescendantOf(myChar) then return true end
+        return false
+    end
     local seen = {}
     local function testJoint(d)
         if d == nil or seen[d] then return end
@@ -617,6 +633,8 @@ local function breakForeignJoints(myChar, otherChar)
         local p0, p1 = d.Part0, d.Part1
         local mine0, mine1 = inChar(p0, myChar), inChar(p1, myChar)
         if mine0 ~= mine1 then
+            local other = mine0 and p1 or p0
+            if not isForeign(other) then return end
             pcall(function() d:Destroy() end)
             if d.Parent == nil then
                 stats.riderJoints = stats.riderJoints + 1
