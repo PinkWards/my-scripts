@@ -21,9 +21,11 @@ end
 local CONFIG = {
 	FpsCap = 120,             -- 0 = leave the current cap alone
 	QualityLevel = 1,         -- 1..10; 0 = leave Roblox's graphics quality alone
+	MeshDetail = "Level00",   -- MeshPartDetailLevel name; "" = leave alone
 	DisableShadows = true,    -- Lighting.GlobalShadows = false
 	DisablePostFx = true,     -- Bloom / Blur / DepthOfField / SunRays
 	DisableParticles = true,  -- ParticleEmitter / Smoke / Fire / Sparkles
+	DisableReflections = true, -- Lighting environment diffuse/specular scales -> 0
 	ToggleKey = Enum.KeyCode.F8,
 }
 
@@ -43,7 +45,8 @@ local POSTFX_CLASSES = {
 
 local Active = true
 local savedEnabled = setmetatable({}, { __mode = "k" }) -- instance -> original Enabled
-local savedQuality, savedShadows, savedCap = nil, nil, nil
+local savedQuality, savedMeshDetail, savedShadows, savedCap = nil, nil, nil, nil
+local savedEnvDiffuse, savedEnvSpecular = nil, nil
 local connections = {}
 
 local function track(conn)
@@ -106,19 +109,45 @@ local function apply()
 			Lighting.GlobalShadows = false
 		end)
 	end
-	if CONFIG.QualityLevel > 0 and hasSettings() then
+	if CONFIG.DisableReflections then
+		if savedEnvDiffuse == nil then
+			savedEnvDiffuse = Lighting.EnvironmentDiffuseScale
+		end
+		if savedEnvSpecular == nil then
+			savedEnvSpecular = Lighting.EnvironmentSpecularScale
+		end
 		pcall(function()
-			local r = settings().Rendering
-			if savedQuality == nil then
-				savedQuality = r.QualityLevel
-			end
-			-- enum names are Level01..Level10 (Automatic is a separate item and
-			-- sits first in GetEnumItems, so indexing the list would pick it)
-			local want = Enum.QualityLevel[string.format("Level%02d", math.clamp(CONFIG.QualityLevel, 1, 10))]
-			if want then
-				r.QualityLevel = want
-			end
+			Lighting.EnvironmentDiffuseScale = 0
+			Lighting.EnvironmentSpecularScale = 0
 		end)
+	end
+	if hasSettings() then
+		if CONFIG.QualityLevel > 0 then
+			pcall(function()
+				local r = settings().Rendering
+				if savedQuality == nil then
+					savedQuality = r.QualityLevel
+				end
+				-- enum names are Level01..Level20 (Automatic is a separate item and
+				-- sits first in GetEnumItems, so indexing the list would pick it)
+				local want = Enum.QualityLevel[string.format("Level%02d", math.clamp(CONFIG.QualityLevel, 1, 20))]
+				if want then
+					r.QualityLevel = want
+				end
+			end)
+		end
+		if CONFIG.MeshDetail ~= "" then
+			pcall(function()
+				local r = settings().Rendering
+				if savedMeshDetail == nil then
+					savedMeshDetail = r.MeshPartDetailLevel
+				end
+				local want = Enum.MeshPartDetailLevel[CONFIG.MeshDetail]
+				if want then
+					r.MeshPartDetailLevel = want
+				end
+			end)
+		end
 	end
 	if CONFIG.FpsCap > 0 and type(setfpscap) == "function" then
 		if savedCap == nil then
@@ -148,11 +177,29 @@ local function restore()
 		end)
 		savedShadows = nil
 	end
+	if savedEnvDiffuse ~= nil then
+		pcall(function()
+			Lighting.EnvironmentDiffuseScale = savedEnvDiffuse
+		end)
+		savedEnvDiffuse = nil
+	end
+	if savedEnvSpecular ~= nil then
+		pcall(function()
+			Lighting.EnvironmentSpecularScale = savedEnvSpecular
+		end)
+		savedEnvSpecular = nil
+	end
 	if savedQuality ~= nil and hasSettings() then
 		pcall(function()
 			settings().Rendering.QualityLevel = savedQuality
 		end)
 		savedQuality = nil
+	end
+	if savedMeshDetail ~= nil and hasSettings() then
+		pcall(function()
+			settings().Rendering.MeshPartDetailLevel = savedMeshDetail
+		end)
+		savedMeshDetail = nil
 	end
 	if savedCap ~= nil and type(setfpscap) == "function" then
 		pcall(setfpscap, savedCap)
@@ -253,10 +300,11 @@ local API = {
 		return Active
 	end,
 	stats = function()
-		return string.format("active=%s fps=%.1f avg=%.1f low=%.1f cap=%s quality=%s",
+		return string.format("active=%s fps=%.1f avg=%.1f low=%.1f cap=%s quality=%s meshDetail=%s",
 			tostring(Active), fpsNow, fpsAvg, fpsMin == math.huge and 0 or fpsMin,
 			type(getfpscap) == "function" and tostring(math.floor(getfpscap() + 0.5)) or "?",
-			hasSettings() and tostring(settings().Rendering.QualityLevel.Name) or "?")
+			hasSettings() and tostring(settings().Rendering.QualityLevel.Name) or "?",
+			hasSettings() and tostring(settings().Rendering.MeshPartDetailLevel.Name) or "?")
 	end,
 }
 
