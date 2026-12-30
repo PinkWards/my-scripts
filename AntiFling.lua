@@ -91,10 +91,12 @@ local CONFIG = {
     -- their rig or tool to yours is broken on this client, and their model is
     -- pushed off you in your local view until they stop. Client-side only.
     AntiRider = true,
-    RiderRadius = 6,             -- studs from your root that counts as riding
-    RiderHoldTime = 1.0,         -- continuous overlap seconds before ejecting
-    RiderEjectDistance = 10,     -- local push-off distance from your root
+    RiderRadius = 3,             -- horizontal studs from your root that counts as riding (tight overlap only)
+    RiderVerticalRange = 4,      -- vertical studs; stacked players are not riders
+    RiderHoldTime = 1.2,         -- continuous overlap seconds before ejecting
+    RiderEjectDistance = 8,      -- local push-off distance from your root
     RiderEjectInterval = 0.05,   -- re-check cadence
+    RiderEjectCooldown = 1.0,    -- per-player seconds between local push-offs (no 20 Hz snap fight)
 
     -- loose-part guard (ring/orbit flings): fast parts near you
     -- (exploiter-controlled map parts, spawned fling parts) arm protection,
@@ -599,6 +601,7 @@ end
 
 local riderSince = setmetatable({}, {__mode = "k"}) -- player -> first overlap time
 local riderActive = setmetatable({}, {__mode = "k"}) -- player -> currently ejected
+local riderNextEject = setmetatable({}, {__mode = "k"}) -- player -> earliest next local push-off
 local lastRiderTick = 0
 local lastRiderJointScan = 0
 
@@ -682,38 +685,51 @@ local function antiRiderStep(myChar, myRoot, now)
             local r = char and char:FindFirstChild("HumanoidRootPart")
             if r and r:IsA("BasePart") then
                 local diff = r.Position - myPos
-                local d = diff.Magnitude
-                if d <= CONFIG.RiderRadius then
+                local horiz = Vector3.new(diff.X, 0, diff.Z).Magnitude
+                local vert = math.abs(diff.Y)
+                -- Only a true overlap counts: normal players walking beside or
+                -- below/above you are not riders and must never be touched.
+                local overlapping = horiz <= CONFIG.RiderRadius
+                    and vert <= CONFIG.RiderVerticalRange
+                if overlapping then
                     local since = riderSince[other]
                     if not since then
                         since = now
                         riderSince[other] = now
                     end
                     if now - since >= CONFIG.RiderHoldTime then
-                        -- full ghost (all rig/accessory/tool parts)
+                        -- ghost the rig once (collision off, no visual change)
                         for _, desc in ipairs(char:GetDescendants()) do
                             if desc:IsA("BasePart") and not ghosted[desc] then
                                 ghostPart(desc)
                             end
                         end
                         breakForeignJoints(myChar, char)
-                        -- local-view push-off; replication restores them if they
-                        -- stop targeting you
-                        local dir = d > 0.05 and diff.Unit or (-myRoot.CFrame.LookVector)
-                        local targetPos = myPos + dir * CONFIG.RiderEjectDistance + Vector3.new(0, 1, 0)
-                        pcall(function()
-                            local piv = char:GetPivot()
-                            char:PivotTo(CFrame.new(targetPos) * piv.Rotation)
-                        end)
-                        stats.riderEjects = stats.riderEjects + 1
-                        if not riderActive[other] then
-                            riderActive[other] = true
-                            stats.riders = stats.riders + 1
+                        -- local-view push-off, rate-limited per player: a 20 Hz
+                        -- PivotTo fight against replication snapped the model
+                        -- back and forth every frame and made nearby players
+                        -- flicker/stutter in our view. One clean push per
+                        -- cooldown, then wait for real overlap again.
+                        if now >= (riderNextEject[other] or 0) then
+                            local dir = horiz > 0.05 and Vector3.new(diff.X, 0, diff.Z).Unit
+                                or Vector3.new(0, 0, -1)
+                            local targetPos = myPos + dir * CONFIG.RiderEjectDistance
+                            pcall(function()
+                                local piv = char:GetPivot()
+                                char:PivotTo(CFrame.new(targetPos) * piv.Rotation)
+                            end)
+                            stats.riderEjects = stats.riderEjects + 1
+                            riderNextEject[other] = now + CONFIG.RiderEjectCooldown
+                            riderSince[other] = now -- require hold again after push
+                            if not riderActive[other] then
+                                riderActive[other] = true
+                                stats.riders = stats.riders + 1
+                            end
                         end
                     end
                 else
                     riderSince[other] = nil
-                    if riderActive[other] and d > (CONFIG.RiderRadius + 4) then
+                    if riderActive[other] and horiz > (CONFIG.RiderRadius + 2) then
                         riderActive[other] = nil
                     end
                 end
