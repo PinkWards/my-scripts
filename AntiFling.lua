@@ -208,6 +208,16 @@ local CONFIG = {
     SpearJumpDelta = 40,         -- one-frame position jump inside the box that
                                   -- counts as a replicated teleport/CFrame push
     SpearAlertHold = 2,          -- seconds the watch marks attack evidence
+    -- Ghost every unanchored part that comes near the character, no speed
+    -- requirement. Covers Super Ring / map-part / debris flings that are
+    -- invisible to speed gates: nothing unanchored can make contact. A part
+    -- acting as the floor under your feet stays solid while it is slow, and
+    -- turns ghost the moment it starts moving.
+    GhostAllUnanchored = true,
+    GhostAllRadius = 18,         -- half-extent of the near box around the root
+    GhostAllHeight = 14,         -- half-height of that box
+    GhostAllContactMargin = 4.5, -- studs outside the part surface: ghost before touch
+    GhostAllMaxSpeedForSupport = 4, -- support stays solid below this speed (studs/s)
 
     -- tpua / disaster follower stop guard: Infinite Yield's `tpua <player>`
     -- (and custom variants) put a BodyPosition / velocity / CFrame driver on
@@ -1548,9 +1558,6 @@ end
 -- collision on first ghost, keep the record's lastSeen fresh while the part is
 -- still a threat, and only write when the engine currently shows it solid.
 local function ghostLoosePart(part, now)
-    -- map/world geometry is never ghosted: a collapsing tower floor is not
-    -- fling debris, and making it non-collide turns walls and floors into noclip
-    if isMapPart(part) then return end
     -- anchored geometry is a wall/floor by definition, never fling debris
     if part.Anchored then return end
     -- every character rig belongs to a player, never to the loose-part guard:
@@ -1735,7 +1742,7 @@ local function scanLooseParts(myChar, myRoot)
         -- of the box is static geometry (16.7 ms of CPU at 20-33 Hz measured).
         -- Map geometry is skipped whole: it is never ghosted, and reading its
         -- speed/CFrame every scan is what dropped an unanchored map to 12 fps.
-        if part.Parent and not part.Anchored and not ghosted[part] and not isMapPart(part)
+        if part.Parent and not part.Anchored and not ghosted[part]
             and not underHumanoid(part) then
             -- contact velocity at your position: linear part velocity plus the
             -- surface sweep from assembly spin, omega x (you - part centre).
@@ -2219,12 +2226,42 @@ local lastSpearQuery = 0
 local spearAlertUntil = 0
 local spearNewQueue = {}
 
+local speckNearParams = nil
+local speckNearFilterVersion = -1
+
 local function queueSpearCandidate(inst)
-    if not CONFIG.SpearGuard or not CONFIG.Enabled then return end
+    if not CONFIG.SpearGuard and not CONFIG.GhostAllUnanchored then return end
+    if not CONFIG.Enabled then return end
     if not inst:IsA("BasePart") or inst.Anchored then return end
-    if isMapPart(inst) or underHumanoid(inst) then return end
+    if underHumanoid(inst) then return end
     if #spearNewQueue < 128 then
         spearNewQueue[#spearNewQueue + 1] = inst
+    end
+end
+
+local function isStandingSupport(part, rootPos)
+    local pp = part.Position
+    local dx, dz = pp.X - rootPos.X, pp.Z - rootPos.Z
+    local rad = math.max(part.Size.X, part.Size.Z) * 0.5 + 2.5
+    if dx * dx + dz * dz > rad * rad then return false end
+    local topY = pp.Y + part.Size.Y * 0.5
+    local below = rootPos.Y - topY
+    if below < -0.5 or below > 6 then return false end
+    local maxSp = CONFIG.GhostAllMaxSpeedForSupport
+    local lv = part.AssemblyLinearVelocity
+    if lv:Dot(lv) > maxSp * maxSp then return false end
+    local av = part.AssemblyAngularVelocity
+    if av.Magnitude * math.max(part.Size.X, part.Size.Y, part.Size.Z) > maxSp then return false end
+    return true
+end
+
+local function addSpearWatch(part, now)
+    local rec = spearWatch[part]
+    if rec then
+        rec.seen = now
+    else
+        local pp = part.Position
+        spearWatch[part] = {x = pp.X, y = pp.Y, z = pp.Z, at = now, seen = now}
     end
 end
 
@@ -2237,7 +2274,7 @@ local function resetSpearWatch()
 end
 
 local function spearStep(myChar, myRoot)
-    if not CONFIG.SpearGuard then return end
+    if not CONFIG.SpearGuard and not CONFIG.GhostAllUnanchored then return end
     local now = os.clock()
     local myPos = myRoot.Position
     local myX, myY, myZ = myPos.X, myPos.Y, myPos.Z
@@ -2255,22 +2292,46 @@ local function spearStep(myChar, myRoot)
             spearFilterVersion = queryFilterVersion
             spearQueryParams.FilterDescendantsInstances = queryFilterChars
         end
-        local okQ, fresh = pcall(function()
-            return workspace:GetPartBoundsInBox(myRoot.CFrame,
-                Vector3.new(CONFIG.SpearRange * 2, CONFIG.SpearHeight * 2, CONFIG.SpearRange * 2),
-                spearQueryParams)
-        end)
-        if okQ and type(fresh) == "table" then
-            for i = 1, #fresh do
-                local part = fresh[i]
-                if part.Parent and not part.Anchored and not ghosted[part] and not isMapPart(part)
-                    and not underHumanoid(part) then
-                    local rec = spearWatch[part]
-                    if rec then
-                        rec.seen = now
-                    else
-                        local pp = part.Position
-                        spearWatch[part] = {x = pp.X, y = pp.Y, z = pp.Z, at = now, seen = now}
+        if CONFIG.SpearGuard then
+            local okQ, fresh = pcall(function()
+                return workspace:GetPartBoundsInBox(myRoot.CFrame,
+                    Vector3.new(CONFIG.SpearRange * 2, CONFIG.SpearHeight * 2, CONFIG.SpearRange * 2),
+                    spearQueryParams)
+            end)
+            if okQ and type(fresh) == "table" then
+                for i = 1, #fresh do
+                    local part = fresh[i]
+                    if part.Parent and not part.Anchored and not ghosted[part]
+                        and not underHumanoid(part) then
+                        addSpearWatch(part, now)
+                    end
+                end
+            end
+        end
+        -- near box: guarantees every unanchored part that could touch the
+        -- character is watched per-frame, even when the wide query hits its cap
+        if CONFIG.GhostAllUnanchored then
+            if not speckNearParams then
+                speckNearParams = OverlapParams.new()
+                speckNearParams.FilterType = Enum.RaycastFilterType.Exclude
+                speckNearParams.MaxParts = 160
+                speckNearFilterVersion = -1
+            end
+            if speckNearFilterVersion ~= queryFilterVersion then
+                speckNearFilterVersion = queryFilterVersion
+                speckNearParams.FilterDescendantsInstances = queryFilterChars
+            end
+            local okN, nearFresh = pcall(function()
+                return workspace:GetPartBoundsInBox(myRoot.CFrame,
+                    Vector3.new(CONFIG.GhostAllRadius * 2, CONFIG.GhostAllHeight * 2, CONFIG.GhostAllRadius * 2),
+                    speckNearParams)
+            end)
+            if okN and type(nearFresh) == "table" then
+                for i = 1, #nearFresh do
+                    local part = nearFresh[i]
+                    if part.Parent and not part.Anchored and not ghosted[part]
+                        and not underHumanoid(part) then
+                        addSpearWatch(part, now)
                     end
                 end
             end
@@ -2283,12 +2344,11 @@ local function spearStep(myChar, myRoot)
             for i = 1, #spearNewQueue do
                 local part = spearNewQueue[i]
                 if part.Parent and not part.Anchored and not spearWatch[part]
-                    and part:IsDescendantOf(workspace) and not underHumanoid(part)
-                    and not isMapPart(part) then
+                    and part:IsDescendantOf(workspace) and not underHumanoid(part) then
                     local pp = part.Position
                     local ddx, ddy, ddz = pp.X - myX, pp.Y - myY, pp.Z - myZ
                     if math.abs(ddy) <= hh and (ddx * ddx + ddz * ddz) <= hr2 then
-                        spearWatch[part] = {x = pp.X, y = pp.Y, z = pp.Z, at = now, seen = now}
+                        addSpearWatch(part, now)
                     end
                 end
             end
@@ -2299,10 +2359,11 @@ local function spearStep(myChar, myRoot)
     local anyThreat = false
     local anyFastAttack = false
     local count = 0
+    local rootPos = myRoot.Position
     for part, rec in pairs(spearWatch) do
         if not part.Parent then
             spearWatch[part] = nil
-        elseif part.Anchored or ghosted[part] or isMapPart(part) or underHumanoid(part) then
+        elseif part.Anchored or ghosted[part] or underHumanoid(part) then
             spearWatch[part] = nil
         elseif (now - rec.seen) > 1.5 then
             spearWatch[part] = nil
@@ -2323,8 +2384,22 @@ local function spearStep(myChar, myRoot)
                 dispSpeed = math.sqrt(dist2) / dt
                 if dispSpeed > speed then speed = dispSpeed end
             end
-            if jump or speed >= CONFIG.SpearMinSpeed then
+            local movingThreat = jump or speed >= CONFIG.SpearMinSpeed
+            local closeThreat = false
+            if CONFIG.GhostAllUnanchored then
+                local rx, ry, rz = pos.X - rootPos.X, pos.Y - rootPos.Y, pos.Z - rootPos.Z
+                local centerDist = math.sqrt(rx * rx + ry * ry + rz * rz)
+                local surfaceDist = centerDist - part.Size.Magnitude * 0.5
+                if surfaceDist <= CONFIG.GhostAllContactMargin
+                    and not (speed < CONFIG.GhostAllMaxSpeedForSupport
+                        and isStandingSupport(part, rootPos)) then
+                    closeThreat = true
+                end
+            end
+            if movingThreat or closeThreat then
                 ghostLoosePart(part, now)
+            end
+            if movingThreat then
                 anyThreat = true
                 if speed >= CONFIG.FastThreatSpeed then
                     -- velocity vector, or displacement direction when a
@@ -2688,6 +2763,25 @@ local function onHeartbeat()
             noteReject("teleport-no-anchor")
             extStreakCount = 0
         else
+            if nowT < fastAlertUntil or nowT < spearAlertUntil then
+                -- active attack evidence: a fast unanchored part is live near
+                -- us, so the very first big CFrame jump is the throw itself --
+                -- do not give it the one-free-teleport allowance.
+                noteBlock("teleport-attack")
+                local safeVel = clampVelocity(lastSafe.vel,
+                    CONFIG.MaxHorizontalSpeed, CONFIG.MaxUpSpeed, CONFIG.MaxDownSpeed)
+                root.AssemblyLinearVelocity = safeVel
+                root.AssemblyAngularVelocity = clampAngular(lastSafe.ang, CONFIG.MaxAngularSpeed)
+                root.CFrame = lastSafe.cframe
+                teleportHoldCF = lastSafe.cframe
+                teleportHoldUntil = nowT + CONFIG.TeleportHoldTime
+                prevVel = safeVel
+                jumpStreak = 0
+                extStreakCount, extStreakAt = 0, 0
+                extStreakCF, extStreakVel, extStreakAng = nil, nil, nil
+                prevJumpPos, prevJumpAt = root.Position, os.clock()
+                return
+            end
             if (nowT - extStreakAt) > CONFIG.TeleportRepeatWindow then
                 extStreakCount = 0
             end
@@ -2990,11 +3084,12 @@ G.AntiFling = API
 trackConn(RunService.Heartbeat:Connect(onHeartbeat))
 
 local function preStep()
-    if not Runtime.alive or not CONFIG.Enabled or not CONFIG.SpearGuard then return end
-    -- quiet storm: map geometry is excluded from the spear watch, and the
-    -- 192x144x192 refresh query every 0.05 s was 16 ms/frame with nothing to
-    -- watch. A real fast attack (fastAlertUntil hot) still runs the full guard.
-    if stormActive and os.clock() >= fastAlertUntil then return end
+    if not Runtime.alive or not CONFIG.Enabled then return end
+    if not CONFIG.SpearGuard and not CONFIG.GhostAllUnanchored then return end
+    -- quiet storm: the old spear-only path skipped the per-frame watch here.
+    -- GhostAllUnanchored still runs every frame: during a storm/map collapse is
+    -- exactly when unanchored map parts fly.
+    if not CONFIG.GhostAllUnanchored and stormActive and os.clock() >= fastAlertUntil then return end
     local myChar, hum, root = getLocal()
     if not root or not root.Parent or not hum or hum.Health <= 0 then return end
     local t0 = os.clock()
