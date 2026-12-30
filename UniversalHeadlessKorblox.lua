@@ -1,20 +1,24 @@
 -- KarpiWare | Universal Headless + Korblox Deathspeaker (R15 & R6)
 -- Client-side visual only. No replication, no server calls.
 --
+-- Headless is always on while the script is loaded.
+-- Mini box toggles: Korblox Right Leg, Korblox Left Leg.
+--
 -- Authentic Deathspeaker leg layout (Korblox bundle 192):
 --   Right leg: asset 139607718 -> RightUpperLeg ONLY (short teal blade).
 --              RightLowerLeg + RightFoot are Transparency=1 in the bundle and stay hidden.
 --   Left leg:  asset 139607673 -> LeftUpperLeg + LeftLowerLeg (ornate bone + ball + teal tip).
 --              LeftFoot is Transparency=1 in the bundle and stays hidden.
---   R6: RightLeg CharacterMesh mesh 101851696, LeftLeg mesh 101851582, texture 101851254.
+--   R6: RightLeg mesh 101851696, LeftLeg mesh 101851582, texture 101851254.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local CoreGui = game:GetService("CoreGui")
 local Workspace = game:GetService("Workspace")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
 
 local player = Players.LocalPlayer
-local XSX_URL = "https://raw.githubusercontent.com/Consistt/Ui/main/UnLeaked"
 
 if type(_G.__KarpiKorbloxUnload) == "function" then
 	pcall(_G.__KarpiKorbloxUnload)
@@ -26,7 +30,7 @@ local R6_RIGHT_MESH = "rbxassetid://101851696"
 local R6_LEFT_MESH = "rbxassetid://101851582"
 local R6_TEXTURE = "rbxassetid://101851254"
 
-local Enabled = { Headless = false, RightLeg = false, LeftLeg = false }
+local Enabled = { Headless = true, RightLeg = false, LeftLeg = false }
 local Applied = { char = nil, Headless = nil, RightLeg = nil, LeftLeg = nil }
 
 local FEATURES = { "Headless", "RightLeg", "LeftLeg" }
@@ -394,7 +398,7 @@ local function applyFeature(char, key)
 	return nil
 end
 
--- // Reconcile desired toggle state against the live character
+-- // Reconcile desired state against the live character (re-applies after every respawn)
 
 local function clearApplied()
 	for _, key in ipairs(FEATURES) do
@@ -439,38 +443,228 @@ local function reconcile()
 	end
 end
 
--- // UI (KarpiWare / xsx Lib)
+-- // Mini box UI (KarpiWare palette / xsx font)
 
-local loaded, library = pcall(function()
-	return loadstring(game:HttpGet(XSX_URL))()
-end)
-if not loaded or type(library) ~= "table" then
-	warn("[KarpiWare] failed to load xsx lib: " .. tostring(library))
-	return
+local ACCENT = Color3.fromRGB(159, 115, 255)
+
+local uiConnections = {}
+local function uiConnect(signal, fn)
+	local conn = signal:Connect(fn)
+	uiConnections[#uiConnections + 1] = conn
+	return conn
 end
 
-library.rank = "developer"
-library.title = "KarpiWare | Headless & Korblox"
+local gui = Instance.new("ScreenGui")
+gui.Name = "KarpiKorbloxMini"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.DisplayOrder = 1000
+gui.Parent = CoreGui
 
-local Window = library:Init()
-local Tab = Window:NewTab("Visuals")
-Tab:NewSection("Character")
-Tab:NewLabel("R15 / R6 auto-detected. Menu key: RightAlt", "left")
+local box = Instance.new("Frame")
+box.Name = "Box"
+box.Size = UDim2.new(0, 208, 0, 88)
+box.Position = UDim2.new(1, -226, 0, 110)
+box.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
+box.BorderSizePixel = 0
+box.Active = true
+box.Parent = gui
 
-local Toggles = {}
-local function addToggle(key, label)
-	Toggles[key] = Tab:NewToggle(label, false, function(state)
-		Enabled[key] = state == true
-		reconcile()
+local boxCorner = Instance.new("UICorner")
+boxCorner.CornerRadius = UDim.new(0, 3)
+boxCorner.Parent = box
+
+local boxStroke = Instance.new("UIStroke")
+boxStroke.Color = Color3.fromRGB(52, 52, 52)
+boxStroke.Thickness = 1
+boxStroke.Parent = box
+
+local boxGradient = Instance.new("UIGradient")
+boxGradient.Rotation = 90
+boxGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(36, 36, 36)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(27, 27, 27)),
+})
+boxGradient.Parent = box
+
+local accentBar = Instance.new("Frame")
+accentBar.Name = "Accent"
+accentBar.Size = UDim2.new(0, 2, 1, -10)
+accentBar.Position = UDim2.new(0, 8, 0, 5)
+accentBar.BackgroundColor3 = ACCENT
+accentBar.BorderSizePixel = 0
+accentBar.Parent = box
+
+local title = Instance.new("TextLabel")
+title.Name = "Title"
+title.BackgroundTransparency = 1
+title.Position = UDim2.new(0, 16, 0, 3)
+title.Size = UDim2.new(0, 130, 0, 20)
+title.Font = Enum.Font.Code
+title.Text = "KarpiWare"
+title.TextColor3 = Color3.fromRGB(205, 205, 205)
+title.TextSize = 13
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = box
+
+local hint = Instance.new("TextLabel")
+hint.Name = "Hint"
+hint.BackgroundTransparency = 1
+hint.Position = UDim2.new(1, -52, 0, 3)
+hint.Size = UDim2.new(0, 44, 0, 20)
+hint.Font = Enum.Font.Code
+hint.Text = "RAlt"
+hint.TextColor3 = Color3.fromRGB(105, 105, 105)
+hint.TextSize = 10
+hint.TextXAlignment = Enum.TextXAlignment.Right
+hint.Parent = box
+
+-- Drag by title area
+do
+	local dragging = false
+	local dragStart = Vector2.zero
+	local startPos = UDim2.new()
+	local dragArea = Instance.new("TextButton")
+	dragArea.Name = "DragArea"
+	dragArea.BackgroundTransparency = 1
+	dragArea.Text = ""
+	dragArea.Size = UDim2.new(1, 0, 0, 24)
+	dragArea.AutoButtonColor = false
+	dragArea.Parent = box
+
+	uiConnect(dragArea.InputBegan, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch
+		then
+			dragging = true
+			dragStart = input.Position
+			startPos = box.Position
+		end
+	end)
+	uiConnect(UserInputService.InputEnded, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch
+		then
+			dragging = false
+		end
+	end)
+	uiConnect(UserInputService.InputChanged, function(input)
+		if not dragging then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch
+		then
+			local delta = input.Position - dragStart
+			box.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
 	end)
 end
-addToggle("Headless", "Headless Head")
-addToggle("RightLeg", "Korblox Right Leg")
-addToggle("LeftLeg", "Korblox Left Leg")
 
-Tab:NewSection("Info")
-Tab:NewLabel("Deathspeaker legs: right = short blade, left = ornate bone.", "left")
-Tab:NewLabel("Toggles restore your original character parts when off.", "left")
+local Toggles = {}
+
+local function addToggle(key, labelText, y)
+	local row = Instance.new("TextButton")
+	row.Name = key .. "Row"
+	row.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	row.BackgroundTransparency = 1
+	row.BorderSizePixel = 0
+	row.AutoButtonColor = false
+	row.Position = UDim2.new(0, 10, 0, y)
+	row.Size = UDim2.new(1, -20, 0, 26)
+	row.Text = ""
+	row.Parent = box
+
+	local label = Instance.new("TextLabel")
+	label.Name = "Label"
+	label.BackgroundTransparency = 1
+	label.Position = UDim2.new(0, 6, 0, 0)
+	label.Size = UDim2.new(1, -48, 1, 0)
+	label.Font = Enum.Font.Code
+	label.Text = labelText
+	label.TextColor3 = Color3.fromRGB(190, 190, 190)
+	label.TextSize = 12
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.Parent = row
+
+	local track = Instance.new("Frame")
+	track.Name = "Track"
+	track.AnchorPoint = Vector2.new(1, 0.5)
+	track.Position = UDim2.new(1, -2, 0.5, 0)
+	track.Size = UDim2.new(0, 32, 0, 16)
+	track.BackgroundColor3 = Color3.fromRGB(58, 58, 58)
+	track.BorderSizePixel = 0
+	track.Parent = row
+	local trackCorner = Instance.new("UICorner")
+	trackCorner.CornerRadius = UDim.new(1, 0)
+	trackCorner.Parent = track
+
+	local knob = Instance.new("Frame")
+	knob.Name = "Knob"
+	knob.AnchorPoint = Vector2.new(0, 0.5)
+	knob.Position = UDim2.new(0, 2, 0.5, 0)
+	knob.Size = UDim2.new(0, 12, 0, 12)
+	knob.BackgroundColor3 = Color3.fromRGB(110, 110, 110)
+	knob.BorderSizePixel = 0
+	knob.Parent = track
+	local knobCorner = Instance.new("UICorner")
+	knobCorner.CornerRadius = UDim.new(1, 0)
+	knobCorner.Parent = knob
+
+	local toggle = { state = false }
+	local info = TweenInfo.new(0.13, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
+
+	local function refresh(instant)
+		local on = toggle.state
+		local knobPos = on and UDim2.new(1, -14, 0.5, 0) or UDim2.new(0, 2, 0.5, 0)
+		local knobColor = on and ACCENT or Color3.fromRGB(110, 110, 110)
+		local trackColor = on and Color3.fromRGB(64, 48, 96) or Color3.fromRGB(58, 58, 58)
+		if instant then
+			knob.Position = knobPos
+			knob.BackgroundColor3 = knobColor
+			track.BackgroundColor3 = trackColor
+		else
+			TweenService:Create(knob, info, { Position = knobPos, BackgroundColor3 = knobColor }):Play()
+			TweenService:Create(track, info, { BackgroundColor3 = trackColor }):Play()
+		end
+		label.TextColor3 = on and Color3.fromRGB(225, 225, 225) or Color3.fromRGB(190, 190, 190)
+	end
+
+	function toggle:Set(value)
+		local on = value == true
+		if self.state == on then
+			return
+		end
+		self.state = on
+		refresh(false)
+		Enabled[key] = on
+		reconcile()
+	end
+
+	uiConnect(row.MouseButton1Click, function()
+		toggle:Set(not toggle.state)
+	end)
+
+	Toggles[key] = toggle
+end
+
+addToggle("RightLeg", "Korblox Right Leg", 28)
+addToggle("LeftLeg", "Korblox Left Leg", 56)
+
+-- RightAlt hides / shows the box
+uiConnect(UserInputService.InputBegan, function(input, gameProcessed)
+	if gameProcessed then
+		return
+	end
+	if input.KeyCode == Enum.KeyCode.RightAlt then
+		box.Visible = not box.Visible
+	end
+end)
 
 -- // Lifecycle
 
@@ -485,7 +679,6 @@ track(player.CharacterAdded:Connect(function()
 end))
 
 track(player.CharacterRemoving:Connect(function()
-	-- Old character is going away; drop references so the next one reapplies clean.
 	clearApplied()
 end))
 
@@ -525,11 +718,16 @@ local function unload()
 		end)
 	end
 	connections = {}
-	clearApplied()
-	local screen = CoreGui:FindFirstChild("screen")
-	if screen then
+	for _, conn in ipairs(uiConnections) do
 		pcall(function()
-			screen:Destroy()
+			conn:Disconnect()
+		end)
+	end
+	uiConnections = {}
+	clearApplied()
+	if gui and gui.Parent then
+		pcall(function()
+			gui:Destroy()
 		end)
 	end
 	_G.__KarpiKorbloxUnload = nil
@@ -556,5 +754,5 @@ _G.__KarpiKorblox = {
 	_remove = removeRecord,
 }
 
--- Apply any state that was set before the UI existed.
+-- Headless is always on; apply any enabled state immediately.
 reconcile()
