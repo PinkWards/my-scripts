@@ -333,6 +333,11 @@ local CONFIG = {
                                   -- the game's map teleport must pass through it.
     TeleportThreatRadius = 60,   -- repeat is suspicious only with someone around
     TeleportHoldTime = 0.4,      -- re-anchor window after a block (fling loops retry)
+    ClickTeleportAllow = true,   -- a mouse click authorizes a manual click-TP
+    ClickTeleportWindow = 0.75,  -- Infinite Yield keybind-hold + click TP: the click
+                                 -- itself is the human intent, so a big CFrame jump
+                                 -- inside this window is allowed even in a storm,
+                                 -- during a hold, and fast enough to chain.
 
     Verbose = true,
 }
@@ -387,6 +392,7 @@ local prevJumpPos, prevJumpAt = nil, nil -- last heartbeat root position/time fo
 local jumpStreak = 0 -- consecutive unexplained displacement frames under suspicion
 local extremeSince, lastExtremeAt, selfMoveUntil = 0, 0, 0 -- sustained-over-caps tracking for the Flashback exemption
 local teleportHoldCF, teleportHoldUntil = nil, 0 -- anchor kept after a blocked teleport
+local lastClickAt = 0 -- last world mouse click: authorizes Infinite Yield click TP
 local teleportGuardOff = 0 -- self-teleport escape: AntiFling.allowTeleport(sec)
 -- rolling run of external CFrame moves, so a legitimate one-shot teleport can be
 -- told apart from a fling loop that keeps throwing you
@@ -2678,12 +2684,19 @@ local function onHeartbeat()
     if teleportHoldUntil > 0 then
         if os.clock() < teleportHoldUntil and teleportHoldCF then
             if (root.Position - teleportHoldCF.Position).Magnitude > 8 then
-                root.CFrame = teleportHoldCF
-                root.AssemblyLinearVelocity = Vector3.zero
-                root.AssemblyAngularVelocity = Vector3.zero
-                stats.blocks = stats.blocks + 1
-                stats.lastBlockKind = "teleport-hold"
-                prevJumpPos, prevJumpAt = teleportHoldCF.Position, os.clock()
+                if CONFIG.ClickTeleportAllow
+                    and (os.clock() - lastClickAt) <= CONFIG.ClickTeleportWindow then
+                    -- manual click-TP right after a blocked jump: the holder
+                    -- must let go instead of snapping the click destination back
+                    teleportHoldUntil, teleportHoldCF = 0, nil
+                else
+                    root.CFrame = teleportHoldCF
+                    root.AssemblyLinearVelocity = Vector3.zero
+                    root.AssemblyAngularVelocity = Vector3.zero
+                    stats.blocks = stats.blocks + 1
+                    stats.lastBlockKind = "teleport-hold"
+                    prevJumpPos, prevJumpAt = teleportHoldCF.Position, os.clock()
+                end
             end
         else
             teleportHoldUntil, teleportHoldCF = 0, nil
@@ -2912,6 +2925,8 @@ local function onHeartbeat()
     -- you repeatedly. So the first external move is always allowed and only the
     -- repeat in the same 1.5 s run is taken back -- unless a rider is inside 15
     -- studs, which is a body-fling planting you and gets blocked on sight.
+    local clickTeleport = CONFIG.ClickTeleportAllow
+        and (os.clock() - lastClickAt) <= CONFIG.ClickTeleportWindow
     if isJump and jumpDelta > CONFIG.TeleportGuardDistance then
         local nowT = os.clock()
         stats.tpSeen = stats.tpSeen + 1
@@ -2933,6 +2948,17 @@ local function onHeartbeat()
         elseif not lastSafe then
             noteReject("teleport-no-anchor")
             extStreakCount = 0
+        elseif clickTeleport then
+            -- deliberate click-to-teleport (Infinite Yield click TP, including
+            -- keybind-hold rapid clicking and clicking inside a debris storm):
+            -- the click is the authorization, so no attack-evidence block and
+            -- no rapid-chain rollback. Clear the prior hold/streak so the next
+            -- click starts clean from the new spot.
+            noteReject("teleport-click")
+            teleportHoldCF, teleportHoldUntil = nil, 0
+            extStreakCount, extStreakAt = 0, 0
+            extStreakCF, extStreakVel, extStreakAng = nil, nil, nil
+            jumpStreak = 0
         else
             if nowT < fastAlertUntil or nowT < spearAlertUntil then
                 -- active attack evidence: a fast unanchored part is live near
@@ -2994,7 +3020,7 @@ local function onHeartbeat()
             noteReject(string.format("teleport-allowed-first-%.0f", jumpDelta))
         end
     end
-    if isJump and suspectNear then
+    if isJump and suspectNear and not clickTeleport then
         jumpStreak = jumpStreak + 1
         if jumpStreak >= 2 and lastSafe then
             noteBlock("jump")
@@ -3306,7 +3332,9 @@ trackConn(workspace.DescendantAdded:Connect(onDescendantAdded))
 
 trackConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
     if gameProcessed then return end
-    if input.KeyCode == CONFIG.ToggleKey then
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        lastClickAt = os.clock()
+    elseif input.KeyCode == CONFIG.ToggleKey then
         API.toggle()
     end
 end))
