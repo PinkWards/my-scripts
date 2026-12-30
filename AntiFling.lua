@@ -84,7 +84,7 @@ local CONFIG = {
     -- Slow world/disaster/debris parts are never modified, so your own physics
     -- against the map stays completely normal.
     GhostPlayers = true,
-    GhostSweepInterval = 0.5,    -- seconds between re-applying to new spawns/accessories
+    GhostSweepInterval = 1.0,    -- seconds between re-applying to new spawns/accessories
 
     -- loose-part guard (ring/orbit flings): fast parts near you
     -- (exploiter-controlled map parts, spawned fling parts) arm protection,
@@ -96,7 +96,7 @@ local CONFIG = {
     -- catches rings spun in place by CFrame, whose position never moves
     -- and whose velocity properties read ~0.
     LoosePartGuard = true,
-    LooseScanInterval = 0.03,    -- seconds between spatial part scans
+    LooseScanInterval = 0.05,    -- seconds between spatial part scans
     LooseQueryRefresh = 0.08,    -- reuse the last small-box result this long
     LooseQueryMove = 6,          -- ...or until you have moved this far
     LooseArmSpeed = 60,          -- contact speed at your position that arms protection
@@ -128,8 +128,8 @@ local CONFIG = {
                                   -- that no pin can ever hang a part forever.
     FreezeReleaseCooldown = 1.0,  -- seconds a released pin is left to physics
                                   -- before it can be pinned again (unless a fast attack)
-    FreezeScanInterval = 0.18,    -- seconds between wide freeze scans (was 0.25)
-    FreezeQueryRefresh = 0.45,    -- reuse the last box result this long before re-querying
+    FreezeScanInterval = 0.45,    -- seconds between wide freeze scans (was 0.25)
+    FreezeQueryRefresh = 0.8,     -- reuse the last box result this long before re-querying
     FreezeQueryMove = 14,         -- ...or until you have moved this far, whichever first
     FreezeMaxParts = 600,         -- registry cap on pinned spawned hazards near YOU.
                                   -- A Volcano/Avalanche debris field can freeze
@@ -165,8 +165,8 @@ local CONFIG = {
     StormSimRadius = 24,          -- SimulationRadius in a storm: shed the debris field.
                                   -- Kept even while slow hazards are pinned/stopped
                                   -- (only a real fast attack raises it)
-    StormLooseInterval = 0.12,    -- loose scan cadence in a storm (was 0.03; 0.08 still hitched with hundreds of map parts)
-    StormStopInterval = 0.16,     -- incoming stop scan cadence in a storm (was 0.06);
+    StormLooseInterval = 0.30,    -- loose scan cadence in a storm (was 0.03; 0.08 still hitched with hundreds of map parts)
+    StormStopInterval = 0.45,     -- incoming stop scan cadence in a storm (was 0.06);
                                   -- storm also uses the small calm box, not the
                                   -- 128x96x128 active box
 
@@ -201,8 +201,8 @@ local CONFIG = {
     SpearGuard = true,
     SpearRange = 96,             -- half-width of the wide watch box
     SpearHeight = 72,            -- half-height of the wide watch box
-    SpearQueryInterval = 0.05,   -- seconds between wide-box refreshes
-    SpearMaxParts = 320,         -- query cap
+    SpearQueryInterval = 0.10,   -- seconds between wide-box refreshes
+    SpearMaxParts = 128,         -- query cap
     SpearMinSpeed = 50,          -- unanchored part speed (studs/s) inside the box
                                   -- that ghosts it before the physics step runs
     SpearJumpDelta = 40,         -- one-frame position jump inside the box that
@@ -214,8 +214,9 @@ local CONFIG = {
     -- acting as the floor under your feet stays solid while it is slow, and
     -- turns ghost the moment it starts moving.
     GhostAllUnanchored = true,
-    GhostAllRadius = 18,         -- half-extent of the near box around the root
-    GhostAllHeight = 14,         -- half-height of that box
+    GhostAllRadius = 14,         -- half-extent of the near box around the root
+    GhostAllHeight = 12,         -- half-height of that box
+    GhostAllRefresh = 0.06,      -- seconds between near-box refreshes (near list only)
     GhostAllContactMargin = 4.5, -- studs outside the part surface: ghost before touch
     GhostAllMaxSpeedForSupport = 4, -- support stays solid below this speed (studs/s)
 
@@ -236,12 +237,12 @@ local CONFIG = {
     -- while the guard is hot, the Super Ring trick, so the server makes this
     -- client the simulator and the hazard pin replicates.
     StopIncomingGuard = true,
-    StopInterval = 0.07,          -- seconds between incoming-part scans
-    StopRange = 64,               -- half-width of the active incoming-part box
-    StopHeight = 48,              -- half-height of the active box
-    StopCalmRange = 48,           -- smaller box while nothing is attacking
-    StopCalmHeight = 32,
-    StopMaxParts = 256,           -- query cap (was 800; every returned part is walked)
+    StopInterval = 0.15,          -- seconds between incoming-part scans
+    StopRange = 56,               -- half-width of the active incoming-part box
+    StopHeight = 40,              -- half-height of the active box
+    StopCalmRange = 40,           -- smaller box while nothing is attacking
+    StopCalmHeight = 28,
+    StopMaxParts = 112,           -- query cap (was 800; every returned part is walked)
     StopMinSpeed = 4,             -- min speed (studs/s) stopped near you
     StopBigMinSpeed = 2,          -- ...for big hazard parts (lava blocks, snow chunks)
     StopHorizon = 1.5,            -- seconds ahead for closest-approach prediction
@@ -794,11 +795,14 @@ local perf = {
     ghostSweep = 0, ghostDrain = 0, release = 0, closeGhost = 0,
     armed = 0, loose = 0, freeze = 0, hold = 0,
     looseQuery = 0, freezeQuery = 0, looseWalk = 0, freezeWalk = 0,
-    spear = 0,
+    spear = 0, spQuery = 0, spNearQuery = 0, spNearLoop = 0, spLoop = 0, spGhost = 0,
 }
+local perfSum = {}
+local perfFrames = 0
 local function mark(name, t0)
     local d = os.clock() - t0
     if d > perf[name] then perf[name] = d end
+    perfSum[name] = (perfSum[name] or 0) + d
 end
 -- last scanned CFrame per part: linear + rotation displacement between
 -- scans gives a speed even for parts whose velocity properties read low
@@ -933,10 +937,20 @@ end
 -- looked like loose debris and the whole assembly got pinned: one or two
 -- players visibly frozen at a spot while they kept walking (user report).
 -- A model with a Humanoid cannot be stale.
+local modelHumanoidCache = setmetatable({}, {__mode = "k"})
+local function modelHasHumanoid(model)
+    local v = modelHumanoidCache[model]
+    if v == nil then
+        v = model:FindFirstChildOfClass("Humanoid") ~= nil
+        modelHumanoidCache[model] = v
+    end
+    return v
+end
+
 local function underHumanoid(part)
     local anc = part.Parent
-    while anc do
-        if anc:IsA("Model") and anc:FindFirstChildOfClass("Humanoid") then return true end
+    while anc and anc ~= workspace do
+        if anc:IsA("Model") and modelHasHumanoid(anc) then return true end
         anc = anc.Parent
     end
     return false
@@ -1333,6 +1347,7 @@ local function scanStopIncoming(myChar, myRoot)
     local now = os.clock()
     local fastNow = now < fastAlertUntil
     local stormQuiet = stormActive and not fastNow
+    if stormQuiet then return end -- ghost-all covers contact in storms; skip the heavy stop walk
     local interval = stormQuiet and CONFIG.StormStopInterval or CONFIG.StopInterval
     if (now - lastStopScan) < interval then return end
     lastStopScan = now
@@ -1557,12 +1572,12 @@ end
 -- Single ghost writer for the loose/targeted part guard: record original
 -- collision on first ghost, keep the record's lastSeen fresh while the part is
 -- still a threat, and only write when the engine currently shows it solid.
-local function ghostLoosePart(part, now)
+local function ghostLoosePart(part, now, bodyChecked)
     -- anchored geometry is a wall/floor by definition, never fling debris
     if part.Anchored then return end
     -- every character rig belongs to a player, never to the loose-part guard:
     -- ghosting your own torso/root turns the loose guard into permanent noclip
-    if underHumanoid(part) then return end
+    if not bodyChecked and underHumanoid(part) then return end
     local rec = looseGhosted[part]
     if not rec then
         rec = {collide = part.CanCollide, touch = part.CanTouch, lastSeen = now}
@@ -2265,11 +2280,16 @@ local function addSpearWatch(part, now)
     end
 end
 
+local nearWatch = {}
+local lastNearQuery = 0
+
 local function resetSpearWatch()
     spearWatch = setmetatable({}, {__mode = "k"})
     spearWatchedNum = 0
     spearAlertUntil = 0
     lastSpearQuery = 0
+    lastNearQuery = 0
+    nearWatch = {}
     spearNewQueue = {}
 end
 
@@ -2280,7 +2300,8 @@ local function spearStep(myChar, myRoot)
     local myX, myY, myZ = myPos.X, myPos.Y, myPos.Z
 
     -- wide refresh: collect every unanchored part inside the watch box
-    if (now - lastSpearQuery) >= CONFIG.SpearQueryInterval then
+    local tq = os.clock()
+    if CONFIG.SpearGuard and (now - lastSpearQuery) >= CONFIG.SpearQueryInterval then
         lastSpearQuery = now
         if not spearQueryParams then
             spearQueryParams = OverlapParams.new()
@@ -2292,81 +2313,124 @@ local function spearStep(myChar, myRoot)
             spearFilterVersion = queryFilterVersion
             spearQueryParams.FilterDescendantsInstances = queryFilterChars
         end
-        if CONFIG.SpearGuard then
-            local okQ, fresh = pcall(function()
-                return workspace:GetPartBoundsInBox(myRoot.CFrame,
-                    Vector3.new(CONFIG.SpearRange * 2, CONFIG.SpearHeight * 2, CONFIG.SpearRange * 2),
-                    spearQueryParams)
-            end)
-            if okQ and type(fresh) == "table" then
-                for i = 1, #fresh do
-                    local part = fresh[i]
-                    if part.Parent and not part.Anchored and not ghosted[part]
-                        and not underHumanoid(part) then
-                        addSpearWatch(part, now)
-                    end
+        local okQ, fresh = pcall(function()
+            return workspace:GetPartBoundsInBox(myRoot.CFrame,
+                Vector3.new(CONFIG.SpearRange * 2, CONFIG.SpearHeight * 2, CONFIG.SpearRange * 2),
+                spearQueryParams)
+        end)
+        if okQ and type(fresh) == "table" then
+            for i = 1, #fresh do
+                local part = fresh[i]
+                if part.Parent and not part.Anchored and not ghosted[part]
+                    and not underHumanoid(part) then
+                    addSpearWatch(part, now)
                 end
             end
-        end
-        -- near box: guarantees every unanchored part that could touch the
-        -- character is watched per-frame, even when the wide query hits its cap
-        if CONFIG.GhostAllUnanchored then
-            if not speckNearParams then
-                speckNearParams = OverlapParams.new()
-                speckNearParams.FilterType = Enum.RaycastFilterType.Exclude
-                speckNearParams.MaxParts = 160
-                speckNearFilterVersion = -1
-            end
-            if speckNearFilterVersion ~= queryFilterVersion then
-                speckNearFilterVersion = queryFilterVersion
-                speckNearParams.FilterDescendantsInstances = queryFilterChars
-            end
-            local okN, nearFresh = pcall(function()
-                return workspace:GetPartBoundsInBox(myRoot.CFrame,
-                    Vector3.new(CONFIG.GhostAllRadius * 2, CONFIG.GhostAllHeight * 2, CONFIG.GhostAllRadius * 2),
-                    speckNearParams)
-            end)
-            if okN and type(nearFresh) == "table" then
-                for i = 1, #nearFresh do
-                    local part = nearFresh[i]
-                    if part.Parent and not part.Anchored and not ghosted[part]
-                        and not underHumanoid(part) then
-                        addSpearWatch(part, now)
-                    end
-                end
-            end
-        end
-        -- parts freshly parented into the world since the last refresh
-        if #spearNewQueue > 0 then
-            local hr = CONFIG.SpearRange + 16
-            local hr2 = hr * hr
-            local hh = CONFIG.SpearHeight + 16
-            for i = 1, #spearNewQueue do
-                local part = spearNewQueue[i]
-                if part.Parent and not part.Anchored and not spearWatch[part]
-                    and part:IsDescendantOf(workspace) and not underHumanoid(part) then
-                    local pp = part.Position
-                    local ddx, ddy, ddz = pp.X - myX, pp.Y - myY, pp.Z - myZ
-                    if math.abs(ddy) <= hh and (ddx * ddx + ddz * ddz) <= hr2 then
-                        addSpearWatch(part, now)
-                    end
-                end
-            end
-            spearNewQueue = {}
         end
     end
+    mark("spQuery", tq)
+
+    -- parts freshly parented into the world: handled every frame, not only on
+    -- query ticks, so a part that is spawned and driven at you on the same
+    -- heartbeat is already watched before the physics step that moves it
+    if #spearNewQueue > 0 then
+        local hr = CONFIG.SpearRange + 16
+        local hr2 = hr * hr
+        local hh = CONFIG.SpearHeight + 16
+        for i = 1, #spearNewQueue do
+            local part = spearNewQueue[i]
+            if part.Parent and not part.Anchored and not spearWatch[part]
+                and part:IsDescendantOf(workspace) and not underHumanoid(part) then
+                local pp = part.Position
+                local ddx, ddy, ddz = pp.X - myX, pp.Y - myY, pp.Z - myZ
+                if math.abs(ddy) <= hh and (ddx * ddx + ddz * ddz) <= hr2 then
+                    addSpearWatch(part, now)
+                end
+            end
+        end
+        spearNewQueue = {}
+    end
+
+    local rootPos = myPos
+    local tnq = os.clock()
+    -- Lean near-box watch: only parts close enough to touch us. Rebuilt at
+    -- GhostAllRefresh; iterated every frame. Kept tiny and separate from the
+    -- wide spear watch so storms cannot multiply per-frame work.
+    if CONFIG.GhostAllUnanchored and (now - lastNearQuery) >= CONFIG.GhostAllRefresh then
+        lastNearQuery = now
+        if not speckNearParams then
+            speckNearParams = OverlapParams.new()
+            speckNearParams.FilterType = Enum.RaycastFilterType.Exclude
+            speckNearParams.MaxParts = 64
+            speckNearFilterVersion = -1
+        end
+        if speckNearFilterVersion ~= queryFilterVersion then
+            speckNearFilterVersion = queryFilterVersion
+            speckNearParams.FilterDescendantsInstances = queryFilterChars
+        end
+        local okN, nearFresh = pcall(function()
+            return workspace:GetPartBoundsInBox(myRoot.CFrame,
+                Vector3.new(CONFIG.GhostAllRadius * 2, CONFIG.GhostAllHeight * 2, CONFIG.GhostAllRadius * 2),
+                speckNearParams)
+        end)
+        local freshNear = {}
+        if okN and type(nearFresh) == "table" then
+            for i = 1, #nearFresh do
+                local part = nearFresh[i]
+                if part.Parent and not part.Anchored and not ghosted[part]
+                    and not underHumanoid(part) then
+                    freshNear[part] = part.Size.Magnitude * 0.5
+                end
+            end
+        end
+        nearWatch = freshNear
+    end
+    mark("spNearQuery", tnq)
+    local tnl = os.clock()
+    if CONFIG.GhostAllUnanchored then
+        for part, halfDiag in pairs(nearWatch) do
+            if not part.Parent or part.Anchored or ghosted[part] then
+                nearWatch[part] = nil
+            else
+                local g = looseGhosted[part]
+                if g then
+                    g.lastSeen = now
+                else
+                    local pp = part.Position
+                    local rx, ry, rz = pp.X - rootPos.X, pp.Y - rootPos.Y, pp.Z - rootPos.Z
+                    local centerDist = math.sqrt(rx * rx + ry * ry + rz * rz)
+                    local surfaceDist = centerDist - halfDiag
+                    if surfaceDist <= CONFIG.GhostAllContactMargin then
+                        local lv = part.AssemblyLinearVelocity
+                        local speed2 = lv:Dot(lv)
+                        local ms = CONFIG.GhostAllMaxSpeedForSupport
+                        if not (speed2 < ms * ms and isStandingSupport(part, rootPos)) then
+                            ghostLoosePart(part, now, true)
+                        end
+                    end
+                end
+            end
+        end
+    end
+    mark("spNearLoop", tnl)
 
     local anyThreat = false
     local anyFastAttack = false
     local count = 0
-    local rootPos = myRoot.Position
+    local sl0 = os.clock()
+    local ghostTime = 0
+    if CONFIG.SpearGuard then
     for part, rec in pairs(spearWatch) do
         if not part.Parent then
             spearWatch[part] = nil
-        elseif part.Anchored or ghosted[part] or underHumanoid(part) then
+        elseif part.Anchored or ghosted[part] then
             spearWatch[part] = nil
         elseif (now - rec.seen) > 1.5 then
             spearWatch[part] = nil
+        elseif looseGhosted[part] then
+            -- already non-collide on our client: no property reads needed,
+            -- the loose scan restores it once it stops moving near us
+            count = count + 1
         else
             count = count + 1
             local pos = part.Position
@@ -2385,21 +2449,10 @@ local function spearStep(myChar, myRoot)
                 if dispSpeed > speed then speed = dispSpeed end
             end
             local movingThreat = jump or speed >= CONFIG.SpearMinSpeed
-            local closeThreat = false
-            if CONFIG.GhostAllUnanchored then
-                local rx, ry, rz = pos.X - rootPos.X, pos.Y - rootPos.Y, pos.Z - rootPos.Z
-                local centerDist = math.sqrt(rx * rx + ry * ry + rz * rz)
-                local surfaceDist = centerDist - part.Size.Magnitude * 0.5
-                if surfaceDist <= CONFIG.GhostAllContactMargin
-                    and not (speed < CONFIG.GhostAllMaxSpeedForSupport
-                        and isStandingSupport(part, rootPos)) then
-                    closeThreat = true
-                end
-            end
-            if movingThreat or closeThreat then
-                ghostLoosePart(part, now)
-            end
             if movingThreat then
+                local g0 = os.clock()
+                ghostLoosePart(part, now, true)
+                ghostTime = ghostTime + (os.clock() - g0)
                 anyThreat = true
                 if speed >= CONFIG.FastThreatSpeed then
                     -- velocity vector, or displacement direction when a
@@ -2417,6 +2470,10 @@ local function spearStep(myChar, myRoot)
             end
         end
     end
+    end
+    mark("spLoop", sl0)
+    perf.spGhost = math.max(perf.spGhost, ghostTime)
+    perfSum.spGhost = (perfSum.spGhost or 0) + ghostTime
     spearWatchedNum = count
     if anyThreat then
         if now >= spearAlertUntil then
@@ -2471,6 +2528,7 @@ local function clampAngular(ang, cap)
 end
 
 local function onHeartbeat()
+    perfFrames = perfFrames + 1
     if not Runtime.alive or not CONFIG.Enabled then return end
 
     if CONFIG.GhostPlayers then
@@ -2485,11 +2543,11 @@ local function onHeartbeat()
         -- laptop (each CanCollide/CanTouch write rebuilds the part's collision),
         -- so the per-frame budget is 12
         local td = os.clock()
-        drainGhostQueue(12)
+        drainGhostQueue(8)
         mark("ghostDrain", td)
     end
 
-    if (os.clock() - lastBodyRelease) >= 2 then
+    if (os.clock() - lastBodyRelease) >= 4 then
         lastBodyRelease = os.clock()
         local tb = os.clock()
         releaseStuckBodies()
@@ -2532,7 +2590,7 @@ local function onHeartbeat()
         end
     end
 
-    if CONFIG.GhostPlayers and (os.clock() - lastCloseGhost) >= 0.2 then
+    if CONFIG.GhostPlayers and (os.clock() - lastCloseGhost) >= 0.5 then
         lastCloseGhost = os.clock()
         local tc = os.clock()
         reassertCloseGhosts(root.Position)
@@ -2606,9 +2664,9 @@ local function onHeartbeat()
     end
     if CONFIG.FreezeEnabled then
         local nowF = os.clock()
-        local fastNow = nowF < fastAlertUntil
-        if stormActive and not fastNow then
-            -- legacy map pins (none are created now) still drop to gravity in
+        if stormActive then
+            -- In a storm the per-frame ghost-all layer handles incoming parts;
+            -- the wide freeze scan stays off so it cannot hitch the client.
             -- bounded batches so a collapsing map can never hang in the air;
             -- only freshly spawned hazard pins stay. Bounded so the restore
             -- itself does not become the hitch.
@@ -3038,6 +3096,23 @@ local API = {
             tostring(lastSafe ~= nil),
             tostring(G.__FlashbackActive), tostring(hum and hum.Sit),
             root and root.AssemblyLinearVelocity.Magnitude or -1)
+    end,
+    -- average CPU ms/frame per section over the last window; resets on read.
+    perfAvg = function()
+        local f = math.max(1, perfFrames)
+        local function avg(k) return (perfSum[k] or 0) * 1000 / f end
+        local s = string.format(
+            "frames=%d avgMs/frame: ghostSweep=%.3f ghostDrain=%.3f release=%.3f closeGhost=%.3f armed=%.3f "
+                .. "spear=%.3f(q%.3f nq%.3f nl%.3f loop%.3f ghost%.3f) stop=%.3f(q%.3f w%.3f) loose=%.3f(q%.3f w%.3f) freeze=%.3f(q%.3f w%.3f) hold=%.3f",
+            perfFrames, avg("ghostSweep"), avg("ghostDrain"), avg("release"), avg("closeGhost"),
+            avg("armed"), avg("spear"),
+            avg("spQuery"), avg("spNearQuery"), avg("spNearLoop"), avg("spLoop"), avg("spGhost"),
+            avg("stop"), avg("stopQuery"), avg("stopWalk"),
+            avg("loose"), avg("looseQuery"), avg("looseWalk"),
+            avg("freeze"), avg("freezeQuery"), avg("freezeWalk"), avg("hold"))
+        for k in pairs(perfSum) do perfSum[k] = 0 end
+        perfFrames = 0
+        return s
     end,
     -- worst-case CPU cost per heartbeat section since the last call, in ms.
     -- This is how a periodic hitch gets named instead of guessed at: the one
