@@ -39,7 +39,7 @@ local R6_RIGHT_MESH = "rbxassetid://101851696"
 local R6_LEFT_MESH = "rbxassetid://101851582"
 local R6_TEXTURE = "rbxassetid://101851254"
 
-local Enabled = { Headless = true, RightLeg = false, LeftLeg = false }
+local Enabled = { Headless = true, RightLeg = true, LeftLeg = false }
 local Applied = { char = nil, Headless = nil, RightLeg = nil, LeftLeg = nil }
 local FEATURES = { "Headless", "RightLeg", "LeftLeg" }
 local CONFIG_FILE = "KarpiKorblox_config.json"
@@ -569,6 +569,7 @@ box.Position = UDim2.new(0, 12, 0, 58)
 box.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
 box.BorderSizePixel = 0
 box.Active = true
+box.Visible = false -- no box on join; RightAlt shows it if needed
 box.Parent = gui
 
 local boxCorner = Instance.new("UICorner")
@@ -736,7 +737,7 @@ end
 addToggle("RightLeg", "Korblox Right Leg", 13)
 addToggle("LeftLeg", "Korblox Left Leg", 39)
 
--- RightAlt hides / shows the box
+-- RightAlt shows / hides the box (hidden by default, nothing on join)
 uiConnect(UserInputService.InputBegan, function(input, gameProcessed)
 	if gameProcessed then
 		return
