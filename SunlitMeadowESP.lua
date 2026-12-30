@@ -1,8 +1,11 @@
 -- Sunlit Meadow Stables: horse ESP + teleport with a WindUI mini GUI.
 -- Wild horses (Workspace.World.WildMounts) and equipped mounts (models with a
--- MountId attribute under player characters) are labelled with the game's own
--- rarity classification (Shared.Genetics.rarity) and rarity colour.
--- GUI controls: ESP toggle, min rarity, auto-TP mode, TP + list buttons.
+-- MountId attribute under player characters) are labelled with the game's
+-- current star ranking (1-5 stars from the wild's own Tag.Stars / LassoPrompt,
+-- or Genetics.starsOf + Genetics.rarity on owned data) and star colour.
+-- Special categories (Secret, Luminous, Event, Chimera, ...) still come from
+-- Genetics.rarity and are shown alongside the star count.
+-- GUI controls: ESP toggle, star/special filter, auto-TP mode, TP + list buttons.
 -- Console: getgenv().SunlitESP.list() / .tpNearest() / .tpBest() / .stats()
 
 -- Sunlit Meadow Stables only (the autoexec loader is place-guarded too;
@@ -15,7 +18,11 @@ end
 local CONFIG = {
     Enabled = true,
 
-    Rarities = {Mythic = true, Divine = true, Secret = true, Luminous = true, Event = true, Exclusive = true}, -- only these tiers show (GUI multi-select)
+    -- Star tiers use the literal labels the dropdown shows: 1★..5★. Special
+    -- categories keep their game ids (Secret, Luminous, Event, Chimera, ...).
+    -- A horse matches when either its primary category or its star rank is
+    -- ticked, so 5★ also includes a 5-star Secret horse.
+    Rarities = {["3★"] = true, ["4★"] = true, ["5★"] = true, Divine = true, Secret = true, Luminous = true, Event = true, Exclusive = true}, -- only these show (GUI multi-select)
     MaxDistance = 20000,       -- studs: effectively whole-map (streaming is the real limit)
     AutoTpMode = "off",        -- "off" | "nearest" | "best": auto-TP to qualifying horses
     AutoTpCooldown = 1,        -- seconds between auto-teleports
@@ -44,6 +51,8 @@ local CONFIG = {
     HopSweepFresh = 90,        -- a sweep older than this is stale evidence: roam again first
     SecretOnly = false,        -- hunt profile: Secret horses only, roam + hop forced on
     WildHuntAuto = true,       -- Wild Hunt tab: travel on warning, work the rope/catch when it goes live
+    AutoDailyClaim = true,     -- Extras tab: claim the daily login reward on load when it is available
+    ShowDetails = false,       -- ESP second line: full coat/pattern/marking/traits/eyes/size text instead of breed+coat
     -- Job ledger. Every server this script has stood in is recorded, and the
     -- hop picker refuses all of them -- so "a different server" is a filter on
     -- a list of real ids, not a hope that TeleportService cooperates.
@@ -54,7 +63,7 @@ local CONFIG = {
     PrivateServerId = nil,     -- remembered VIP server id, captured on load inside a private server
     PrivateServerOwnerId = 0,  -- UserId that owns the remembered private server
     FpsBooster = true,         -- AFK roaming perf: 30fps cap, shadows/effects off, light stream sweep, distant horses de-animated (all restored on toggle-off)
-    AfkExploreMinRarities = {Epic = true, Legendary = true, Mythic = true, Divine = true, Secret = true, Luminous = true, Event = true, Exclusive = true, Developer = true}, -- Highest mode: keep exploring until one of these tiers is around (empty = any)
+    AfkExploreMinRarities = {["3★"] = true, ["4★"] = true, ["5★"] = true, Divine = true, Secret = true, Luminous = true, Event = true, Exclusive = true, Developer = true}, -- Highest mode: keep exploring until one of these tiers is around (empty = any)
     LassoFollowDist = 14,      -- studs to hold from the horse while it runs (snap range is 28)
     LassoFollowPatDist = 4,    -- studs from the pat prompt point when it stops/winded (prompt actually appears)
     LassoFollowDeadband = 3,   -- studs around the hold point where we stand still for the pat
@@ -91,16 +100,66 @@ local Genetics, GameConfig
 pcall(function() Genetics = require(ReplicatedStorage.Shared.Genetics) end)
 pcall(function() GameConfig = require(ReplicatedStorage.Shared.Config) end)
 
-local FALLBACK_INDEX = {
-    Common = 1, Uncommon = 2, Rare = 3, Epic = 4, Legendary = 5,
-    Mythic = 6, Divine = 7, Secret = 8, Luminous = 9, Event = 10,
-    Exclusive = 11, Developer = 12,
+-- Star tiers (1★..5★) replaced the old Common..Mythic rarity ladder in the
+-- Dec 28 update. A horse has a star count 1-5 and may also carry a special
+-- appearance category (Secret, Luminous, Event, Chimera, ...). Both are kept
+-- in one filter set: ticked star ranks match any horse with that many stars,
+-- ticked specials additionally match those appearances.
+local STAR_KEYS = {"1★", "2★", "3★", "4★", "5★"}
+local STAR_GLYPHS = {"★", "★★", "★★★", "★★★★", "★★★★★"}
+local SPECIAL_KEYS = {"Divine", "Secret", "Luminous", "Event", "Exclusive", "Chimera", "Meadow-Dyed", "Wild Hunt", "Raffle Horse", "Reward", "Developer"}
+local RARITY_ORDER = {"1★", "2★", "3★", "4★", "5★", "Divine", "Secret", "Luminous", "Event", "Exclusive", "Chimera", "Meadow-Dyed", "Wild Hunt", "Raffle Horse", "Reward", "Developer"}
+local RARITY_INDEX = {}
+for _i, _id in ipairs(RARITY_ORDER) do RARITY_INDEX[_id] = _i end
+
+-- Old persisted configs carry Common..Mythic keys; fold them into star tiers
+-- on load so existing selections keep working without a reset.
+local LEGACY_KEY_MAP = {
+    Common = "1★", Uncommon = "1★", Rare = "2★", Epic = "3★",
+    Legendary = "4★", Mythic = "5★",
+    Divine = "Divine", Secret = "Secret", Luminous = "Luminous",
+    Event = "Event", Exclusive = "Exclusive", Developer = "Developer",
 }
+
 local FALLBACK_COLORS = {
-    Common = "#BDB7AB", Uncommon = "#8FBF7A", Rare = "#6FA8DC",
-    Epic = "#B066F0", Legendary = "#F5B342", Mythic = "#F0527A",
-    Divine = "#A98BFF", Secret = "#5FE3D6",
+    ["1★"] = "#70E860", ["2★"] = "#54B0FF", ["3★"] = "#B066F0",
+    ["4★"] = "#F5B342", ["5★"] = "#F0527A",
+    Divine = "#A98BFF", Secret = "#5FE3D6", Luminous = "#62FFD8",
+    Event = "#E8F4FF", Exclusive = "#FF8A78", Chimera = "#E59A5B",
+    ["Meadow-Dyed"] = "#F28CB6", ["Wild Hunt"] = "#E2533A",
+    ["Raffle Horse"] = "#22A79A", Reward = "#E98AB8", Developer = "#A3A8B0",
 }
+
+local function normalizeRarityKey(id)
+    if type(id) ~= "string" then return nil end
+    if RARITY_INDEX[id] then return id end
+    return LEGACY_KEY_MAP[id]
+end
+
+local function migrateRaritySet(t)
+    local set = {}
+    if type(t) ~= "table" then return set end
+    for id in pairs(t) do
+        local key = normalizeRarityKey(id)
+        if key then set[key] = true end
+    end
+    return set
+end
+
+-- A horse matches a filter set when its primary category (its special id,
+-- or its star key for plain star horses) is ticked OR its star rank is ticked.
+local function matchesRarity(set, info)
+    if type(set) ~= "table" or type(info) ~= "table" then return false end
+    if info.id and set[info.id] then return true end
+    if info.starId and set[info.starId] then return true end
+    return false
+end
+
+local function rarityChoices()
+    local out = {}
+    for i, id in ipairs(RARITY_ORDER) do out[i] = id end
+    return out
+end
 
 -- Persisted settings: rarity selection, AutoTP mode and toggles survive
 -- re-executes/rejoins, so execute restores exactly what you left ticked
@@ -162,6 +221,10 @@ local function saveEspConfig()
             PrivateServerId = CONFIG.PrivateServerId,
             PrivateServerOwnerId = CONFIG.PrivateServerOwnerId,
             WildHuntAuto = CONFIG.WildHuntAuto,
+            AutoDailyClaim = CONFIG.AutoDailyClaim,
+            ShowDetails = CONFIG.ShowDetails,
+            ShowOwned = CONFIG.ShowOwned,
+            ShowOtherMounts = CONFIG.ShowOtherMounts,
         }))
     end)
 end
@@ -175,11 +238,7 @@ local function loadEspConfig()
     end)
     if not ok or type(data) ~= "table" then return end
     if type(data.Rarities) == "table" then
-        local set = {}
-        for id in pairs(data.Rarities) do
-            if FALLBACK_INDEX[id] then set[id] = true end
-        end
-        CONFIG.Rarities = set
+        CONFIG.Rarities = migrateRaritySet(data.Rarities)
     end
     if data.AutoTpMode == "off" or data.AutoTpMode == "nearest" or data.AutoTpMode == "best" then
         CONFIG.AutoTpMode = data.AutoTpMode
@@ -193,15 +252,11 @@ local function loadEspConfig()
         CONFIG.AfkTargetMode = data.AfkTargetMode
     end
     if type(data.AfkHuntRarities) == "table" then
-        local set = {}
-        for id in pairs(data.AfkHuntRarities) do
-            if FALLBACK_INDEX[id] then set[id] = true end
-        end
-        CONFIG.AfkHuntRarities = set
-    elseif type(data.AfkHuntRarity) == "string" and data.AfkHuntRarity ~= "Any"
-        and FALLBACK_INDEX[data.AfkHuntRarity] then
-        -- migrate the old single-select hunt field
-        CONFIG.AfkHuntRarities = {[data.AfkHuntRarity] = true}
+        CONFIG.AfkHuntRarities = migrateRaritySet(data.AfkHuntRarities)
+    elseif type(data.AfkHuntRarity) == "string" and data.AfkHuntRarity ~= "Any" then
+        -- migrate the old single-select hunt field (old tier names fold into stars)
+        local key = normalizeRarityKey(data.AfkHuntRarity)
+        if key then CONFIG.AfkHuntRarities = {[key] = true} end
     end
     if type(data.AfkEnabled) == "boolean" then CONFIG.AfkEnabled = data.AfkEnabled end
     if type(data.AfkAutoPat) == "boolean" then CONFIG.AfkAutoPat = data.AfkAutoPat end
@@ -221,19 +276,21 @@ local function loadEspConfig()
     -- AutoHopIntervalMin removed: hop is conditional (full sweep found nothing), not timed
     if type(data.FpsBooster) == "boolean" then CONFIG.FpsBooster = data.FpsBooster end
     if type(data.AfkExploreMinRarities) == "table" then
-        local set = {}
-        for id in pairs(data.AfkExploreMinRarities) do
-            if FALLBACK_INDEX[id] then set[id] = true end
+        CONFIG.AfkExploreMinRarities = migrateRaritySet(data.AfkExploreMinRarities)
+    elseif type(data.AfkExploreMinRarity) == "string" then
+        -- migrate the old single min-rarity setting: star tiers expand to
+        -- "that star and above", specials stay themselves
+        local key = normalizeRarityKey(data.AfkExploreMinRarity)
+        if key then
+            local set = {}
+            if key:sub(-1) == "★" then
+                local minStars = tonumber(key:sub(1, 1)) or 1
+                for n = minStars, 5 do set[STAR_KEYS[n]] = true end
+            else
+                set[key] = true
+            end
+            CONFIG.AfkExploreMinRarities = set
         end
-        CONFIG.AfkExploreMinRarities = set
-    elseif FALLBACK_INDEX[data.AfkExploreMinRarity] then
-        -- migrate the old single min-rarity setting to "that tier and above"
-        local minIdx = FALLBACK_INDEX[data.AfkExploreMinRarity]
-        local set = {}
-        for id, idx in pairs(FALLBACK_INDEX) do
-            if idx >= minIdx then set[id] = true end
-        end
-        CONFIG.AfkExploreMinRarities = set
     end
     if data.RouteMode == "x" or data.RouteMode == "sweep" then CONFIG.RouteMode = data.RouteMode end
     if type(data.RouteFill) == "boolean" then CONFIG.RouteFill = data.RouteFill end
@@ -263,6 +320,10 @@ local function loadEspConfig()
     if type(data.PrivateServerId) == "string" and #data.PrivateServerId > 4 then CONFIG.PrivateServerId = data.PrivateServerId end
     if type(data.PrivateServerOwnerId) == "number" then CONFIG.PrivateServerOwnerId = data.PrivateServerOwnerId end
     if type(data.WildHuntAuto) == "boolean" then CONFIG.WildHuntAuto = data.WildHuntAuto end
+    if type(data.AutoDailyClaim) == "boolean" then CONFIG.AutoDailyClaim = data.AutoDailyClaim end
+    if type(data.ShowDetails) == "boolean" then CONFIG.ShowDetails = data.ShowDetails end
+    if type(data.ShowOwned) == "boolean" then CONFIG.ShowOwned = data.ShowOwned end
+    if type(data.ShowOtherMounts) == "boolean" then CONFIG.ShowOtherMounts = data.ShowOtherMounts end
     -- A persisted profile flag has to win over persisted sets. The GUI writes
     -- Rarities/AfkHuntRarities on its own and never touches SecretOnly, so the
     -- file could read "Secret only" while the sets held seven tiers -- the
@@ -417,18 +478,41 @@ local function trackConn(conn)
     return conn
 end
 
-local function rarityIndexOf(id)
-    if GameConfig and type(GameConfig.RarityIndex) == "table" and GameConfig.RarityIndex[id] then
-        return GameConfig.RarityIndex[id]
-    end
-    return FALLBACK_INDEX[id] or 1
-end
-
 local function rarityColorOf(id, hex)
-    local h = hex or FALLBACK_COLORS[id] or FALLBACK_COLORS.Common
+    local h = hex or FALLBACK_COLORS[id] or FALLBACK_COLORS["1★"]
     local ok, col = pcall(function() return Color3.fromHex(h) end)
     if ok and col then return col end
     return Color3.new(1, 1, 1)
+end
+
+-- Special appearance categories outrank the plain star rank for naming and
+-- colour. Priority only decides which label wins when Genetics reports more
+-- than one on the same candidate.
+local SPECIAL_SET = {}
+local SPECIAL_PRIORITY = {
+    Luminous = 100, Chimera = 90, ["Wild Hunt"] = 85, ["Raffle Horse"] = 80,
+    Secret = 70, Event = 65, Exclusive = 60, ["Meadow-Dyed"] = 55,
+    Divine = 50, Reward = 40, Developer = 30,
+}
+for _, id in ipairs(SPECIAL_KEYS) do
+    SPECIAL_SET[id] = true
+    SPECIAL_PRIORITY[id] = SPECIAL_PRIORITY[id] or 20
+end
+
+local function starsFromLegacyId(id)
+    if type(id) ~= "string" then return nil end
+    if GameConfig and GameConfig.Stars and type(GameConfig.Stars.of) == "table" then
+        local n = tonumber(GameConfig.Stars.of[id])
+        if n then return n end
+    end
+    local key = LEGACY_KEY_MAP[id]
+    if key then return tonumber(key:sub(1, 1)) end
+    return nil
+end
+
+local function cleanCoatName(v)
+    if type(v) ~= "string" or v == "" then return "?" end
+    return (v:gsub("_%d+$", ""):gsub("_", " "))
 end
 
 -- Allele name canonicalization: the genetics tables register display names
@@ -438,7 +522,7 @@ end
 -- comparison (exact normalized, then shortest affix match), built once from
 -- Config.Species.Horse.genes (+ Eyes.colours).
 local canonicalByCategory = nil
-local promptTierCache = setmetatable({}, {__mode = "k"}) -- model -> tier string | false (no/invalid prompt text)
+local starTagCache = setmetatable({}, {__mode = "k"}) -- model -> tag info table | false
 
 local function normAlleleName(s)
     return s:lower():gsub("[%s%-_]+", ""):gsub("%d+$", "")
@@ -490,41 +574,110 @@ local function canonicalAllele(cat, v)
     return v
 end
 
+-- Read the game's own star rank/colour off a wild model. Post-Update-3019
+-- models carry a BillboardGui "Tag" with a TextLabel "Stars" = "(N) ★.."
+-- and a detail line (coat | pattern | marking | eyes | traits | size);
+-- the LassoPrompt ObjectText is "(N) ★ Breed". Both are stamped from FULL
+-- mount data, so they outrank any partial-attribute Genetics rebuild.
+local function parseStarCount(text)
+    if type(text) ~= "string" then return nil end
+    local n = tonumber(text:match("^%s*%((%d)%)")) or tonumber(text:match("^%s*(%d)%s*★"))
+    if n and n >= 1 and n <= 5 then return math.floor(n) end
+    return nil
+end
+
+local function colorHexOf(c)
+    if typeof(c) ~= "Color3" then return nil end
+    return string.format("%02X%02X%02X",
+        math.floor(math.clamp(c.R, 0, 1) * 255 + 0.5),
+        math.floor(math.clamp(c.G, 0, 1) * 255 + 0.5),
+        math.floor(math.clamp(c.B, 0, 1) * 255 + 0.5))
+end
+
+local function wildTagInfo(model)
+    if not model then return nil end
+    local cached = starTagCache[model]
+    if cached ~= nil then return cached or nil end
+    local out = nil
+    local tag = model:FindFirstChild("Tag", true)
+    if tag then
+        for _, d in ipairs(tag:GetDescendants()) do
+            if d:IsA("TextLabel") then
+                if d.Name == "Stars" then
+                    local n = parseStarCount(d.Text)
+                    if n then
+                        out = out or {}
+                        out.stars = n
+                        out.hex = out.hex or colorHexOf(d.TextColor3)
+                    end
+                elseif type(d.Text) == "string" then
+                    local txt = d.Text
+                    if txt:sub(1, 5) == "Wild " and not (out and out.title) then
+                        out = out or {}
+                        out.title = txt:sub(6)
+                    elseif txt ~= "" and not txt:match("^%(%d%)") and not (out and out.detail) then
+                        out = out or {}
+                        out.detail = txt
+                    end
+                end
+            end
+        end
+    end
+    if not (out and out.stars) then
+        for _, d in ipairs(model:GetDescendants()) do
+            if d:IsA("ProximityPrompt") and d.Name == "LassoPrompt" then
+                local n = parseStarCount(d.ObjectText)
+                if n then out = out or {}; out.stars = n end
+                break
+            end
+        end
+    end
+    starTagCache[model] = out or false
+    return out
+end
+
+local function pickSpecial(current, candidate)
+    if not candidate or not SPECIAL_SET[candidate] then return current end
+    if not current then return candidate end
+    return (SPECIAL_PRIORITY[candidate] or 0) > (SPECIAL_PRIORITY[current] or 0) and candidate or current
+end
+
+-- Fold a computed star count, a special category and a colour into the shape
+-- every other section reads: id = filter key (special, else "N★"),
+-- starId = "N★", tag = display text ("★★★★ Secret" / "★★★"), index = ranking.
+local function finishInfo(info, stars, special, hex)
+    stars = math.clamp(math.floor(tonumber(stars) or 1), 1, 5)
+    if special and not SPECIAL_SET[special] then special = nil end
+    info.stars = stars
+    info.starId = STAR_KEYS[stars]
+    info.starGlyph = STAR_GLYPHS[stars]
+    info.special = special
+    info.id = special or info.starId
+    info.index = stars + (special and 0.5 or 0)
+    info.tag = special and (info.starGlyph .. " " .. special) or info.starGlyph
+    info.color = rarityColorOf(info.id, hex)
+    return info
+end
+
 -- Build the mount-data shape Shared.Genetics expects from a world model's
 -- flattened attributes (Genetics.rarity reads species + dominant gene alleles).
 -- Appaloosa attributes are White-category alleles in genetics (Blanket,
 -- Snowflake, Pinto...), so they feed the White slot in the canonical build.
--- The wild model's LassoPrompt ObjectText ("Mythic Mustang") is stamped by
--- the game from FULL mount data (dominant + recessive alleles). Recessives
--- are not exposed in model attributes, so a dominant-only rebuild scores
--- some true Mythics as Epic. The prompt text outranks the computed tier.
-local function promptTierOf(model)
-    if not model then return nil end
-    local cached = promptTierCache[model]
-    if cached ~= nil then return cached or nil end
-    local tier = false
-    for _, d in ipairs(model:GetDescendants()) do
-        if d:IsA("ProximityPrompt") and d.Name == "LassoPrompt" then
-            local first = (d.ObjectText or ""):match("^(%a+)")
-            if first == "Chimera" then
-                tier = "Secret"
-            elseif first and FALLBACK_INDEX[first] then
-                tier = first
-            end
-            break
-        end
-    end
-    promptTierCache[model] = tier
-    return tier or nil
-end
-
+-- The star rank comes from the model's own Tag/LassoPrompt; Genetics is only
+-- consulted for special appearance categories and as a star fallback when a
+-- model has no tag (e.g. another player's equipped mount).
 local function classifyFromAttributes(at, model)
+    local tag = wildTagInfo(model)
+    local detailCoat = tag and tag.detail and tag.detail:match("^%s*([^|]+)")
     local info = {
-        id = "Common",
-        breed = at.Breed or "?",
-        coat = at.Coat or "?",
+        breed = at.Breed or (tag and tag.title) or "?",
+        coat = detailCoat or cleanCoatName(at.Coat),
         pattern = at.Pattern or at.Appaloosa,
+        detail = tag and tag.detail or nil,
     }
+    local stars = tag and tag.stars or nil
+    local special = nil
+    local flags = {}
     if Genetics then
         local function buildCand(mode)
             local function allele(cat, v, fallback)
@@ -550,62 +703,70 @@ local function classifyFromAttributes(at, model)
                 },
             }
         end
-        local bestIndex, flags = 1, {}
         for _, mode in ipairs({"canon", "raw", "strip"}) do
             local cand = buildCand(mode)
             local ok, r = pcall(function() return Genetics.rarity(cand) end)
-            if ok and type(r) == "table" and r.id then
-                local idx = rarityIndexOf(r.id)
-                if idx > bestIndex then
-                    bestIndex = idx
-                    info.id = r.id
-                    info.hex = r.color
+            if ok and type(r) == "table" then
+                if type(r.id) == "string" and SPECIAL_SET[r.id] then
+                    special = pickSpecial(special, r.id)
+                end
+                if not stars then
+                    local rs = tonumber(r.stars) or starsFromLegacyId(r.id)
+                    if rs and rs > (stars or 0) then stars = rs end
                 end
             end
-            for _, fn in ipairs({"isLuminous", "isSecretCoat", "isChimera", "isAlbino"}) do
+            if not stars then
+                for _, fn in ipairs({"starsOf", "bornStars"}) do
+                    local okS, s = pcall(function() return Genetics[fn](cand) end)
+                    if okS and type(s) == "number" and s > (stars or 0) then stars = s end
+                end
+            end
+            for _, fn in ipairs({"isLuminous", "isSecretCoat", "isChimera", "isAlbino", "isDyed"}) do
                 local okF, v = pcall(function() return Genetics[fn](cand) end)
                 if okF and v == true then flags[fn] = true end
             end
         end
         -- MountVisuals writes Glow only when a glow layer is present
         if at.Glow ~= nil then flags.isLuminous = true end
-        -- MountVisuals writes a literal Albino attribute on the model; the
-        -- game guarantees albinos are at least Mythic regardless of score
-        if at.Albino == true then
-            flags.isAlbino = true
-            if bestIndex < 6 then
-                info.id = "Mythic"
-                bestIndex = 6
-            end
+        if at.Dyed == true or at.MeadowDyed == true then flags.isDyed = true end
+        if flags.isLuminous then special = pickSpecial(special, "Luminous") end
+        if flags.isChimera then special = pickSpecial(special, "Chimera") end
+        if flags.isSecretCoat then special = pickSpecial(special, "Secret") end
+        if flags.isDyed then special = pickSpecial(special, "Meadow-Dyed") end
+        -- MountVisuals writes a literal Albino attribute; the game guarantees
+        -- albinos rank at the top of the old ladder when no tag is present
+        if at.Albino == true or flags.isAlbino then
+            info.albino = true
+            if not stars then stars = 5 end
         end
-        if flags.isLuminous and rarityIndexOf(info.id) < 9 then
-            info.id = "Luminous"
-        elseif (flags.isSecretCoat or flags.isChimera) and rarityIndexOf(info.id) < 8 then
-            info.id = "Secret"
-        end
-        if flags.isAlbino then info.albino = true end
     end
-    local promptTier = promptTierOf(model)
-    if promptTier and FALLBACK_INDEX[promptTier] then
-        info.id = promptTier
-    end
-    info.index = rarityIndexOf(info.id)
-    info.color = rarityColorOf(info.id, info.hex)
-    return info
+    -- Tag colour is the star-rank colour; a special category paints its own
+    -- colour instead so Secrets/clones stand out the way they used to.
+    local hex = (special and nil) or (tag and tag.hex) or nil
+    return finishInfo(info, stars or 1, special, hex)
 end
 
 local function classifyOwnedData(data)
-    local info = {id = "Common", breed = data.breed or "?", coat = "?", name = data.name}
+    local info = {breed = data.breed or "?", coat = "?", name = data.name}
+    local stars, special, hex = nil, nil, nil
     if Genetics then
         local ok, r = pcall(function() return Genetics.rarity(data) end)
-        if ok and type(r) == "table" and r.id then
-            info.id = r.id
-            info.hex = r.color
+        if ok and type(r) == "table" then
+            stars = tonumber(r.stars)
+            if type(r.id) == "string" then
+                if SPECIAL_SET[r.id] then special = r.id
+                elseif not stars then stars = starsFromLegacyId(r.id) end
+            end
+            hex = r.color
+        end
+        if not stars then
+            for _, fn in ipairs({"starsOf", "bornStars"}) do
+                local okS, s = pcall(function() return Genetics[fn](data) end)
+                if okS and type(s) == "number" and s > (stars or 0) then stars = s end
+            end
         end
     end
-    info.index = rarityIndexOf(info.id)
-    info.color = rarityColorOf(info.id, info.hex)
-    return info
+    return finishInfo(info, stars or 1, special, hex)
 end
 
 -- ============ DRAWINGS ============ --
@@ -712,8 +873,6 @@ local function entryPosition(entry)
     return entry.lastPos
 end
 
-local RARITY_ORDER = {"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Divine", "Secret", "Luminous", "Event", "Exclusive", "Developer"}
-
 local function raritySetString()
     local parts = {}
     for _, id in ipairs(RARITY_ORDER) do
@@ -763,7 +922,7 @@ local function infoForWild(model, at)
         c.uses = (c.uses or 0) + 1
         return c.info, c.height
     end
-    if c then promptTierCache[model] = nil end
+    if c then starTagCache[model] = nil end
     local info = classifyFromAttributes(at, model)
     local height = modelHeight(model)
     infoCache[model] = {sig = sig, info = info, height = height, uses = 0}
@@ -780,7 +939,7 @@ local function collectEntries(includeBelowMin)
                 if model:IsA("Model") then
                     local info, height = infoForWild(model, model:GetAttributes())
                     local mid = model:GetAttribute("MountId")
-                    if includeBelowMin or CONFIG.Rarities[info.id] then
+                    if includeBelowMin or matchesRarity(CONFIG.Rarities, info) then
                         out[#out + 1] = {model = model, key = model, kind = "wild", info = info, height = height, mountId = mid and tostring(mid) or nil}
                     end
                 end
@@ -805,7 +964,7 @@ local function collectEntries(includeBelowMin)
                             info = classifyFromAttributes(child:GetAttributes(), child)
                             info.name = child.Name
                         end
-                        if includeBelowMin or CONFIG.Rarities[info.id] or isMine then
+                        if includeBelowMin or matchesRarity(CONFIG.Rarities, info) or isMine then
                             out[#out + 1] = {
                                 model = child, key = child, kind = isMine and "owned" or "other",
                                 info = info, height = modelHeight(child), mountId = mid,
@@ -903,7 +1062,7 @@ local function tpToEntry(entry)
         return false
     end
     print(string.format("[SunlitESP] TP -> %s (%s) %s", entry.kind,
-        tostring(entry.info.id), tostring(entry.info.name or (entry.model and entry.model.Name) or "wild horse")))
+        tostring(entry.info.tag or entry.info.id), tostring(entry.info.name or (entry.model and entry.model.Name) or "wild horse")))
     return true
 end
 
@@ -1255,7 +1414,7 @@ trackConn(RunService.RenderStepped:Connect(function()
                 end
                 if (now - s.textAt) >= TEXT_HZ then
                     s.textAt = now
-                    s.rarityText = string.format("%s %s [%d studs]", arrow, entry.info.id, math.floor(dist))
+                    s.rarityText = string.format("%s %s [%d studs]", arrow, entry.info.tag or entry.info.id, math.floor(dist))
                 end
                 if s.rarityText and s.rarity.Text ~= s.rarityText then s.rarity.Text = s.rarityText end
                 if s.curCol ~= col then
@@ -1301,17 +1460,25 @@ trackConn(RunService.RenderStepped:Connect(function()
 
                 if (now - s.textAt) >= TEXT_HZ then
                     s.textAt = now
-                    s.rarityText = entry.info.id .. (entry.info.albino and " ALBINO" or "")
+                    s.rarityText = (entry.info.tag or entry.info.id)
+                        .. (entry.info.albino and " ALBINO" or "")
                         .. string.format(" [%d studs]", math.floor(dist))
                 end
                 if s.rarityText and s.rarity.Text ~= s.rarityText then s.rarity.Text = s.rarityText end
 
-                -- name / breed pair and the kind tag never change for a given
-                -- model, so they are built once and then left alone
-                if not s.labelText then
-                    s.labelText = entry.info.name
+                -- name/breed pair, or the full tag detail line when ShowDetails
+                -- is on (coat | pattern | marking | eyes | traits | size).
+                -- Compare instead of cache-once so the toggle applies live.
+                local wantLabel
+                if CONFIG.ShowDetails and entry.info.detail and entry.info.detail ~= "" then
+                    wantLabel = entry.info.detail:sub(1, 96)
+                else
+                    wantLabel = entry.info.name
                         or (tostring(entry.info.breed) .. " " .. tostring(entry.info.coat))
-                    s.info.Text = s.labelText
+                end
+                if s.labelText ~= wantLabel then
+                    s.labelText = wantLabel
+                    s.info.Text = wantLabel
                 end
                 if s.kindText ~= entry.kind then
                     s.kindText = entry.kind
@@ -1601,13 +1768,13 @@ local function pickAfkTargetRaw(root)
     local huntSet = CONFIG.AfkHuntRarities
     if huntSet and next(huntSet) then
         for _, e in ipairs(all) do
-            if huntSet[e.info.id] then consider(e) end
+            if matchesRarity(huntSet, e.info) then consider(e) end
         end
         return best
     end
     if CONFIG.AfkTargetMode == "selected" then
         for _, e in ipairs(all) do
-            if CONFIG.Rarities[e.info.id] then consider(e) end
+            if matchesRarity(CONFIG.Rarities, e.info) then consider(e) end
         end
         if best then return best end
     end
@@ -1622,7 +1789,7 @@ local function pickAfkTarget(root)
     if best and CONFIG.AfkExplore and CONFIG.AfkTargetMode == "highest"
         and not (CONFIG.AfkHuntRarities and next(CONFIG.AfkHuntRarities)) then
         local minSet = CONFIG.AfkExploreMinRarities
-        if minSet and next(minSet) and not minSet[best.info.id] then
+        if minSet and next(minSet) and not matchesRarity(minSet, best.info) then
             return nil
         end
     end
@@ -1849,16 +2016,21 @@ end
 -- The tier comes from the same classifier the ESP uses, so a Secret showing
 -- in this log is the same Secret the ESP painted.
 local function reportStop(zname, wilds, held)
-    local bestIdx, bestName, seen = 0, "none", 0
+    local bestIdx, bestName, seen, secret = 0, "none", 0, false
     for _, e in ipairs(collectEntries(true)) do
         if e.kind == "wild" then
             seen = seen + 1
-            if e.info.index > bestIdx then bestIdx, bestName = e.info.index, e.info.id end
+            if e.info.index > bestIdx then
+                bestIdx, bestName = e.info.index, (e.info.tag or e.info.id)
+            end
+            if e.info.special == "Secret" or e.info.special == "Chimera" then
+                secret = true
+            end
         end
     end
     print(string.format("[SunlitESP] stop %s: %d wilds streamed, best=%s, held %.1fs",
         zname, seen, bestName, held))
-    if bestName == "Secret" or bestName == "Chimera" then
+    if secret then
         print("[SunlitESP] SECRET at " .. zname)
     end
 end
@@ -2410,7 +2582,7 @@ local function afkStep()
                                 afk.lassoAttempts = 0
                                 afk.wildHuntCatch = true
                                 print(string.format("[SunlitESP] Wild Hunt target: %s (%s %s)",
-                                    horse.Name, tostring(entry.info.id), tostring(entry.info.breed)))
+                                    horse.Name, tostring(entry.info.tag or entry.info.id), tostring(entry.info.breed)))
                             end
                             wildHuntLive = true
                         end
@@ -2483,7 +2655,7 @@ local function afkStep()
                         -- repeated instant-fires were not accepted: proper
                         -- press-and-hold for the prompt's full hold duration
                         local promptRef, holdDur = prompt, tonumber(prompt.HoldDuration) or 0
-                        spawnTask(function()
+                        task.spawn(function()
                             pcall(function() promptRef:InputHoldBegin() end)
                             task.wait(holdDur + 0.25)
                             pcall(function() promptRef:InputHoldEnd() end)
@@ -2515,7 +2687,7 @@ local function afkStep()
         afk.lassoAttempts = 0
         afk.exploreIdx = 0
         print(string.format("[SunlitESP] AFK target: %s %s/%s dist=%.0f",
-            tostring(afk.targetEntry.info.id), tostring(afk.targetEntry.info.breed),
+            tostring(afk.targetEntry.info.tag or afk.targetEntry.info.id), tostring(afk.targetEntry.info.breed),
             tostring(afk.targetEntry.info.coat), afk.targetEntry._dist or -1))
     end
     local entry = afk.targetEntry
@@ -2573,7 +2745,7 @@ local function afkStatus()
     return string.format("afk=%s mode=%s catchId=%s phase=%s target=%s lastResult=%s",
         tostring(CONFIG.AfkEnabled), CONFIG.AfkTargetMode, tostring(afk.catchId),
         tostring(afk.chasePhase),
-        afk.targetEntry and tostring(afk.targetEntry.info.id) or "none",
+        afk.targetEntry and tostring(afk.targetEntry.info.tag or afk.targetEntry.info.id) or "none",
         tostring(afk.lastResult))
 end
 
@@ -2720,6 +2892,36 @@ local function shutdown()
     if G.__SunlitESPShutdown == shutdown then G.__SunlitESPShutdown = nil end
 end
 
+-- Daily login reward (Dec 28 update): Remotes.ClaimDaily is a RemoteFunction;
+-- the server answers {ok=true, day=N, coins, tokens, items} when a reward is
+-- still claimable and ok=false/error when today's already collected.
+local function claimDaily(verbose)
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local remote = remotes and remotes:FindFirstChild("ClaimDaily")
+    if not remote or not remote:IsA("RemoteFunction") then
+        if verbose then print("[SunlitESP] ClaimDaily remote not found") end
+        return false, "no remote"
+    end
+    local ok, res = pcall(function() return remote:InvokeServer() end)
+    if not ok then
+        if verbose then print("[SunlitESP] ClaimDaily failed: " .. tostring(res)) end
+        return false, res
+    end
+    local claimed = type(res) == "table" and res.ok == true
+    if verbose or claimed then
+        if claimed then
+            local parts = {}
+            if res.day then parts[#parts + 1] = "day " .. tostring(res.day) end
+            if res.coins then parts[#parts + 1] = tostring(res.coins) .. " coins" end
+            if res.tokens then parts[#parts + 1] = tostring(res.tokens) .. " token(s)" end
+            print("[SunlitESP] daily reward claimed (" .. table.concat(parts, ", ") .. ")")
+        else
+            print("[SunlitESP] daily reward not available right now")
+        end
+    end
+    return claimed, res
+end
+
 local API = {
     config = CONFIG,
     shutdown = shutdown,
@@ -2738,16 +2940,34 @@ local API = {
             local dist = (pos and root) and math.floor((pos - root.Position).Magnitude) or -1
             rows[#rows + 1] = {
                 index = e.info.index,
-                text = string.format("%s %-10s %-4s %-16s %-12s dist=%d", e.kind,
-                    tostring(e.info.id), "", tostring(e.info.name or (tostring(e.info.breed) .. "/" .. tostring(e.info.coat))),
+                text = string.format("%s %-18s %-16s %-12s dist=%d", e.kind,
+                    tostring(e.info.tag or e.info.id),
+                    tostring(e.info.name or (tostring(e.info.breed) .. "/" .. tostring(e.info.coat))),
                     tostring(e.info.breed), dist),
             }
         end
         table.sort(rows, function(a, b) return a.index > b.index end)
         for _, r in ipairs(rows) do print("[SunlitESP] " .. r.text) end
-        print(string.format("[SunlitESP] %d horses tracked (all rarities)", #rows))
+        print(string.format("[SunlitESP] %d horses tracked (all stars)", #rows))
         return #rows
     end,
+    listOwned = function()
+        refreshOwned()
+        local rows = {}
+        for id, data in pairs(ownedByMountId) do
+            local info = classifyOwnedData(data)
+            rows[#rows + 1] = {
+                index = info.index,
+                text = string.format("%-20s %-14s %-16s %s", info.tag or info.id,
+                    tostring(info.breed), tostring(info.name or "?"), tostring(id):sub(1, 8)),
+            }
+        end
+        table.sort(rows, function(a, b) return a.index > b.index end)
+        for _, r in ipairs(rows) do print("[SunlitESP] owned " .. r.text) end
+        print(string.format("[SunlitESP] %d owned mounts", #rows))
+        return #rows
+    end,
+    claimDaily = function() return claimDaily(true) end,
     tpNearest = function()
         local best = pickEntry("nearest")
         return best and tpToEntry(best) or false
@@ -2777,8 +2997,9 @@ local API = {
     setRarities = function(list)
         if type(list) ~= "table" then return false end
         local set = {}
-        for _, id in ipairs(list) do
-            if FALLBACK_INDEX[id] then set[id] = true end
+        for _, raw in ipairs(list) do
+            local id = normalizeRarityKey(raw)
+            if id then set[id] = true end
         end
         -- setting rarities by hand leaves the Secret profile
         local n, only = 0, true
@@ -2804,11 +3025,12 @@ local API = {
     setHuntRarities = function(list)
         if type(list) ~= "table" then return false end
         local set = {}
-        for _, id in ipairs(list) do
-            if FALLBACK_INDEX[id] then set[id] = true end
+        for _, raw in ipairs(list) do
+            local id = normalizeRarityKey(raw)
+            if id then set[id] = true end
         end
         CONFIG.AfkHuntRarities = set
-        if afk.targetEntry and not set[afk.targetEntry.info.id] then
+        if afk.targetEntry and not matchesRarity(set, afk.targetEntry.info) then
             afk.targetEntry = nil
         end
         saveEspConfig()
@@ -2818,8 +3040,9 @@ local API = {
     setExploreMinRarities = function(list)
         if type(list) ~= "table" then return false end
         local set = {}
-        for _, id in ipairs(list) do
-            if FALLBACK_INDEX[id] then set[id] = true end
+        for _, raw in ipairs(list) do
+            local id = normalizeRarityKey(raw)
+            if id then set[id] = true end
         end
         CONFIG.AfkExploreMinRarities = set
         saveEspConfig()
@@ -2869,8 +3092,9 @@ local API = {
     end,
     setHuntRarity = function(id)
         if id == "Any" then return getgenv().SunlitESP.setHuntRarities({}) end
-        if not FALLBACK_INDEX[id] then return false end
-        return getgenv().SunlitESP.setHuntRarities({id})
+        local key = normalizeRarityKey(id)
+        if not key then return false end
+        return getgenv().SunlitESP.setHuntRarities({key})
     end,
     stats = function()
         local wild, owned, other = 0, 0, 0
@@ -2886,6 +3110,13 @@ local API = {
 
 G.__SunlitESPShutdown = shutdown
 G.SunlitESP = API
+
+if CONFIG.AutoDailyClaim then
+    task.spawn(function()
+        task.wait(4)
+        if Runtime.alive then claimDaily(false) end
+    end)
+end
 
 -- ============ MINI GUI (WindUI) ============ --
 -- WindUI's four ScreenGuis. Matching by these exact names is the only safe way
@@ -3027,13 +3258,45 @@ local function buildGui()
         end,
     })
 
+    tab:Toggle({
+        Title = "Show Details Line",
+        Desc = "Second line shows the wild's full tag detail (coat | pattern | marking | eyes | traits | size)",
+        Value = CONFIG.ShowDetails,
+        Callback = function(state)
+            CONFIG.ShowDetails = state
+            saveEspConfig()
+        end,
+    })
+
+    tab:Toggle({
+        Title = "Show Owned Horses",
+        Desc = "Also label your own equipped mount (star rank from your saved mount data)",
+        Value = CONFIG.ShowOwned,
+        Callback = function(state)
+            CONFIG.ShowOwned = state
+            saveEspConfig()
+            rescan(false)
+        end,
+    })
+
+    tab:Toggle({
+        Title = "Show Other Players' Mounts",
+        Desc = "Also label mounts other players are riding (adds a second wildside scan entry)",
+        Value = CONFIG.ShowOtherMounts,
+        Callback = function(state)
+            CONFIG.ShowOtherMounts = state
+            saveEspConfig()
+            rescan(false)
+        end,
+    })
+
     -- WindUI fires the multi callback with an empty selection during creation;
     -- suppress it until the initial Select sync below has run
     local suppressRarityInit = true
     rarityDropdown = tab:Dropdown({
-        Title = "Rarities Shown",
-        Desc = "Only the ticked rarities get ESP, tracers and AutoTP",
-        Values = {"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Divine", "Secret", "Luminous", "Event", "Exclusive", "Developer"},
+        Title = "Stars / Specials Shown",
+        Desc = "Ticked star ranks (1★-5★) or special categories get ESP, tracers and AutoTP",
+        Values = rarityChoices(),
         Multi = true,
         AllowNone = true,
         Callback = function(selected)
@@ -3175,9 +3438,9 @@ local function buildGui()
 
     local suppressHuntInit = true
     huntDropdown = afkTab:Dropdown({
-        Title = "Hunt Rarities",
-        Desc = "Exact tiers AFK farms (tick none = Any, follow target mode above)",
-        Values = {"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Divine", "Secret", "Luminous", "Event", "Exclusive", "Developer"},
+        Title = "Hunt Stars / Specials",
+        Desc = "Exact star ranks/specials AFK farms (tick none = Any, follow target mode above)",
+        Values = rarityChoices(),
         Multi = true,
         AllowNone = true,
         Callback = function(selected)
@@ -3203,7 +3466,7 @@ local function buildGui()
                 if not (only and n == 1) then CONFIG.SecretOnly = false end
             end
             CONFIG.AfkHuntRarities = set
-            if afk.targetEntry and not set[afk.targetEntry.info.id] then
+            if afk.targetEntry and not matchesRarity(set, afk.targetEntry.info) then
                 afk.targetEntry = nil
             end
             saveEspConfig()
@@ -3304,9 +3567,9 @@ local function buildGui()
 
     local suppressExploreInit = true
     exploreDropdown = afkTab:Dropdown({
-        Title = "Explore Min Rarities",
-        Desc = "In Highest mode, keep exploring until any ticked tier is around (none ticked = any)",
-        Values = {"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Divine", "Secret", "Luminous", "Event", "Exclusive", "Developer"},
+        Title = "Explore Min Stars / Specials",
+        Desc = "In Highest mode, keep exploring until any ticked star rank/special is around (none ticked = any)",
+        Values = rarityChoices(),
         Multi = true,
         AllowNone = true,
         Callback = function(selected)
@@ -3476,6 +3739,33 @@ local function buildGui()
         Desc = "Reading Wild Hunt...",
     })
 
+    local extrasTab = window:Tab({Title = "Extras", Icon = "gift"})
+    guiTabs[#guiTabs + 1] = extrasTab
+
+    extrasTab:Toggle({
+        Title = "Auto Claim Daily Reward",
+        Desc = "Invokes ClaimDaily on load when today's login reward is still available",
+        Value = CONFIG.AutoDailyClaim,
+        Callback = function(state)
+            CONFIG.AutoDailyClaim = state
+            saveEspConfig()
+        end,
+    })
+
+    extrasTab:Button({
+        Title = "Claim Daily Reward Now",
+        Icon = "calendar",
+        Desc = "Calls Remotes.ClaimDaily and prints what the server granted",
+        Callback = function() claimDaily(true) end,
+    })
+
+    extrasTab:Button({
+        Title = "List Owned Horses (console)",
+        Icon = "list",
+        Desc = "Prints your mounts sorted by star rank with their special category",
+        Callback = function() API.listOwned() end,
+    })
+
     print("[SunlitESP] mini GUI loaded (WindUI)")
 end
 
@@ -3570,8 +3860,8 @@ local function refreshHud()
     for _, e in ipairs(collectEntries(true)) do
         if e.kind == "wild" then
             wilds = wilds + 1
-            if CONFIG.Rarities[e.info.id] then drawn = drawn + 1 end
-            if e.info.index > bestIdx then bestIdx, bestTier = e.info.index, e.info.id end
+            if matchesRarity(CONFIG.Rarities, e.info) then drawn = drawn + 1 end
+            if e.info.index > bestIdx then bestIdx, bestTier = e.info.index, (e.info.tag or e.info.id) end
         end
     end
     local idxs = buildRoute()
