@@ -20,6 +20,15 @@ local TweenService = game:GetService("TweenService")
 
 local player = Players.LocalPlayer
 
+-- Autoexec runs before the game creates its LocalPlayer. Indexing nil at
+-- Player.CharacterAdded used to kill the script after the GUI was built:
+-- the box showed up but nothing ever applied to the character. Sleep until
+-- the runtime hands us a real player, then build and bind everything.
+while not player do
+	task.wait(0.2)
+	player = Players.LocalPlayer
+end
+
 if type(_G.__KarpiKorbloxUnload) == "function" then
 	pcall(_G.__KarpiKorbloxUnload)
 end
@@ -829,5 +838,10 @@ _G.__KarpiKorblox = {
 	_remove = removeRecord,
 }
 
--- Headless is always on; apply any enabled state immediately.
+-- Headless is always on; apply any enabled state immediately. If autoexec
+-- beat the initial load, wait for game.Loaded first so the character rig and
+-- bundle assets exist; the Heartbeat poll also catches late spawns.
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
 reconcile()
