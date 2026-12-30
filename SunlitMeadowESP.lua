@@ -42,6 +42,7 @@ local CONFIG = {
     AfkExploreMinHopDist = 800, -- minimum studs from your current position to the next explore zone
     AfkExploreCooldown = 60,   -- seconds a visited zone stays out of the pick pool
     AutoHopEnabled = false,    -- AFK tab: hop to a fresh server after a full sweep finds none of your selected rarities here
+    HopSweeps = 1,             -- AFK tab: completed dry full-map laps required before auto rejoin/hop (1-10); any lap that sees a wanted horse resets the count
     RouteMode = "x",           -- "x" = the two corner diagonals + double bottom pass | "sweep" = serpentine
     RouteFill = true,          -- after the X legs, serpentine any zone the cross missed
     RouteCover = 850,          -- studs: drop a stop already covered by a kept one (0 = every marker)
@@ -205,6 +206,7 @@ local function saveEspConfig()
             AfkExploreMinHopDist = CONFIG.AfkExploreMinHopDist,
             AfkExploreCooldown = CONFIG.AfkExploreCooldown,
             AutoHopEnabled = CONFIG.AutoHopEnabled,
+            HopSweeps = CONFIG.HopSweeps,
             FpsBooster = CONFIG.FpsBooster,
             AfkExploreMinRarities = CONFIG.AfkExploreMinRarities,
             RouteMode = CONFIG.RouteMode,
@@ -274,6 +276,9 @@ local function loadEspConfig()
         CONFIG.AfkExploreCooldown = math.clamp(data.AfkExploreCooldown, 5, 300)
     end
     if type(data.AutoHopEnabled) == "boolean" then CONFIG.AutoHopEnabled = data.AutoHopEnabled end
+    if type(data.HopSweeps) == "number" then
+        CONFIG.HopSweeps = math.clamp(math.floor(data.HopSweeps + 0.5), 1, 10)
+    end
     -- AutoHopIntervalMin removed: hop is conditional (full sweep found nothing), not timed
     if type(data.FpsBooster) == "boolean" then CONFIG.FpsBooster = data.FpsBooster end
     if type(data.AfkExploreMinRarities) == "table" then
@@ -1680,7 +1685,7 @@ local afk = {
     targetEntry = nil, targetSince = 0, lastTpAt = 0, lastLassoAt = 0,
     lassoAttempts = 0, lassoEquipped = false, lastPatAt = 0, catchStartedAt = 0,
     lastResult = nil, exploreIdx = 0, exploreArrivedAt = 0, exploreRetryAt = 0,
-    routeCursor = 0, sweepDoneAt = nil, sweepHadTarget = false, exploreWild = 0, exploreGrowAt = 0,
+    routeCursor = 0, sweepDoneAt = nil, sweepHadTarget = false, dryLaps = 0, exploreWild = 0, exploreGrowAt = 0,
     wildHuntCatch = false,
 }
 local afkBlacklist = {}
@@ -2124,11 +2129,20 @@ local function nextRouteStop(now)
         afk.routeCursor = 1
         afk.sweepDoneAt = now
         afk.sweepHadTarget = sweepFound
+        if afk.sweepHadTarget then
+            -- a lap that saw a wanted horse is not evidence of a dry server:
+            -- the streak restarts and the loop walks another full lap
+            afk.dryLaps = 0
+        else
+            afk.dryLaps = (afk.dryLaps or 0) + 1
+        end
         spendNote = nil
         sweepFound = false
         sweepFoundAt = 0
-        print(string.format("[SunlitESP] route complete - full sweep of every marker (%s)",
-            afk.sweepHadTarget and "wanted horse seen this lap" or "no wanted horse seen"))
+        local need = math.clamp(tonumber(CONFIG.HopSweeps) or 1, 1, 10)
+        print(string.format("[SunlitESP] route complete - full sweep of every marker (%s) | dry laps %d/%d",
+            afk.sweepHadTarget and "wanted horse seen this lap" or "no wanted horse seen",
+            afk.dryLaps or 0, need))
     end
     return idxs[afk.routeCursor], #idxs
 end
@@ -2645,24 +2659,34 @@ local function evalHopGate()
     if (now - hopSessionStart) < CONFIG.HopMinStay then
         return false, string.format("min stay %.0fs left", CONFIG.HopMinStay - (now - hopSessionStart))
     end
-    -- Roam first, hop second: only a COMPLETED route with nothing qualifying
-    -- found earns a hop, and only while that result is still fresh.
+    -- Roam first, hop second: only COMPLETED full-map laps with nothing
+    -- qualifying found count, the streak must reach CONFIG.HopSweeps, and the
+    -- final lap has to still be fresh evidence.
     if not afk.sweepDoneAt then
         return false, string.format("sweep %d/%d incomplete", afk.routeCursor or 0, #(buildRoute() or {}))
-    end
-    if (now - afk.sweepDoneAt) > CONFIG.HopSweepFresh then
-        -- stale evidence: force a fresh pass rather than hopping on old news
-        afk.sweepDoneAt = nil
-        afk.routeCursor = 0
-        return false, "sweep stale, rerunning"
     end
     if afk.sweepHadTarget then
         -- the lap saw a wanted horse (streamed at some stop); this map is not
         -- dry, so run another lap instead of leaving a server that delivered
         afk.sweepDoneAt = nil
         afk.sweepHadTarget = false
+        afk.dryLaps = 0
         afk.routeCursor = 0
         return false, "sweep saw a wanted horse, running another lap"
+    end
+    local needLaps = math.clamp(tonumber(CONFIG.HopSweeps) or 1, 1, 10)
+    local haveLaps = afk.dryLaps or 0
+    if haveLaps < needLaps then
+        -- a clean lap is on the books; the route has already looped to stop 1
+        -- for the next pass, so just report progress
+        return false, string.format("dry sweeps %d/%d, roaming another lap", haveLaps, needLaps)
+    end
+    if (now - afk.sweepDoneAt) > CONFIG.HopSweepFresh then
+        -- stale evidence: force a fresh pass rather than hopping on old news
+        afk.sweepDoneAt = nil
+        afk.routeCursor = 0
+        afk.dryLaps = 0
+        return false, "sweep stale, rerunning"
     end
     local _, _, configured = sweepWantedSet()
     if not configured then return false, "no rarities ticked" end
@@ -2676,6 +2700,7 @@ local function evalHopGate()
         -- lap so the next gate needs a fresh sweep
         afk.sweepDoneAt = nil
         afk.routeCursor = 0
+        afk.dryLaps = 0
         return false, "wanted target nearby, hunting it"
     end
     if wildHuntIncoming() then return false, "Wild Hunt imminent/active" end
@@ -2700,7 +2725,9 @@ local function maybeAutoHop()
     local now = os.clock()
     -- Private Server Mode rejoins the saved private server (hopServer routes
     -- there); public mode picks a fresh public job from the ledger-filtered list.
-    local ok = hopServer("full sweep, no " .. tostring(target) .. " here")
+    local laps = math.clamp(tonumber(CONFIG.HopSweeps) or 1, 1, 10)
+    local ok = hopServer(string.format("%d dry full sweep%s, no %s here",
+        laps, laps == 1 and "" or "s", tostring(target)))
     if ok then
         nextHopAt = now + 30 -- safety net if the teleport never takes
         return
@@ -3035,11 +3062,13 @@ local function afkStatus()
     if afk.sweepDoneAt then
         sweep = afk.sweepHadTarget and "seen-wanted" or "dry"
     end
-    return string.format("afk=%s mode=%s catchId=%s phase=%s target=%s lastResult=%s sweep=%s cursor=%d/%d hop=%s private=%s",
+    local needLaps = math.clamp(tonumber(CONFIG.HopSweeps) or 1, 1, 10)
+    return string.format("afk=%s mode=%s catchId=%s phase=%s target=%s lastResult=%s sweep=%s dryLaps=%d/%d cursor=%d/%d hop=%s private=%s",
         tostring(CONFIG.AfkEnabled), CONFIG.AfkTargetMode, tostring(afk.catchId),
         tostring(afk.chasePhase),
         afk.targetEntry and tostring(afk.targetEntry.info.tag or afk.targetEntry.info.id) or "none",
-        tostring(afk.lastResult), sweep, afk.routeCursor or 0, #(buildRoute() or {}),
+        tostring(afk.lastResult), sweep, afk.dryLaps or 0, needLaps,
+        afk.routeCursor or 0, #(buildRoute() or {}),
         CONFIG.AutoHopEnabled and "armed" or "off", tostring(privateModeActive()))
 end
 
@@ -3048,6 +3077,7 @@ end
 local function invalidateSweep()
     afk.sweepDoneAt = nil
     afk.sweepHadTarget = false
+    afk.dryLaps = 0
     afk.routeCursor = 0
     sweepFound = false
     sweepFoundAt = 0
@@ -3334,6 +3364,16 @@ local API = {
         print("[SunlitESP] Auto-hop " .. (CONFIG.AutoHopEnabled and "ON" or "OFF") .. " | gate: " .. tostring(select(2, evalHopGate())))
         return CONFIG.AutoHopEnabled
     end,
+    setHopSweeps = function(n)
+        n = tonumber(n)
+        if not n then return false end
+        CONFIG.HopSweeps = math.clamp(math.floor(n + 0.5), 1, 10)
+        invalidateSweep()
+        saveEspConfig()
+        print(string.format("[SunlitESP] hop after %d dry full sweep%s", CONFIG.HopSweeps, CONFIG.HopSweeps == 1 and "" or "s"))
+        return CONFIG.HopSweeps
+    end,
+    hopSweeps = function() return CONFIG.HopSweeps end,
     setHuntRarities = function(list)
         if type(list) ~= "table" then return false end
         local set = {}
@@ -3409,12 +3449,14 @@ local API = {
     end,
     routeInfo = function()
         local idxs = buildRoute()
+        local need = math.clamp(tonumber(CONFIG.HopSweeps) or 1, 1, 10)
         local sweep = "incomplete"
         if afk.sweepDoneAt then sweep = afk.sweepHadTarget and "seen-wanted" or "dry" end
-        return string.format("mode=%s fill=%s stops=%d cursor=%d swept=%s sweep=%s",
+        return string.format("mode=%s fill=%s stops=%d cursor=%d swept=%s sweep=%s dryLaps=%d/%d",
             tostring(CONFIG.RouteMode), tostring(CONFIG.RouteFill),
             idxs and #idxs or 0, afk.routeCursor or 0,
-            tostring(afk.sweepDoneAt ~= nil), sweep)
+            tostring(afk.sweepDoneAt ~= nil), sweep,
+            afk.dryLaps or 0, need)
     end,
     setHuntRarity = function(id)
         if id == "Any" then return getgenv().SunlitESP.setHuntRarities({}) end
@@ -3954,7 +3996,7 @@ local function buildGui()
 
     afkTab:Toggle({
         Title = "Auto Server Hop",
-        Desc = "After a full sweep finds none of your toggled rarities: rejoin private server (Private Server Mode) or hop to a fresh public server; never mid-catch",
+        Desc = "After full sweeps find none of your toggled rarities: rejoin private server (Private Server Mode) or hop to a fresh public server; never mid-catch",
         Value = CONFIG.AutoHopEnabled,
         Callback = function(state)
             CONFIG.AutoHopEnabled = state
@@ -3962,6 +4004,19 @@ local function buildGui()
             hopSessionStart = 0
             saveEspConfig()
             print("[SunlitESP] Auto-hop " .. (state and "ON" or "OFF"))
+        end,
+    })
+
+    afkTab:Slider({
+        Title = "Dry Sweeps Before Hop",
+        Desc = "Completed full-map laps with no wanted horse before auto rejoin/hop; a lap that sees a wanted horse resets the count",
+        Value = {Min = 1, Max = 10, Default = CONFIG.HopSweeps},
+        Step = 1,
+        Callback = function(value)
+            CONFIG.HopSweeps = math.clamp(math.floor(tonumber(value) or 1), 1, 10)
+            invalidateSweep()
+            saveEspConfig()
+            print(string.format("[SunlitESP] hop after %d dry full sweep%s", CONFIG.HopSweeps, CONFIG.HopSweeps == 1 and "" or "s"))
         end,
     })
 
