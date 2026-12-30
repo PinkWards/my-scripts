@@ -463,8 +463,8 @@ gui.Parent = CoreGui
 
 local box = Instance.new("Frame")
 box.Name = "Box"
-box.Size = UDim2.new(0, 208, 0, 88)
-box.Position = UDim2.new(1, -226, 0, 110)
+box.Size = UDim2.new(0, 190, 0, 66)
+box.Position = UDim2.new(1, -206, 0, 110)
 box.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
 box.BorderSizePixel = 0
 box.Active = true
@@ -489,37 +489,13 @@ boxGradient.Parent = box
 
 local accentBar = Instance.new("Frame")
 accentBar.Name = "Accent"
-accentBar.Size = UDim2.new(0, 2, 1, -10)
-accentBar.Position = UDim2.new(0, 8, 0, 5)
+accentBar.Size = UDim2.new(0, 2, 1, -8)
+accentBar.Position = UDim2.new(0, 7, 0, 4)
 accentBar.BackgroundColor3 = ACCENT
 accentBar.BorderSizePixel = 0
 accentBar.Parent = box
 
-local title = Instance.new("TextLabel")
-title.Name = "Title"
-title.BackgroundTransparency = 1
-title.Position = UDim2.new(0, 16, 0, 3)
-title.Size = UDim2.new(0, 130, 0, 20)
-title.Font = Enum.Font.Code
-title.Text = "KarpiWare"
-title.TextColor3 = Color3.fromRGB(205, 205, 205)
-title.TextSize = 13
-title.TextXAlignment = Enum.TextXAlignment.Left
-title.Parent = box
-
-local hint = Instance.new("TextLabel")
-hint.Name = "Hint"
-hint.BackgroundTransparency = 1
-hint.Position = UDim2.new(1, -52, 0, 3)
-hint.Size = UDim2.new(0, 44, 0, 20)
-hint.Font = Enum.Font.Code
-hint.Text = "RAlt"
-hint.TextColor3 = Color3.fromRGB(105, 105, 105)
-hint.TextSize = 10
-hint.TextXAlignment = Enum.TextXAlignment.Right
-hint.Parent = box
-
--- Drag by title area
+-- Drag by slim top strip
 do
 	local dragging = false
 	local dragStart = Vector2.zero
@@ -528,7 +504,7 @@ do
 	dragArea.Name = "DragArea"
 	dragArea.BackgroundTransparency = 1
 	dragArea.Text = ""
-	dragArea.Size = UDim2.new(1, 0, 0, 24)
+	dragArea.Size = UDim2.new(1, 0, 0, 12)
 	dragArea.AutoButtonColor = false
 	dragArea.Parent = box
 
@@ -588,7 +564,7 @@ local function addToggle(key, labelText, y)
 	label.Font = Enum.Font.Code
 	label.Text = labelText
 	label.TextColor3 = Color3.fromRGB(190, 190, 190)
-	label.TextSize = 12
+	label.TextSize = 11
 	label.TextXAlignment = Enum.TextXAlignment.Left
 	label.Parent = row
 
@@ -653,8 +629,8 @@ local function addToggle(key, labelText, y)
 	Toggles[key] = toggle
 end
 
-addToggle("RightLeg", "Korblox Right Leg", 28)
-addToggle("LeftLeg", "Korblox Left Leg", 56)
+addToggle("RightLeg", "Korblox Right Leg", 13)
+addToggle("LeftLeg", "Korblox Left Leg", 39)
 
 -- RightAlt hides / shows the box
 uiConnect(UserInputService.InputBegan, function(input, gameProcessed)
