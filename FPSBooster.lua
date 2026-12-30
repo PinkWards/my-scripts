@@ -1,13 +1,14 @@
--- KarpiWare | Universal FPS Booster
+-- KarpiWare | Universal FPS Booster (headless - no on-screen box)
 -- Client-side only: graphics quality, shadows, post-processing, particles and fps cap.
 -- Everything it changes is remembered and restored when toggled off (F8) or unloaded.
+-- No ScreenGui, no labels, no drag box. Nothing is hidden or deleted from rendering:
+-- parts, players, terrain, tools and characters render normally.
 --
--- Keys: F8 = booster on/off, RightAlt = hide/show the mini box.
--- API: getgenv().FPSBooster.stats() / .toggle() / .shutdown()
+-- Keys: F8 = booster on/off (silent).
+-- API: getgenv().FPSBooster.stats() / .toggle(bool) / .config / .shutdown()
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
-local CoreGui = game:GetService("CoreGui")
 local Lighting = game:GetService("Lighting")
 local UserInputService = game:GetService("UserInputService")
 
@@ -24,7 +25,6 @@ local CONFIG = {
 	DisablePostFx = true,     -- Bloom / Blur / DepthOfField / SunRays
 	DisableParticles = true,  -- ParticleEmitter / Smoke / Fire / Sparkles
 	ToggleKey = Enum.KeyCode.F8,
-	HideBoxKey = Enum.KeyCode.RightAlt,
 }
 
 local EMITTER_CLASSES = {
@@ -62,14 +62,6 @@ local function hasSettings()
 	return ok2 and r ~= nil
 end
 
-local function isEmitter(inst)
-	return EMITTER_CLASSES[inst.ClassName] == true
-end
-
-local function isPostFx(inst)
-	return POSTFX_CLASSES[inst.ClassName] == true
-end
-
 local function disableOne(inst)
 	if savedEnabled[inst] == nil then
 		local ok, cur = pcall(function()
@@ -88,6 +80,9 @@ local function disableOne(inst)
 end
 
 local function scanContainer(root)
+	if not root then
+		return
+	end
 	for _, d in ipairs(root:GetDescendants()) do
 		local cn = d.ClassName
 		if (CONFIG.DisableParticles and EMITTER_CLASSES[cn])
@@ -178,124 +173,7 @@ local function onDescendantAdded(inst)
 	end
 end
 
--- // Mini box UI (KarpiWare palette / xsx font)
-
-local ACCENT = Color3.fromRGB(159, 115, 255)
-
-local gui = Instance.new("ScreenGui")
-gui.Name = "KarpiFPSMini"
-gui.ResetOnSpawn = false
-gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-gui.DisplayOrder = 1000
-gui.Parent = CoreGui
-
-local box = Instance.new("Frame")
-box.Name = "Box"
-box.Size = UDim2.new(0, 190, 0, 30)
-box.Position = UDim2.new(0, 12, 0, 128)
-box.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
-box.BorderSizePixel = 0
-box.Active = true
-box.Parent = gui
-
-local boxCorner = Instance.new("UICorner")
-boxCorner.CornerRadius = UDim.new(0, 3)
-boxCorner.Parent = box
-
-local boxStroke = Instance.new("UIStroke")
-boxStroke.Color = Color3.fromRGB(52, 52, 52)
-boxStroke.Thickness = 1
-boxStroke.Parent = box
-
-local boxGradient = Instance.new("UIGradient")
-boxGradient.Rotation = 90
-boxGradient.Color = ColorSequence.new({
-	ColorSequenceKeypoint.new(0, Color3.fromRGB(36, 36, 36)),
-	ColorSequenceKeypoint.new(1, Color3.fromRGB(27, 27, 27)),
-})
-boxGradient.Parent = box
-
-local accentBar = Instance.new("Frame")
-accentBar.Name = "Accent"
-accentBar.Size = UDim2.new(0, 2, 1, -8)
-accentBar.Position = UDim2.new(0, 7, 0, 4)
-accentBar.BackgroundColor3 = ACCENT
-accentBar.BorderSizePixel = 0
-accentBar.Parent = box
-
--- drag by the top strip
-do
-	local dragging = false
-	local dragStart = Vector2.zero
-	local startPos = UDim2.new()
-	local dragArea = Instance.new("TextButton")
-	dragArea.Name = "DragArea"
-	dragArea.BackgroundTransparency = 1
-	dragArea.Text = ""
-	dragArea.Size = UDim2.new(1, 0, 0, 10)
-	dragArea.AutoButtonColor = false
-	dragArea.Parent = box
-
-	track(dragArea.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1
-			or input.UserInputType == Enum.UserInputType.Touch
-		then
-			dragging = true
-			dragStart = input.Position
-			startPos = box.Position
-		end
-	end))
-	track(UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1
-			or input.UserInputType == Enum.UserInputType.Touch
-		then
-			dragging = false
-		end
-	end))
-	track(UserInputService.InputChanged:Connect(function(input)
-		if not dragging then
-			return
-		end
-		if input.UserInputType == Enum.UserInputType.MouseMovement
-			or input.UserInputType == Enum.UserInputType.Touch
-		then
-			local delta = input.Position - dragStart
-			box.Position = UDim2.new(
-				startPos.X.Scale,
-				startPos.X.Offset + delta.X,
-				startPos.Y.Scale,
-				startPos.Y.Offset + delta.Y
-			)
-		end
-	end))
-end
-
-local fpsLabel = Instance.new("TextLabel")
-fpsLabel.Name = "FPS"
-fpsLabel.BackgroundTransparency = 1
-fpsLabel.Position = UDim2.new(0, 14, 0, 0)
-fpsLabel.Size = UDim2.new(1, -20, 1, 0)
-fpsLabel.Font = Enum.Font.Code
-fpsLabel.Text = "FPS --"
-fpsLabel.TextColor3 = Color3.fromRGB(190, 190, 190)
-fpsLabel.TextSize = 11
-fpsLabel.TextXAlignment = Enum.TextXAlignment.Left
-fpsLabel.Parent = box
-
-local stateLabel = Instance.new("TextLabel")
-stateLabel.Name = "State"
-stateLabel.BackgroundTransparency = 1
-stateLabel.AnchorPoint = Vector2.new(1, 0.5)
-stateLabel.Position = UDim2.new(1, -8, 0.5, 0)
-stateLabel.Size = UDim2.new(0, 70, 1, 0)
-stateLabel.Font = Enum.Font.Code
-stateLabel.Text = "ON"
-stateLabel.TextColor3 = ACCENT
-stateLabel.TextSize = 11
-stateLabel.TextXAlignment = Enum.TextXAlignment.Right
-stateLabel.Parent = box
-
--- // FPS meter
+-- // Lightweight FPS meter for stats() only - no UI
 
 local frames = 0
 local windowStart = os.clock()
@@ -319,12 +197,6 @@ track(RunService.Heartbeat:Connect(function()
 				fpsMin = fpsNow
 			end
 		end
-		local text = string.format("FPS %d  avg %d  low %d", math.floor(fpsNow + 0.5), math.floor(fpsAvg + 0.5), math.floor(fpsMin + 0.5))
-		fpsLabel.Text = text
-		if Active then
-			fpsLabel.TextColor3 = fpsNow >= 50 and Color3.fromRGB(225, 225, 225)
-				or (fpsNow >= 30 and Color3.fromRGB(210, 190, 140) or Color3.fromRGB(210, 130, 130))
-		end
 	end
 end))
 
@@ -332,14 +204,6 @@ track(workspace.DescendantAdded:Connect(onDescendantAdded))
 track(Lighting.DescendantAdded:Connect(onDescendantAdded))
 
 -- // Toggle / lifecycle
-
-local function refreshState()
-	stateLabel.Text = Active and "ON" or "OFF"
-	stateLabel.TextColor3 = Active and ACCENT or Color3.fromRGB(110, 110, 110)
-	if not Active then
-		fpsLabel.TextColor3 = Color3.fromRGB(150, 150, 150)
-	end
-end
 
 local function setActive(on)
 	on = on and true or false
@@ -352,8 +216,6 @@ local function setActive(on)
 	else
 		restore()
 	end
-	refreshState()
-	print("[FPSBooster] " .. (Active and "ON" or "OFF"))
 	return Active
 end
 
@@ -363,8 +225,6 @@ track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	end
 	if input.KeyCode == CONFIG.ToggleKey then
 		setActive(not Active)
-	elseif input.KeyCode == CONFIG.HideBoxKey then
-		box.Visible = not box.Visible
 	end
 end))
 
@@ -376,7 +236,6 @@ local function shutdown()
 		end)
 	end
 	connections = {}
-	gui:Destroy()
 	local g = getgenv()
 	if g.FPSBooster and g.FPSBooster.shutdown == shutdown then
 		g.FPSBooster = nil
@@ -405,5 +264,4 @@ getgenv().__FPSBoosterUnload = shutdown
 getgenv().FPSBooster = API
 
 apply()
-refreshState()
-print("[FPSBooster] loaded - F8 toggle, RightAlt hide box, getgenv().FPSBooster.stats()")
+print("[FPSBooster] loaded headless - F8 toggle, getgenv().FPSBooster.stats()")
