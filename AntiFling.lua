@@ -2927,6 +2927,7 @@ local function onHeartbeat()
     -- studs, which is a body-fling planting you and gets blocked on sight.
     local clickTeleport = CONFIG.ClickTeleportAllow
         and (os.clock() - lastClickAt) <= CONFIG.ClickTeleportWindow
+    local allowedTeleport = false
     if isJump and jumpDelta > CONFIG.TeleportGuardDistance then
         local nowT = os.clock()
         stats.tpSeen = stats.tpSeen + 1
@@ -2959,26 +2960,15 @@ local function onHeartbeat()
             extStreakCount, extStreakAt = 0, 0
             extStreakCF, extStreakVel, extStreakAng = nil, nil, nil
             jumpStreak = 0
+            allowedTeleport = true
         else
-            if nowT < fastAlertUntil or nowT < spearAlertUntil then
-                -- active attack evidence: a fast unanchored part is live near
-                -- us, so the very first big CFrame jump is the throw itself --
-                -- do not give it the one-free-teleport allowance.
-                noteBlock("teleport-attack")
-                local safeVel = clampVelocity(lastSafe.vel,
-                    CONFIG.MaxHorizontalSpeed, CONFIG.MaxUpSpeed, CONFIG.MaxDownSpeed)
-                root.AssemblyLinearVelocity = safeVel
-                root.AssemblyAngularVelocity = clampAngular(lastSafe.ang, CONFIG.MaxAngularSpeed)
-                root.CFrame = lastSafe.cframe
-                teleportHoldCF = lastSafe.cframe
-                teleportHoldUntil = nowT + CONFIG.TeleportHoldTime
-                prevVel = safeVel
-                jumpStreak = 0
-                extStreakCount, extStreakAt = 0, 0
-                extStreakCF, extStreakVel, extStreakAng = nil, nil, nil
-                prevJumpPos, prevJumpAt = root.Position, os.clock()
-                return
-            end
+            -- Natural game teleports (round over -> waiting platform/lobby,
+            -- disaster resets, lifts) are ONE unexplained CFrame jump, often
+            -- arriving while storm debris is still flying and fastAlert/
+            -- spearAlert are hot. Blocking that first jump as "teleport-attack"
+            -- trapped the player in the finished round. A body-fling throws you
+            -- over and over; the chain below still catches that after
+            -- TeleportRepeatJumps jumps inside TeleportRepeatWindow.
             if (nowT - extStreakAt) > CONFIG.TeleportRepeatWindow then
                 extStreakCount = 0
             end
@@ -3018,9 +3008,14 @@ local function onHeartbeat()
                 return
             end
             noteReject(string.format("teleport-allowed-first-%.0f", jumpDelta))
+            allowedTeleport = true
         end
     end
-    if isJump and suspectNear and not clickTeleport then
+    -- suspectNear jump rollback is for small unexplained jumps around a fast
+    -- rider, never for a big teleport the guard above just accepted (game
+    -- round teleport, IY tp): resyncing it immediately would otherwise let a
+    -- second replicated CFrame update roll the player back to the old round.
+    if isJump and suspectNear and not clickTeleport and not allowedTeleport then
         jumpStreak = jumpStreak + 1
         if jumpStreak >= 2 and lastSafe then
             noteBlock("jump")
