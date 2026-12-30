@@ -86,6 +86,16 @@ local CONFIG = {
     GhostPlayers = true,
     GhostSweepInterval = 1.0,    -- seconds between re-applying to new spawns/accessories
 
+    -- anti-rider / anti-carry: a foreign player parked inside your root
+    -- (overlapping you for RiderHoldTime) gets ghosted, any weld/joint linking
+    -- their rig or tool to yours is broken on this client, and their model is
+    -- pushed off you in your local view until they stop. Client-side only.
+    AntiRider = true,
+    RiderRadius = 6,             -- studs from your root that counts as riding
+    RiderHoldTime = 1.0,         -- continuous overlap seconds before ejecting
+    RiderEjectDistance = 10,     -- local push-off distance from your root
+    RiderEjectInterval = 0.05,   -- re-check cadence
+
     -- loose-part guard (ring/orbit flings): fast parts near you
     -- (exploiter-controlled map parts, spawned fling parts) arm protection,
     -- and over the ghost speed they are made non-collidable on your client
@@ -375,6 +385,9 @@ local stats = {
     lastReject = "none", -- why the last spike was NOT blocked
     tpSeen = 0, -- big single-frame moves that reached the teleport guard
     shieldHidden = 0, -- escape-menu clipping shields closed (mouse clicks freed)
+    riders = 0, -- players detected riding/overlapping your root
+    riderEjects = 0, -- local push-offs applied to riders
+    riderJoints = 0, -- foreign welds/joints to your character broken
     fastAlerts = 0, -- Super Ring / high-speed part sightings that armed the fast guard
     stops = 0, -- incoming unanchored parts stopped (zero + pin)
     stopThreats = 0, -- scans that found at least one part to stop
@@ -580,6 +593,118 @@ local function ghostedCount()
     local n = 0
     for _ in pairs(ghosted) do n = n + 1 end
     return n
+end
+
+-- ============ ANTI-RIDER / ANTI-CARRY ============ --
+
+local riderSince = setmetatable({}, {__mode = "k"}) -- player -> first overlap time
+local riderActive = setmetatable({}, {__mode = "k"}) -- player -> currently ejected
+local lastRiderTick = 0
+local lastRiderJointScan = 0
+
+local function inChar(part, char)
+    return part ~= nil and char ~= nil and part:IsDescendantOf(char)
+end
+
+-- Destroy any weld/joint on this client that attaches a foreign instance to
+-- our character (carry scripts weld their root or a tool handle onto you).
+local function breakForeignJoints(myChar, otherChar)
+    if not myChar then return end
+    local seen = {}
+    local function testJoint(d)
+        if d == nil or seen[d] then return end
+        seen[d] = true
+        local p0, p1 = d.Part0, d.Part1
+        local mine0, mine1 = inChar(p0, myChar), inChar(p1, myChar)
+        if mine0 ~= mine1 then
+            pcall(function() d:Destroy() end)
+            if d.Parent == nil then
+                stats.riderJoints = stats.riderJoints + 1
+            end
+        end
+    end
+    -- GetJoints() finds joints however they were parented (a carry script can
+    -- parent its weld in workspace, its own rig, or a random folder)
+    for _, d in ipairs(myChar:GetDescendants()) do
+        if d:IsA("BasePart") then
+            local ok, joints = pcall(function() return d:GetJoints() end)
+            if ok and type(joints) == "table" then
+                for _, j in ipairs(joints) do
+                    if j:IsA("JointInstance") or j:IsA("WeldConstraint") then
+                        testJoint(j)
+                    end
+                end
+            end
+        end
+    end
+    local function scan(container)
+        if not container then return end
+        for _, d in ipairs(container:GetDescendants()) do
+            if d:IsA("JointInstance") or d:IsA("WeldConstraint") then
+                testJoint(d)
+            end
+        end
+    end
+    scan(myChar)
+    if otherChar then scan(otherChar) end
+end
+
+local function antiRiderStep(myChar, myRoot, now)
+    if not CONFIG.AntiRider or not myChar or not myRoot then return end
+    if now - lastRiderJointScan >= 0.25 then
+        lastRiderJointScan = now
+        breakForeignJoints(myChar, nil)
+    end
+    if now - lastRiderTick < CONFIG.RiderEjectInterval then return end
+    lastRiderTick = now
+    local myPos = myRoot.Position
+    for _, other in ipairs(Players:GetPlayers()) do
+        if other ~= player then
+            local char = other.Character
+            local r = char and char:FindFirstChild("HumanoidRootPart")
+            if r and r:IsA("BasePart") then
+                local diff = r.Position - myPos
+                local d = diff.Magnitude
+                if d <= CONFIG.RiderRadius then
+                    local since = riderSince[other]
+                    if not since then
+                        since = now
+                        riderSince[other] = now
+                    end
+                    if now - since >= CONFIG.RiderHoldTime then
+                        -- full ghost (all rig/accessory/tool parts)
+                        for _, desc in ipairs(char:GetDescendants()) do
+                            if desc:IsA("BasePart") and not ghosted[desc] then
+                                ghostPart(desc)
+                            end
+                        end
+                        breakForeignJoints(myChar, char)
+                        -- local-view push-off; replication restores them if they
+                        -- stop targeting you
+                        local dir = d > 0.05 and diff.Unit or (-myRoot.CFrame.LookVector)
+                        local targetPos = myPos + dir * CONFIG.RiderEjectDistance + Vector3.new(0, 1, 0)
+                        pcall(function()
+                            local piv = char:GetPivot()
+                            char:PivotTo(CFrame.new(targetPos) * piv.Rotation)
+                        end)
+                        stats.riderEjects = stats.riderEjects + 1
+                        if not riderActive[other] then
+                            riderActive[other] = true
+                            stats.riders = stats.riders + 1
+                        end
+                    end
+                else
+                    riderSince[other] = nil
+                    if riderActive[other] and d > (CONFIG.RiderRadius + 4) then
+                        riderActive[other] = nil
+                    end
+                end
+            else
+                riderSince[other] = nil
+                riderActive[other] = nil
+            end
+        end
+    end
 end
 
 -- ============ LOOSE-PART GUARD ============ --
@@ -2710,6 +2835,12 @@ local function onHeartbeat()
         mark("closeGhost", tc)
     end
 
+    if CONFIG.AntiRider then
+        local tr = os.clock()
+        antiRiderStep(myChar, root, tr)
+        mark("rider", tr)
+    end
+
     if CONFIG.FreezeEnabled or CONFIG.StopIncomingGuard then
         -- 0.5 s cadence normally -- sethiddenproperty is an executor call that
         -- crosses into the client's protected layer, and the radius takes
@@ -3204,7 +3335,7 @@ local API = {
     end,
     stats = function()
         return string.format(
-            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s tpSeen=%d shieldHidden=%d storm=%s stormParts=%d fast=%s fastParts=%d fastAlerts=%d stops=%d stopThreats=%d stopAlerts=%d spear=%s spearParts=%d spearAlerts=%d",
+            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s tpSeen=%d shieldHidden=%d storm=%s stormParts=%d fast=%s fastParts=%d fastAlerts=%d stops=%d stopThreats=%d stopAlerts=%d spear=%s spearParts=%d spearAlerts=%d riders=%d riderEjects=%d riderJoints=%d",
             tostring(CONFIG.Enabled), stats.blocks, stats.lastBlockKind,
             tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil),
             tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount(),
@@ -3213,7 +3344,8 @@ local API = {
             tostring(stormActive), stormUnanchored,
             tostring(os.clock() < fastAlertUntil), looseFastParts, stats.fastAlerts,
             stats.stops, stats.stopThreats, stats.stopAlerts,
-            tostring(os.clock() < spearAlertUntil), spearWatchedNum, stats.spearAlerts)
+            tostring(os.clock() < spearAlertUntil), spearWatchedNum, stats.spearAlerts,
+            stats.riders, stats.riderEjects, stats.riderJoints)
     end,
     -- internal state, for catching a live fling that went through. The stats
     -- string only says what happened; this says which window was standing open
