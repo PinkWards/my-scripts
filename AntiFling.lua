@@ -940,6 +940,7 @@ local perf = {
     armed = 0, loose = 0, freeze = 0, hold = 0,
     looseQuery = 0, freezeQuery = 0, looseWalk = 0, freezeWalk = 0,
     spear = 0, spQuery = 0, spNearQuery = 0, spNearLoop = 0, spLoop = 0, spGhost = 0,
+    rider = 0,
 }
 local perfSum = {}
 local perfFrames = 0
