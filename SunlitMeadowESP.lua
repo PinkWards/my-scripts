@@ -510,6 +510,22 @@ local function starsFromLegacyId(id)
     return nil
 end
 
+-- Game tier id (Common..Mythic, old CatchStart rarity strings included) ->
+-- the star glyph the game now prints for that row (Config.Rarities[i].label).
+local function starLabelOf(id)
+    if type(id) ~= "string" then return nil end
+    if RARITY_INDEX[id] and id:sub(-1) == "★" then return id end
+    if GameConfig and type(GameConfig.Rarities) == "table" then
+        for _, row in ipairs(GameConfig.Rarities) do
+            if type(row) == "table" and row.id == id and type(row.label) == "string" and row.label ~= "" then
+                return row.label
+            end
+        end
+    end
+    local n = starsFromLegacyId(id)
+    return n and STAR_GLYPHS[n] or nil
+end
+
 local function cleanCoatName(v)
     if type(v) ~= "string" or v == "" then return "?" end
     return (v:gsub("_%d+$", ""):gsub("_", " "))
@@ -729,10 +745,15 @@ local function classifyFromAttributes(at, model)
         -- MountVisuals writes Glow only when a glow layer is present
         if at.Glow ~= nil then flags.isLuminous = true end
         if at.Dyed == true or at.MeadowDyed == true then flags.isDyed = true end
+        -- Wild Hunt targets are tagged on the model by the event (the same
+        -- attribute WildHuntPanel reads); CatchConfig.WildHunt.horse also
+        -- stamps its own HuntTag/HuntHighlight descendants.
+        if at.WildHunt == true then flags.wildHunt = true end
         if flags.isLuminous then special = pickSpecial(special, "Luminous") end
         if flags.isChimera then special = pickSpecial(special, "Chimera") end
         if flags.isSecretCoat then special = pickSpecial(special, "Secret") end
         if flags.isDyed then special = pickSpecial(special, "Meadow-Dyed") end
+        if flags.wildHunt then special = pickSpecial(special, "Wild Hunt") end
         -- MountVisuals writes a literal Albino attribute; the game guarantees
         -- albinos rank at the top of the old ladder when no tag is present
         if at.Albino == true or flags.isAlbino then
@@ -765,6 +786,8 @@ local function classifyOwnedData(data)
                 if okS and type(s) == "number" and s > (stars or 0) then stars = s end
             end
         end
+        local okD, desc = pcall(function() return Genetics.describe(data) end)
+        if okD and type(desc) == "string" and desc ~= "" then info.detail = desc end
     end
     return finishInfo(info, stars or 1, special, hex)
 end
@@ -911,7 +934,7 @@ local function wildSignature(at)
         tostring(at.Breed), tostring(at.Coat), tostring(at.Pattern),
         tostring(at.Markings), tostring(at.Shade), tostring(at.White),
         tostring(at.Appaloosa), tostring(at.Eyes), tostring(at.Glow),
-        tostring(at.Albino),
+        tostring(at.Albino), tostring(at.WildHunt),
     }, "|")
 end
 
@@ -1631,7 +1654,11 @@ listenRemote("CatchStart", function(cid, info)
     afk.bondRound = nil
     afk.chosenKey = nil
     afk.patAttempts = 0
-    print(string.format("[SunlitESP] AFK catch started: %s", tostring(type(info) == "table" and info.rarity or "?")))
+    -- CatchStart still ships the legacy tier id in info.rarity (Common..Mythic);
+    -- print the star label the game shows for that tier instead.
+    local tier = type(info) == "table" and info.rarity or nil
+    local label = starLabelOf(tier) or tostring(tier or "?")
+    print(string.format("[SunlitESP] AFK catch started: %s", tostring(label)))
 end)
 
 listenRemote("ChaseState", function(cid, data)
@@ -2507,6 +2534,9 @@ local function wildHuntStatusText()
         end
     end
     local suffix = where ~= "" and ("  |  " .. where) or ""
+    if phase == "off" then
+        return string.format("Auto %s  |  Hunt off on this server", auto)
+    end
     if phase == "soon" then
         return string.format("Auto %s  |  INCOMING, appears in %s%s", auto, fmtHuntClock(nextAt - now), suffix)
     elseif phase == "active" then
@@ -2630,9 +2660,16 @@ local function afkStep()
             if (now - afk.lastPatAt) >= 2 then
                 local prompt = findPrompt(afk.targetModel, "pat")
                 if not (prompt and prompt.Enabled) then
+                    -- the InfoPrompt is always enabled on a wild and must never be
+                    -- mistaken for the pat prompt; only accept pat/pet wording
                     for _, d in ipairs(afk.targetModel:GetDescendants()) do
-                        if d:IsA("ProximityPrompt") and d.Enabled and d.Name ~= "LassoPrompt" then
-                            prompt = d; break
+                        if d:IsA("ProximityPrompt") and d.Enabled then
+                            local hay = ((d.Name or "") .. " " .. (d.ActionText or "") .. " " .. (d.ObjectText or "")):lower()
+                            if hay:find("pat", 1, true) or hay:find("pet", 1, true)
+                                or hay:find("calm", 1, true) or hay:find("soothe", 1, true) then
+                                prompt = d
+                                break
+                            end
                         end
                     end
                 end
