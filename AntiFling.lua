@@ -199,9 +199,11 @@ local CONFIG = {
     -- frame, ghosts any moving part the same frame it moves, and treats a
     -- teleport jump or a fast approach as attack evidence for the root guards.
     SpearGuard = true,
-    SpearRange = 96,             -- half-width of the wide watch box
-    SpearHeight = 72,            -- half-height of the wide watch box
-    SpearQueryInterval = 0.10,   -- seconds between wide-box refreshes
+    SpearRange = 48,             -- half-width of the wide watch box
+    SpearHeight = 36,            -- half-height of the wide watch box
+    SpearQueryInterval = 0.07,   -- seconds between wide-box refreshes
+    SpearSampleInterval = 0.03,  -- per-part sample throttle (30 Hz; new parts
+                                 -- are sampled on the frame they are added)
     SpearMaxParts = 128,         -- query cap
     SpearMinSpeed = 50,          -- unanchored part speed (studs/s) inside the box
                                   -- that ghosts it before the physics step runs
@@ -1604,15 +1606,32 @@ local function scanLooseParts(myChar, myRoot)
             -- was the noclip-through-an-anchored-thing bug)
             table.insert(expired, part)
         elseif (now - rec.lastSeen) > CONFIG.LooseGhostExpire then
-            -- a part parked slow right against you is the setup for a yank
-            -- the moment it restores: keep it ghosted while it stays close
-            local okSd, sd = pcall(function()
-                return (part.Position - myRoot.Position).Magnitude - part.Size.Magnitude * 0.5
-            end)
-            if okSd and sd < 6 then
-                rec.lastSeen = now
-            else
+            -- map geometry resting at walking speed is floor/wall/stair, not
+            -- debris: it must go solid again even right against the player.
+            -- Keeping unanchored house parts ghosted dropped the character
+            -- through the floor to the map ground, head sticking out.
+            local slowMap = false
+            if isMapPart(part) then
+                local okV, v2 = pcall(function()
+                    local lv = part.AssemblyLinearVelocity
+                    return lv:Dot(lv)
+                end)
+                local ms = CONFIG.GhostAllMaxSpeedForSupport
+                slowMap = okV and v2 < ms * ms
+            end
+            if slowMap then
                 table.insert(expired, part)
+            else
+                -- a part parked slow right against you is the setup for a yank
+                -- the moment it restores: keep it ghosted while it stays close
+                local okSd, sd = pcall(function()
+                    return (part.Position - myRoot.Position).Magnitude - part.Size.Magnitude * 0.5
+                end)
+                if okSd and sd < 6 then
+                    rec.lastSeen = now
+                else
+                    table.insert(expired, part)
+                end
             end
         end
     end
@@ -2274,9 +2293,12 @@ local function addSpearWatch(part, now)
     local rec = spearWatch[part]
     if rec then
         rec.seen = now
+        return false
     else
         local pp = part.Position
-        spearWatch[part] = {x = pp.X, y = pp.Y, z = pp.Z, at = now, seen = now}
+        -- nextAt = 0: a newly watched part is sampled on the very next frame
+        spearWatch[part] = {x = pp.X, y = pp.Y, z = pp.Z, at = now, seen = now, nextAt = 0}
+        return true
     end
 end
 
@@ -2323,7 +2345,12 @@ local function spearStep(myChar, myRoot)
                 local part = fresh[i]
                 if part.Parent and not part.Anchored and not ghosted[part]
                     and not underHumanoid(part) then
-                    addSpearWatch(part, now)
+                    if addSpearWatch(part, now) then
+                        local lv = part.AssemblyLinearVelocity
+                        if lv:Dot(lv) >= CONFIG.SpearMinSpeed * CONFIG.SpearMinSpeed then
+                            ghostLoosePart(part, now, true)
+                        end
+                    end
                 end
             end
         end
@@ -2344,7 +2371,16 @@ local function spearStep(myChar, myRoot)
                 local pp = part.Position
                 local ddx, ddy, ddz = pp.X - myX, pp.Y - myY, pp.Z - myZ
                 if math.abs(ddy) <= hh and (ddx * ddx + ddz * ddz) <= hr2 then
-                    addSpearWatch(part, now)
+                    if addSpearWatch(part, now) then
+                        -- a part that is already driven at speed gets ghosted on
+                        -- this frame: waiting one more sample to measure
+                        -- displacement lets a 1000 studs/s part cross 15 studs and
+                        -- hit before the second sample can see it move
+                        local lv = part.AssemblyLinearVelocity
+                        if lv:Dot(lv) >= CONFIG.SpearMinSpeed * CONFIG.SpearMinSpeed then
+                            ghostLoosePart(part, now, true)
+                        end
+                    end
                 end
             end
         end
@@ -2394,7 +2430,21 @@ local function spearStep(myChar, myRoot)
             else
                 local g = looseGhosted[part]
                 if g then
-                    g.lastSeen = now
+                    -- a slow map part near us must be solid floor/wall again;
+                    -- restore immediately instead of waiting for expiry
+                    local slowMap = false
+                    if isMapPart(part) then
+                        local lv = part.AssemblyLinearVelocity
+                        local ms = CONFIG.GhostAllMaxSpeedForSupport
+                        slowMap = lv:Dot(lv) < ms * ms
+                    end
+                    if slowMap then
+                        looseGhosted[part] = nil
+                        looseGhostedNum = math.max(0, looseGhostedNum - 1)
+                        pcall(writeCollide, part, g.collide, g.touch)
+                    else
+                        g.lastSeen = now
+                    end
                 else
                     local pp = part.Position
                     local rx, ry, rz = pp.X - rootPos.X, pp.Y - rootPos.Y, pp.Z - rootPos.Z
@@ -2404,7 +2454,9 @@ local function spearStep(myChar, myRoot)
                         local lv = part.AssemblyLinearVelocity
                         local speed2 = lv:Dot(lv)
                         local ms = CONFIG.GhostAllMaxSpeedForSupport
-                        if not (speed2 < ms * ms and isStandingSupport(part, rootPos)) then
+                        -- slow map geometry is the house you walk in, not
+                        -- fling debris: never ghost it while it is slow
+                        if not (speed2 < ms * ms and (isMapPart(part) or isStandingSupport(part, rootPos))) then
                             ghostLoosePart(part, now, true)
                         end
                     end
@@ -2431,8 +2483,14 @@ local function spearStep(myChar, myRoot)
             -- already non-collide on our client: no property reads needed,
             -- the loose scan restores it once it stops moving near us
             count = count + 1
+        elseif now < rec.nextAt then
+            -- sampled within the last SpearSampleInterval; cheap skip so a
+            -- field of resting unanchored debris does not cost 2 physics
+            -- property reads per part per frame
+            count = count + 1
         else
             count = count + 1
+            rec.nextAt = now + CONFIG.SpearSampleInterval
             local pos = part.Position
             local dx, dy, dz = pos.X - rec.x, pos.Y - rec.y, pos.Z - rec.z
             local dt = now - rec.at
@@ -2616,7 +2674,11 @@ local function onHeartbeat()
         local fastHot = nowSim < fastAlertUntil
         local spearHot = nowSim < spearAlertUntil
         local stopHot = nowSim < stopHotUntil or stopPinnedNum > 0
-        local wideHot = fastHot or spearHot or (stopHot and not stormActive)
+        -- in a storm only a real fast attack (fastHot: horizontal/upward driven
+        -- or fast spin) may widen the ownership claim; falling debris sets
+        -- spearHot every frame and a 72-stud claim over a debris field is what
+        -- dropped the client to 17 fps
+        local wideHot = fastHot or ((spearHot or stopHot) and not stormActive)
         local claimInterval = wideHot and 0.1 or 0.5
         if (nowSim - lastSimClaim) >= claimInterval then
             lastSimClaim = nowSim
