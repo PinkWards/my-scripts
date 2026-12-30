@@ -162,7 +162,10 @@ local CONFIG = {
     StormEnterParts = 24,         -- unanchored parts in the loose box that arm storm mode
     StormExitParts = 10,          -- ...and the count it must stay under to leave
     StormExitDelay = 3,           -- seconds under StormExitParts before leaving
-    StormSimRadius = 24,          -- SimulationRadius in a storm: shed the debris field.
+    StormSimRadius = 8,           -- SimulationRadius in a storm: shed the debris field.
+                                  -- Was 24; server still replicates motion to the
+                                  -- client so parts render, but they no longer
+                                  -- cost local physics across a 24-stud ball.
                                   -- Kept even while slow hazards are pinned/stopped
                                   -- (only a real fast attack raises it)
     StormLooseInterval = 0.30,    -- loose scan cadence in a storm (was 0.03; 0.08 still hitched with hundreds of map parts)
@@ -672,13 +675,21 @@ local MAP_CONTAINERS = {
     NPCs = true,
     ContentModel = true,
 }
+local mapPartCache = setmetatable({}, {__mode = "k"})
 local function isMapPart(part)
+    local cached = mapPartCache[part]
+    if cached ~= nil then return cached end
     local anc = part.Parent
+    local result = false
     while anc and anc ~= workspace do
-        if MAP_CONTAINERS[anc.Name] then return true end
+        if MAP_CONTAINERS[anc.Name] then
+            result = true
+            break
+        end
         anc = anc.Parent
     end
-    return false
+    mapPartCache[part] = result
+    return result
 end
 
 -- Single authority on "is this a genuine freshly-spawned hazard". A stale tag
@@ -949,13 +960,25 @@ local function modelHasHumanoid(model)
     return v
 end
 
+local partHumanoidParent = setmetatable({}, {__mode = "k"})
+local partHumanoidVal = setmetatable({}, {__mode = "k"})
 local function underHumanoid(part)
-    local anc = part.Parent
+    local par = part.Parent
+    if partHumanoidParent[part] == par then
+        return partHumanoidVal[part] == true
+    end
+    local anc = par
+    local result = false
     while anc and anc ~= workspace do
-        if anc:IsA("Model") and modelHasHumanoid(anc) then return true end
+        if anc:IsA("Model") and modelHasHumanoid(anc) then
+            result = true
+            break
+        end
         anc = anc.Parent
     end
-    return false
+    partHumanoidParent[part] = par
+    partHumanoidVal[part] = result
+    return result
 end
 
 local function isCharDescendant(part, charSet)
@@ -2296,8 +2319,13 @@ local function addSpearWatch(part, now)
         return false
     else
         local pp = part.Position
-        -- nextAt = 0: a newly watched part is sampled on the very next frame
-        spearWatch[part] = {x = pp.X, y = pp.Y, z = pp.Z, at = now, seen = now, nextAt = 0}
+        -- nextAt = 0 + born: a newly watched part is sampled every frame for
+        -- its first SPEAR_FRESH_WINDOW seconds. The per-part sample throttle
+        -- must NOT delay the first displacement reading: a freshly spawned
+        -- 1000 studs/s part can cross a 30-stud gap and touch in two frames,
+        -- before a 0.03 s throttle bothers to look at it again.
+        spearWatch[part] = {x = pp.X, y = pp.Y, z = pp.Z, at = now, seen = now,
+            nextAt = 0, born = now}
         return true
     end
 end
@@ -2321,9 +2349,17 @@ local function spearStep(myChar, myRoot)
     local myPos = myRoot.Position
     local myX, myY, myZ = myPos.X, myPos.Y, myPos.Z
 
-    -- wide refresh: collect every unanchored part inside the watch box
+    -- wide refresh: collect every unanchored part inside the watch box.
+    -- In a storm the watch list is full of falling map debris (hundreds of
+    -- parts) and refreshing it every 0.07 s was the single biggest script
+    -- cost at low fps; new parts are still queued and velocity-checked every
+    -- frame, so a slower wide refresh loses no fast attacker.
+    local queryInterval = stormActive and math.max(CONFIG.SpearQueryInterval, 0.16)
+        or CONFIG.SpearQueryInterval
+    local sampleInterval = stormActive and math.max(CONFIG.SpearSampleInterval, 0.06)
+        or CONFIG.SpearSampleInterval
     local tq = os.clock()
-    if CONFIG.SpearGuard and (now - lastSpearQuery) >= CONFIG.SpearQueryInterval then
+    if CONFIG.SpearGuard and (now - lastSpearQuery) >= queryInterval then
         lastSpearQuery = now
         if not spearQueryParams then
             spearQueryParams = OverlapParams.new()
@@ -2483,14 +2519,15 @@ local function spearStep(myChar, myRoot)
             -- already non-collide on our client: no property reads needed,
             -- the loose scan restores it once it stops moving near us
             count = count + 1
-        elseif now < rec.nextAt then
+        elseif now < rec.nextAt and (now - (rec.born or 0)) > 0.12 then
             -- sampled within the last SpearSampleInterval; cheap skip so a
             -- field of resting unanchored debris does not cost 2 physics
-            -- property reads per part per frame
+            -- property reads per part per frame. Never applies to a part's
+            -- first 0.12 s -- see addSpearWatch.
             count = count + 1
         else
             count = count + 1
-            rec.nextAt = now + CONFIG.SpearSampleInterval
+            rec.nextAt = now + sampleInterval
             local pos = part.Position
             local dx, dy, dz = pos.X - rec.x, pos.Y - rec.y, pos.Z - rec.z
             local dt = now - rec.at
@@ -2682,7 +2719,11 @@ local function onHeartbeat()
         local claimInterval = wideHot and 0.1 or 0.5
         if (nowSim - lastSimClaim) >= claimInterval then
             lastSimClaim = nowSim
-            if fastHot or spearHot then
+            -- falling debris sets spearHot every frame; only a genuine fast
+            -- attack (fastHot) or a non-storm spear alert may widen the claim.
+            -- Widening to StopClaimRadius inside a storm handed this client
+            -- the whole debris field around it and dropped FPS to 17.
+            if fastHot or (spearHot and not stormActive) then
                 applySimClaim(root, CONFIG.StopClaimRadius)
             elseif stormActive then
                 applySimClaim(root, CONFIG.StormSimRadius)
