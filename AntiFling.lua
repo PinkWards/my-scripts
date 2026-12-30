@@ -2557,8 +2557,13 @@ local function spearStep(myChar, myRoot)
                         local inv = 1 / dt
                         vx, vy, vz = dx * inv, dy * inv, dz * inv
                     end
-                    if vy >= CONFIG.FastThreatSpeed
-                        or (vx * vx + vz * vz) >= CONFIG.FastThreatHorizontal * CONFIG.FastThreatHorizontal then
+                    -- in a storm, map debris thrown by a tornado/volcano
+                    -- routinely exceeds these speeds; it is still ghosted as a
+                    -- moving threat, but must not keep the wide fast-attack
+                    -- scans (and the old 72-stud claim) hot for the whole storm
+                    if (not stormActive or not isMapPart(part))
+                        and (vy >= CONFIG.FastThreatSpeed
+                            or (vx * vx + vz * vz) >= CONFIG.FastThreatHorizontal * CONFIG.FastThreatHorizontal) then
                         anyFastAttack = true
                     end
                 end
@@ -2723,11 +2728,16 @@ local function onHeartbeat()
             -- attack (fastHot) or a non-storm spear alert may widen the claim.
             -- Widening to StopClaimRadius inside a storm handed this client
             -- the whole debris field around it and dropped FPS to 17.
-            if fastHot or (spearHot and not stormActive) then
-                applySimClaim(root, CONFIG.StopClaimRadius)
-            elseif stormActive then
+            -- A storm ALWAYS keeps the tiny claim, even while debris is fast.
+            -- Horizontal/upward debris from a tornado or volcano sets fastHot
+            -- continuously; widening to 72 there put the whole debris field on
+            -- this client and dropped a live NDS storm to 15-17 fps. Ghosting
+            -- is a local collision write and does not need simulation ownership;
+            -- fast attacks outside a storm still claim the full radius so stop
+            -- pins replicate.
+            if stormActive then
                 applySimClaim(root, CONFIG.StormSimRadius)
-            elseif stopHot then
+            elseif fastHot or spearHot or stopHot then
                 applySimClaim(root, CONFIG.StopClaimRadius)
             else
                 applySimClaim(root, CONFIG.SimClaimRadius)
