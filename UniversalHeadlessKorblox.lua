@@ -32,8 +32,44 @@ local R6_TEXTURE = "rbxassetid://101851254"
 
 local Enabled = { Headless = true, RightLeg = false, LeftLeg = false }
 local Applied = { char = nil, Headless = nil, RightLeg = nil, LeftLeg = nil }
-
 local FEATURES = { "Headless", "RightLeg", "LeftLeg" }
+local CONFIG_FILE = "KarpiKorblox_config.json"
+
+local function loadConfig()
+	if type(isfile) ~= "function" or type(readfile) ~= "function" then
+		return
+	end
+	local okExists, exists = pcall(isfile, CONFIG_FILE)
+	if not okExists or not exists then
+		return
+	end
+	local ok, data = pcall(readfile, CONFIG_FILE)
+	if not ok or type(data) ~= "string" then
+		return
+	end
+	local r = string.match(data, '"RightLeg"%s*:%s*(%a+)')
+	local l = string.match(data, '"LeftLeg"%s*:%s*(%a+)')
+	if r == "true" or r == "false" then
+		Enabled.RightLeg = (r == "true")
+	end
+	if l == "true" or l == "false" then
+		Enabled.LeftLeg = (l == "true")
+	end
+end
+
+local function saveConfig()
+	if type(writefile) ~= "function" then
+		return
+	end
+	local data = string.format(
+		'{"RightLeg":%s,"LeftLeg":%s}',
+		Enabled.RightLeg and "true" or "false",
+		Enabled.LeftLeg and "true" or "false"
+	)
+	pcall(writefile, CONFIG_FILE, data)
+end
+
+loadConfig()
 
 -- // Asset templates (R15 MeshParts pulled from the bundle assets)
 
@@ -675,6 +711,7 @@ local function addToggle(key, labelText, y)
 		self.state = on
 		refresh(false)
 		Enabled[key] = on
+		saveConfig()
 		reconcile()
 	end
 
@@ -682,6 +719,8 @@ local function addToggle(key, labelText, y)
 		toggle:Set(not toggle.state)
 	end)
 
+	toggle.state = Enabled[key] == true
+	refresh(true)
 	Toggles[key] = toggle
 end
 
