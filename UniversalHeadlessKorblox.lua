@@ -183,13 +183,53 @@ local function newFolder(name)
 	return folder
 end
 
+-- Humanoid body scales (R15). Missing values fall back to 1 (blocky default).
+local function getBodyScale(char)
+	local scale = Vector3.new(1, 1, 1)
+	if not char then
+		return scale
+	end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if not hum then
+		return scale
+	end
+	local function read(name)
+		local v = hum:FindFirstChild(name)
+		if v and v:IsA("NumberValue") then
+			local n = tonumber(v.Value)
+			if n and n > 0 then
+				return math.clamp(n, 0.25, 3)
+			end
+		end
+		return 1
+	end
+	return Vector3.new(read("BodyWidthScale"), read("BodyHeightScale"), read("BodyDepthScale"))
+end
+
+local function scaleEquals(a, b)
+	if not (a and b) then
+		return false
+	end
+	return math.abs(a.X - b.X) < 0.0005
+		and math.abs(a.Y - b.Y) < 0.0005
+		and math.abs(a.Z - b.Z) < 0.0005
+end
+
+local function scaleCFrame(cf, s)
+	local p = cf.Position
+	return CFrame.new(p.X * s.X, p.Y * s.Y, p.Z * s.Z) * cf.Rotation
+end
+
 -- Clone an R15 bundle MeshPart and pin one of its rig attachments to anchorWorld.
-local function createOverlay(template, attachmentName, anchorWorld, name, folder)
+-- The mesh is scaled by the character's body scale factors around that anchor.
+local function createOverlay(template, attachmentName, anchorWorld, name, folder, scale)
 	local att = template:FindFirstChild(attachmentName)
 	if not att or not att:IsA("Attachment") or not anchorWorld then
 		return nil
 	end
-	local relCF = att.CFrame
+	local s = scale or Vector3.new(1, 1, 1)
+	local relCF = scaleCFrame(att.CFrame, s)
+	local nativeSize = template.Size
 	local part = template:Clone()
 	part.Name = name
 	stripExtras(part)
@@ -199,6 +239,7 @@ local function createOverlay(template, attachmentName, anchorWorld, name, folder
 	part.CanTouch = false
 	part.Massless = true
 	part.Transparency = 0
+	part.Size = Vector3.new(nativeSize.X * s.X, nativeSize.Y * s.Y, nativeSize.Z * s.Z)
 	part.CFrame = anchorWorld * relCF:Inverse()
 	part.Parent = folder
 	return part
@@ -217,7 +258,8 @@ end
 
 -- // R6 overlay (native R6 mesh coordinates, same placement CharacterMesh gives)
 
-local function createR6Overlay(host, meshId, name, folder)
+local function createR6Overlay(host, meshId, name, folder, scale)
+	local s = scale or Vector3.new(1, 1, 1)
 	local part = Instance.new("Part")
 	part.Name = name
 	part.Size = Vector3.new(1, 1, 1)
@@ -235,7 +277,7 @@ local function createR6Overlay(host, meshId, name, folder)
 	mesh.MeshType = Enum.MeshType.FileMesh
 	mesh.MeshId = meshId
 	mesh.TextureId = R6_TEXTURE
-	mesh.Scale = Vector3.new(1, 1, 1)
+	mesh.Scale = s
 	mesh.Parent = part
 
 	part.Parent = folder
@@ -254,7 +296,7 @@ local function applyHeadless(char)
 	return rec
 end
 
-local function applyRightLegR15(char)
+local function applyRightLegR15(char, scale)
 	local upper = char:FindFirstChild("RightUpperLeg")
 	if not upper or not upper:IsA("BasePart") then
 		return nil
@@ -272,7 +314,8 @@ local function applyRightLegR15(char)
 		"RightHipRigAttachment",
 		anchorFromRig(upper, "RightHipRigAttachment"),
 		"Karpi_RightLeg_Overlay",
-		folder
+		folder,
+		scale
 	)
 	if not overlay then
 		removeRecord(rec)
@@ -288,7 +331,7 @@ local function applyRightLegR15(char)
 	return rec
 end
 
-local function applyRightLegR6(char)
+local function applyRightLegR6(char, scale)
 	local host = findFirstNamed(char, { "Right Leg", "RightLeg" })
 	if not host or not host:IsA("BasePart") then
 		return nil
@@ -296,25 +339,26 @@ local function applyRightLegR6(char)
 	local folder = newFolder("Karpi_RightLeg")
 	local rec = newRecord("RightLeg")
 	rec.folder = folder
-	local overlay = createR6Overlay(host, R6_RIGHT_MESH, "Karpi_RightLeg_Overlay", folder)
+	local overlay = createR6Overlay(host, R6_RIGHT_MESH, "Karpi_RightLeg_Overlay", folder, scale)
 	rec.parts[#rec.parts + 1] = overlay
 	hidePart(rec, host)
 	weldTo(host, overlay)
 	return rec
 end
 
-local function applyRightLeg(char)
+local function applyRightLeg(char, scale)
 	if char:FindFirstChild("RightUpperLeg") then
-		return applyRightLegR15(char)
+		return applyRightLegR15(char, scale)
 	end
-	return applyRightLegR6(char)
+	return applyRightLegR6(char, scale)
 end
 
-local function applyLeftLegR15(char)
+local function applyLeftLegR15(char, scale)
 	local upper = char:FindFirstChild("LeftUpperLeg")
 	if not upper or not upper:IsA("BasePart") then
 		return nil
 	end
+	local s = scale or Vector3.new(1, 1, 1)
 	local upperTemplate = getAssetPart(KORBLOX_R15_LEFT_ASSET, "LeftUpperLeg")
 	local lowerTemplate = getAssetPart(KORBLOX_R15_LEFT_ASSET, "LeftLowerLeg")
 	if not (upperTemplate and lowerTemplate) then
@@ -334,7 +378,8 @@ local function applyLeftLegR15(char)
 		"LeftHipRigAttachment",
 		anchorFromRig(upper, "LeftHipRigAttachment"),
 		"Karpi_LeftLeg_Upper",
-		folder
+		folder,
+		s
 	)
 	if not upperOverlay then
 		removeRecord(rec)
@@ -342,13 +387,14 @@ local function applyLeftLegR15(char)
 	end
 	rec.parts[#rec.parts + 1] = upperOverlay
 
-	local kneeWorld = upperOverlay.CFrame * upperKnee.CFrame
+	local kneeWorld = upperOverlay.CFrame * scaleCFrame(upperKnee.CFrame, s)
 	local lowerOverlay = createOverlay(
 		lowerTemplate,
 		"LeftKneeRigAttachment",
 		kneeWorld,
 		"Karpi_LeftLeg_Lower",
-		folder
+		folder,
+		s
 	)
 	if not lowerOverlay then
 		removeRecord(rec)
@@ -365,7 +411,7 @@ local function applyLeftLegR15(char)
 	return rec
 end
 
-local function applyLeftLegR6(char)
+local function applyLeftLegR6(char, scale)
 	local host = findFirstNamed(char, { "Left Leg", "LeftLeg" })
 	if not host or not host:IsA("BasePart") then
 		return nil
@@ -373,27 +419,27 @@ local function applyLeftLegR6(char)
 	local folder = newFolder("Karpi_LeftLeg")
 	local rec = newRecord("LeftLeg")
 	rec.folder = folder
-	local overlay = createR6Overlay(host, R6_LEFT_MESH, "Karpi_LeftLeg_Overlay", folder)
+	local overlay = createR6Overlay(host, R6_LEFT_MESH, "Karpi_LeftLeg_Overlay", folder, scale)
 	rec.parts[#rec.parts + 1] = overlay
 	hidePart(rec, host)
 	weldTo(host, overlay)
 	return rec
 end
 
-local function applyLeftLeg(char)
+local function applyLeftLeg(char, scale)
 	if char:FindFirstChild("LeftUpperLeg") then
-		return applyLeftLegR15(char)
+		return applyLeftLegR15(char, scale)
 	end
-	return applyLeftLegR6(char)
+	return applyLeftLegR6(char, scale)
 end
 
-local function applyFeature(char, key)
+local function applyFeature(char, key, scale)
 	if key == "Headless" then
 		return applyHeadless(char)
 	elseif key == "RightLeg" then
-		return applyRightLeg(char)
+		return applyRightLeg(char, scale)
 	elseif key == "LeftLeg" then
-		return applyLeftLeg(char)
+		return applyLeftLeg(char, scale)
 	end
 	return nil
 end
@@ -410,8 +456,13 @@ local function clearApplied()
 	Applied.char = nil
 end
 
+local AppliedScale = { char = nil, scale = nil }
+
 local function reconcile()
 	local char = player.Character
+	local scale = getBodyScale(char)
+	local scaleChanged = not scaleEquals(scale, AppliedScale.scale)
+
 	if char ~= Applied.char then
 		for _, key in ipairs(FEATURES) do
 			if Applied[key] then
@@ -420,6 +471,10 @@ local function reconcile()
 			end
 		end
 		Applied.char = char
+		AppliedScale.scale = scale
+		scaleChanged = false
+	elseif scaleChanged then
+		AppliedScale.scale = scale
 	end
 	if not char then
 		return
@@ -429,12 +484,13 @@ local function reconcile()
 		if Enabled[key] then
 			local rec = Applied[key]
 			local alive = rec ~= nil and (rec.folder == nil or rec.folder.Parent ~= nil)
-			if not alive then
+			local stale = scaleChanged and key ~= "Headless"
+			if not alive or stale then
 				if rec then
 					removeRecord(rec)
 					Applied[key] = nil
 				end
-				Applied[key] = applyFeature(char, key)
+				Applied[key] = applyFeature(char, key, scale)
 			end
 		elseif Applied[key] then
 			removeRecord(Applied[key])
@@ -666,6 +722,10 @@ track(RunService.Heartbeat:Connect(function()
 	end
 	lastHeartbeat = now
 	if player.Character ~= Applied.char then
+		reconcile()
+		return
+	end
+	if not scaleEquals(getBodyScale(player.Character), AppliedScale.scale) then
 		reconcile()
 		return
 	end
