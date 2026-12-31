@@ -166,6 +166,8 @@ local function newRecord(feature)
 		hidden = {},
 		conns = {},
 		parts = {},
+		follows = {},
+		host = nil,
 	}
 end
 
@@ -184,11 +186,20 @@ local function hidePart(record, part)
 	record.conns[#record.conns + 1] = conn
 end
 
-local function weldTo(host, part)
-	local weld = Instance.new("WeldConstraint")
-	weld.Part0 = host
-	weld.Part1 = part
-	weld.Parent = part
+-- No welds: a dead Humanoid's joints get stripped (and the engine/game keeps
+-- stripping any new WeldConstraint on the corpse), which used to make the
+-- heartbeat tear down and rebuild the overlay every tick. Following the host
+-- part's CFrame rigidly each rendered frame keeps the mesh glued to the rig
+-- both alive and dead, with no joint for BreakJoints to take away.
+local function addFollow(record, host, part)
+	if not (record and host and part) then
+		return
+	end
+	record.follows[#record.follows + 1] = {
+		part = part,
+		host = host,
+		rel = host.CFrame:Inverse() * part.CFrame,
+	}
 end
 
 local function removeRecord(record)
@@ -221,10 +232,10 @@ local function removeRecord(record)
 	end
 end
 
-local function newFolder(name)
+local function newFolder(name, parent)
 	local folder = Instance.new("Folder")
 	folder.Name = name
-	folder.Parent = Workspace
+	folder.Parent = parent or Workspace
 	return folder
 end
 
@@ -278,7 +289,7 @@ local function createOverlay(template, attachmentName, anchorWorld, name, folder
 	local part = template:Clone()
 	part.Name = name
 	stripExtras(part)
-	part.Anchored = false
+	part.Anchored = true
 	part.CanCollide = false
 	part.CanQuery = false
 	part.CanTouch = false
@@ -309,7 +320,7 @@ local function createR6Overlay(host, meshId, name, folder, scale)
 	part.Name = name
 	part.Size = Vector3.new(1, 1, 1)
 	part.CFrame = host.CFrame
-	part.Anchored = false
+	part.Anchored = true
 	part.CanCollide = false
 	part.CanQuery = false
 	part.CanTouch = false
@@ -350,9 +361,10 @@ local function applyRightLegR15(char, scale)
 	if not template then
 		return nil
 	end
-	local folder = newFolder("Karpi_RightLeg")
+	local folder = newFolder("Karpi_RightLeg", char)
 	local rec = newRecord("RightLeg")
 	rec.folder = folder
+	rec.host = upper
 
 	local overlay = createOverlay(
 		template,
@@ -372,7 +384,7 @@ local function applyRightLegR15(char, scale)
 	hidePart(rec, upper)
 	hidePart(rec, char:FindFirstChild("RightLowerLeg"))
 	hidePart(rec, char:FindFirstChild("RightFoot"))
-	weldTo(upper, overlay)
+	addFollow(rec, upper, overlay)
 	return rec
 end
 
@@ -381,13 +393,14 @@ local function applyRightLegR6(char, scale)
 	if not host or not host:IsA("BasePart") then
 		return nil
 	end
-	local folder = newFolder("Karpi_RightLeg")
+	local folder = newFolder("Karpi_RightLeg", char)
 	local rec = newRecord("RightLeg")
 	rec.folder = folder
+	rec.host = host
 	local overlay = createR6Overlay(host, R6_RIGHT_MESH, "Karpi_RightLeg_Overlay", folder, scale)
 	rec.parts[#rec.parts + 1] = overlay
 	hidePart(rec, host)
-	weldTo(host, overlay)
+	addFollow(rec, host, overlay)
 	return rec
 end
 
@@ -414,9 +427,10 @@ local function applyLeftLegR15(char, scale)
 		return nil
 	end
 
-	local folder = newFolder("Karpi_LeftLeg")
+	local folder = newFolder("Karpi_LeftLeg", char)
 	local rec = newRecord("LeftLeg")
 	rec.folder = folder
+	rec.host = upper
 
 	local upperOverlay = createOverlay(
 		upperTemplate,
@@ -432,11 +446,17 @@ local function applyLeftLegR15(char, scale)
 	end
 	rec.parts[#rec.parts + 1] = upperOverlay
 
-	local kneeWorld = upperOverlay.CFrame * scaleCFrame(upperKnee.CFrame, s)
+	local lowerHost = char:FindFirstChild("LeftLowerLeg")
+	local lowerAnchor = (lowerHost and lowerHost:IsA("BasePart"))
+		and anchorFromRig(lowerHost, "LeftKneeRigAttachment")
+		or nil
+	if not lowerAnchor then
+		lowerAnchor = upperOverlay.CFrame * scaleCFrame(upperKnee.CFrame, s)
+	end
 	local lowerOverlay = createOverlay(
 		lowerTemplate,
 		"LeftKneeRigAttachment",
-		kneeWorld,
+		lowerAnchor,
 		"Karpi_LeftLeg_Lower",
 		folder,
 		s
@@ -447,12 +467,11 @@ local function applyLeftLegR15(char, scale)
 	end
 	rec.parts[#rec.parts + 1] = lowerOverlay
 
-	local lowerHost = char:FindFirstChild("LeftLowerLeg")
 	hidePart(rec, upper)
 	hidePart(rec, lowerHost)
 	hidePart(rec, char:FindFirstChild("LeftFoot"))
-	weldTo(upper, upperOverlay)
-	weldTo((lowerHost and lowerHost:IsA("BasePart")) and lowerHost or upper, lowerOverlay)
+	addFollow(rec, upper, upperOverlay)
+	addFollow(rec, (lowerHost and lowerHost:IsA("BasePart")) and lowerHost or upper, lowerOverlay)
 	return rec
 end
 
@@ -461,13 +480,14 @@ local function applyLeftLegR6(char, scale)
 	if not host or not host:IsA("BasePart") then
 		return nil
 	end
-	local folder = newFolder("Karpi_LeftLeg")
+	local folder = newFolder("Karpi_LeftLeg", char)
 	local rec = newRecord("LeftLeg")
 	rec.folder = folder
+	rec.host = host
 	local overlay = createR6Overlay(host, R6_LEFT_MESH, "Karpi_LeftLeg_Overlay", folder, scale)
 	rec.parts[#rec.parts + 1] = overlay
 	hidePart(rec, host)
-	weldTo(host, overlay)
+	addFollow(rec, host, overlay)
 	return rec
 end
 
@@ -503,6 +523,51 @@ end
 
 local AppliedScale = { char = nil, scale = nil }
 
+-- A record is only alive when every piece it owns is still attached to the
+-- current character: the hidden parts, the overlay folder/parts and the
+-- follow hosts. Games that rebuild or clean the rig can drop any one of those
+-- while the old record still exists; without this check the original leg
+-- stayed hidden and the Korblox mesh never came back.
+local function recordAlive(rec, char)
+	if not rec or not char then
+		return false
+	end
+	if rec.hidden[1] == nil then
+		return false
+	end
+	for _, h in ipairs(rec.hidden) do
+		local part = h.part
+		if not part or not part.Parent or not part:IsDescendantOf(char) then
+			return false
+		end
+		if part.Transparency ~= 1 then
+			return false
+		end
+	end
+	if rec.folder then
+		if rec.folder.Parent == nil or not rec.folder:IsDescendantOf(char) then
+			return false
+		end
+		if rec.parts[1] == nil then
+			return false
+		end
+		for _, p in ipairs(rec.parts) do
+			if not p or p.Parent == nil or not p:IsDescendantOf(char) then
+				return false
+			end
+		end
+		if rec.host and (rec.host.Parent == nil or not rec.host:IsDescendantOf(char)) then
+			return false
+		end
+		for _, f in ipairs(rec.follows) do
+			if not f.part or not f.host or f.part.Parent == nil or f.host.Parent == nil then
+				return false
+			end
+		end
+	end
+	return true
+end
+
 local function reconcile()
 	local char = player.Character
 	local scale = getBodyScale(char)
@@ -528,7 +593,7 @@ local function reconcile()
 	for _, key in ipairs(FEATURES) do
 		if Enabled[key] then
 			local rec = Applied[key]
-			local alive = rec ~= nil and (rec.folder == nil or rec.folder.Parent ~= nil)
+			local alive = recordAlive(rec, char)
 			local stale = scaleChanged and key ~= "Headless"
 			if not alive or stale then
 				if rec then
@@ -757,10 +822,31 @@ end
 
 track(player.CharacterAdded:Connect(function()
 	task.delay(0.15, reconcile)
+	task.delay(0.8, reconcile)
+end))
+
+track(player.CharacterAppearanceLoaded:Connect(function()
+	task.defer(reconcile)
+	task.delay(0.3, reconcile)
 end))
 
 track(player.CharacterRemoving:Connect(function()
 	clearApplied()
+end))
+
+-- Overlay parts are anchored visual clones tracked to their rig host every
+-- rendered frame. Nothing for a death joint-strip or rig rebuild to break.
+track(RunService.RenderStepped:Connect(function()
+	for _, key in ipairs(FEATURES) do
+		local rec = Applied[key]
+		if rec and rec.follows then
+			for _, f in ipairs(rec.follows) do
+				if f.part and f.host and f.part.Parent and f.host.Parent then
+					f.part.CFrame = f.host.CFrame * f.rel
+				end
+			end
+		end
+	end
 end))
 
 local lastHeartbeat = 0
@@ -781,7 +867,7 @@ track(RunService.Heartbeat:Connect(function()
 	for _, key in ipairs(FEATURES) do
 		if Enabled[key] then
 			local rec = Applied[key]
-			if rec and rec.folder and rec.folder.Parent == nil then
+			if rec and not recordAlive(rec, player.Character) then
 				removeRecord(rec)
 				Applied[key] = nil
 			end
