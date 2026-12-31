@@ -339,6 +339,19 @@ local CONFIG = {
                                  -- inside this window is allowed even in a storm,
                                  -- during a hold, and fast enough to chain.
 
+    -- catastrophic fling rescue: when replication/constraints keep overriding
+    -- the tier-1 rollback and the root is off the map or at absurd speed, snap
+    -- to the last safe anchor; if the anchor itself is unusable or refuses to
+    -- hold, kill the character so the server respawns it on the map.
+    FlingRescue = true,
+    FlingRescueHold = 0.35,       -- seconds catastrophic state must persist
+    FlingRescueMaxY = 1500,       -- above this the root is off the NDS map
+    FlingRescueMinY = -400,
+    FlingRescueMaxHoriz = 4000,   -- horizontal distance from origin
+    FlingRescueSpeed = 1200,      -- root speed that counts as catastrophic
+    FlingRescueRetry = 2.0,       -- rescue attempts within this window stack
+    FlingRescueRespawnAfter = 2,  -- failed rollbacks before forced respawn
+
     Verbose = true,
 }
 
@@ -380,6 +393,8 @@ local stats = {
     stopThreats = 0, -- scans that found at least one part to stop
     stopAlerts = 0, -- stop guard hot spells (separate from fast-part alerts)
     spearAlerts = 0, -- targeted-part watch hot spells (moving/teleporting part in range)
+    flingRescues = 0, -- catastrophic out-of-bounds states snapped back to anchor
+    flingRespawns = 0, -- character kills forced because no anchor held
 }
 
 local cached = {char = nil, hum = nil, root = nil}
@@ -398,6 +413,9 @@ local teleportGuardOff = 0 -- self-teleport escape: AntiFling.allowTeleport(sec)
 -- told apart from a fling loop that keeps throwing you
 local extStreakCount, extStreakAt = 0, 0
 local extStreakCF, extStreakVel, extStreakAng = nil, nil, nil
+-- catastrophic fling rescue state
+local flingStuckSince = 0
+local flingRescueAttempts, flingRescueAt = 0, 0
 -- (freeze-pin has no player-side state: the pin lives on the looseGhosted record)
 
 -- ============ PLAYERS-ONLY GHOST ============ --
@@ -2181,6 +2199,8 @@ local function getLocal()
         teleportHoldCF, teleportHoldUntil = nil, 0
         extStreakCount, extStreakAt = 0, 0
         extStreakCF, extStreakVel, extStreakAng = nil, nil, nil
+        flingStuckSince = 0
+        flingRescueAttempts, flingRescueAt = 0, 0
     end
     if not cached.root and char then
         cached.hum = char:FindFirstChildOfClass("Humanoid")
@@ -2412,6 +2432,12 @@ local function spearStep(myChar, myRoot)
                         local lv = part.AssemblyLinearVelocity
                         if lv:Dot(lv) >= CONFIG.SpearMinSpeed * CONFIG.SpearMinSpeed then
                             ghostLoosePart(part, now, true)
+                        else
+                            local av = part.AssemblyAngularVelocity
+                            if av.Magnitude * math.max(part.Size.Magnitude * 0.35, 0.5)
+                                >= CONFIG.SpearMinSpeed then
+                                ghostLoosePart(part, now, true)
+                            end
                         end
                     end
                 end
@@ -2442,6 +2468,12 @@ local function spearStep(myChar, myRoot)
                         local lv = part.AssemblyLinearVelocity
                         if lv:Dot(lv) >= CONFIG.SpearMinSpeed * CONFIG.SpearMinSpeed then
                             ghostLoosePart(part, now, true)
+                        else
+                            local av = part.AssemblyAngularVelocity
+                            if av.Magnitude * math.max(part.Size.Magnitude * 0.35, 0.5)
+                                >= CONFIG.SpearMinSpeed then
+                                ghostLoosePart(part, now, true)
+                            end
                         end
                     end
                 end
@@ -2570,13 +2602,22 @@ local function spearStep(myChar, myRoot)
                 dispSpeed = math.sqrt(dist2) / dt
                 if dispSpeed > speed then speed = dispSpeed end
             end
+            -- spin-in-place attack: AssemblyLinearVelocity reads ~0 while the
+            -- part is spun at tens of thousands of rad/s around the player.
+            -- Rim speed uses the same lever as the loose scan.
+            local spinSpeed = 0
+            if speed < CONFIG.FastThreatSpeed then
+                local av = part.AssemblyAngularVelocity
+                spinSpeed = av.Magnitude * math.max(part.Size.Magnitude * 0.35, 0.5)
+            end
             local movingThreat = jump or speed >= CONFIG.SpearMinSpeed
+                or spinSpeed >= CONFIG.SpearMinSpeed
             if movingThreat then
                 local g0 = os.clock()
                 ghostLoosePart(part, now, true)
                 ghostTime = ghostTime + (os.clock() - g0)
                 anyThreat = true
-                if speed >= CONFIG.FastThreatSpeed then
+                if speed >= CONFIG.FastThreatSpeed or spinSpeed >= CONFIG.FastThreatSpeed then
                     -- velocity vector, or displacement direction when a
                     -- CFrame-driven part reads zero velocity
                     local vx, vy, vz = lx, ly, lz
@@ -2588,9 +2629,11 @@ local function spearStep(myChar, myRoot)
                     -- routinely exceeds these speeds; it is still ghosted as a
                     -- moving threat, but must not keep the wide fast-attack
                     -- scans (and the old 72-stud claim) hot for the whole storm
-                    if (not stormActive or not isMapPart(part))
-                        and (vy >= CONFIG.FastThreatSpeed
-                            or (vx * vx + vz * vz) >= CONFIG.FastThreatHorizontal * CONFIG.FastThreatHorizontal) then
+                    -- -- unless it is a driven spin, which no disaster produces.
+                    if spinSpeed >= CONFIG.FastThreatSpeed
+                        or ((not stormActive or not isMapPart(part))
+                            and (vy >= CONFIG.FastThreatSpeed
+                                or (vx * vx + vz * vz) >= CONFIG.FastThreatHorizontal * CONFIG.FastThreatHorizontal)) then
                         anyFastAttack = true
                     end
                 end
@@ -2654,6 +2697,23 @@ local function clampAngular(ang, cap)
     return ang
 end
 
+local function inMapBounds(pos)
+    return pos.Y <= CONFIG.FlingRescueMaxY and pos.Y >= CONFIG.FlingRescueMinY
+        and Vector3.new(pos.X, 0, pos.Z).Magnitude <= CONFIG.FlingRescueMaxHoriz
+end
+
+-- Only sane frames become the rollback anchor. A one-shot teleport guard
+-- allowance (or an already-running fling) must not overwrite lastSafe with a
+-- position the rescue then thinks is fine just because it was recent.
+local function recordSafe(root, vel, ang)
+    local p = root.Position
+    if CONFIG.FlingRescue then
+        if not inMapBounds(p) then return end
+        if vel and vel.Magnitude > CONFIG.FlingRescueSpeed then return end
+    end
+    lastSafe = {cframe = root.CFrame, vel = vel, ang = ang}
+end
+
 local function onHeartbeat()
     perfFrames = perfFrames + 1
     if not Runtime.alive or not CONFIG.Enabled then return end
@@ -2693,6 +2753,7 @@ local function onHeartbeat()
         lastSafe = nil
         prevVel = nil
         armedUntil = 0
+        flingStuckSince = 0
         return
     end
     -- seated handling lives below the scan/jump guard now, so ghosting,
@@ -2888,6 +2949,73 @@ local function onHeartbeat()
             -- span gaps from our own rollbacks zeroing velocity between
             -- movement-script injections; only a real quiet spell resets
             extremeSince = 0
+        end
+    end
+
+    -- Catastrophic fling rescue: runs regardless of flashback/selfmove/armed.
+    -- Tier-1 rollback handles an impulse the client still owns; this is for
+    -- the case where the fling keeps overriding our writes and the root leaves
+    -- the map. After FlingRescueHold seconds, snap to the last safe anchor; if
+    -- there is no usable anchor or repeated snaps do not take, kill the
+    -- character so the server respawns it back on the map.
+    if CONFIG.FlingRescue then
+        local nowR = os.clock()
+        local catastrophic = (not inMapBounds(root.Position))
+            or vel.Magnitude > CONFIG.FlingRescueSpeed
+        if catastrophic then
+            if flingStuckSince == 0 then flingStuckSince = nowR end
+            if (nowR - flingStuckSince) >= CONFIG.FlingRescueHold then
+                -- Only the recorded position matters: its velocity is clamped
+                -- below before it is written back, and an attack that was
+                -- already moving us can leave lastSafe.vel over the rescue cap.
+                local anchorOK = lastSafe and lastSafe.cframe
+                    and inMapBounds(lastSafe.cframe.Position)
+                if anchorOK then
+                    local safeVel = clampVelocity(lastSafe.vel or Vector3.zero,
+                        CONFIG.MaxHorizontalSpeed, CONFIG.MaxUpSpeed, CONFIG.MaxDownSpeed)
+                    root.AssemblyLinearVelocity = safeVel
+                    root.AssemblyAngularVelocity = Vector3.zero
+                    root.CFrame = lastSafe.cframe
+                    prevVel = safeVel
+                    prevJumpPos, prevJumpAt = root.Position, nowR
+                    flingStuckSince = 0
+                    stats.blocks = stats.blocks + 1
+                    stats.flingRescues = stats.flingRescues + 1
+                    stats.lastBlockKind = "fling-rescue"
+                    stats.lastBlockVel = vel
+                    if (nowR - flingRescueAt) <= CONFIG.FlingRescueRetry then
+                        flingRescueAttempts = flingRescueAttempts + 1
+                    else
+                        flingRescueAttempts = 1
+                    end
+                    flingRescueAt = nowR
+                    if CONFIG.Verbose and (nowR - stats.lastWarnAt) > 1 then
+                        stats.lastWarnAt = nowR
+                        warn(string.format("[AntiFling] fling rescue -> last safe anchor (vel=%.0f)",
+                            vel.Magnitude))
+                    end
+                    if flingRescueAttempts > CONFIG.FlingRescueRespawnAfter then
+                        flingRescueAttempts, flingRescueAt = 0, 0
+                        stats.flingRespawns = stats.flingRespawns + 1
+                        stats.lastBlockKind = "fling-respawn"
+                        warn("[AntiFling] fling rescue rollback did not hold - forcing respawn")
+                        pcall(function() hum.Health = 0 end)
+                    end
+                else
+                    flingStuckSince = 0
+                    flingRescueAttempts, flingRescueAt = 0, 0
+                    stats.flingRespawns = stats.flingRespawns + 1
+                    stats.lastBlockKind = "fling-respawn"
+                    warn("[AntiFling] fling rescue - no safe anchor, forcing respawn")
+                    pcall(function() hum.Health = 0 end)
+                end
+                return
+            end
+        else
+            flingStuckSince = 0
+            if (nowR - flingRescueAt) > CONFIG.FlingRescueRetry then
+                flingRescueAttempts = 0
+            end
         end
     end
 
@@ -3088,7 +3216,7 @@ local function onHeartbeat()
             prevJumpPos, prevJumpAt = root.Position, os.clock()
             return
         end
-        lastSafe = {cframe = root.CFrame, vel = vel, ang = ang}
+        recordSafe(root, vel, ang)
         prevVel = vel
         return
     end
@@ -3152,7 +3280,7 @@ local function onHeartbeat()
             local clampedAng = clampAngular(ang, CONFIG.ArmedAngularSpeed)
             root.AssemblyLinearVelocity = clampedVel
             root.AssemblyAngularVelocity = clampedAng
-            lastSafe = {cframe = root.CFrame, vel = clampedVel, ang = clampedAng}
+            recordSafe(root, clampedVel, clampedAng)
             prevVel = clampedVel
             return
         end
@@ -3160,7 +3288,7 @@ local function onHeartbeat()
 
     -- normal frame: becomes the safe anchor (also resyncs after a legit
     -- game/own-script teleport, since a pure CFrame move has no spike)
-    lastSafe = {cframe = root.CFrame, vel = vel, ang = ang}
+    recordSafe(root, vel, ang)
     prevVel = vel
 end
 
@@ -3225,7 +3353,7 @@ local API = {
     end,
     stats = function()
         return string.format(
-            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s tpSeen=%d shieldHidden=%d storm=%s stormParts=%d fast=%s fastParts=%d fastAlerts=%d stops=%d stopThreats=%d stopAlerts=%d spear=%s spearParts=%d spearAlerts=%d",
+            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s tpSeen=%d shieldHidden=%d storm=%s stormParts=%d fast=%s fastParts=%d fastAlerts=%d stops=%d stopThreats=%d stopAlerts=%d spear=%s spearParts=%d spearAlerts=%d flingRescues=%d flingRespawns=%d",
             tostring(CONFIG.Enabled), stats.blocks, stats.lastBlockKind,
             tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil),
             tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount(),
@@ -3234,7 +3362,8 @@ local API = {
             tostring(stormActive), stormUnanchored,
             tostring(os.clock() < fastAlertUntil), looseFastParts, stats.fastAlerts,
             stats.stops, stats.stopThreats, stats.stopAlerts,
-            tostring(os.clock() < spearAlertUntil), spearWatchedNum, stats.spearAlerts)
+            tostring(os.clock() < spearAlertUntil), spearWatchedNum, stats.spearAlerts,
+            stats.flingRescues, stats.flingRespawns)
     end,
     -- internal state, for catching a live fling that went through. The stats
     -- string only says what happened; this says which window was standing open
@@ -3363,6 +3492,8 @@ trackConn(player.CharacterAdded:Connect(function()
     lastSafe = nil
     prevVel = nil
     armedUntil = 0
+    flingStuckSince = 0
+    flingRescueAttempts, flingRescueAt = 0, 0
 end))
 
 -- live-reload (Real MCP) teardown, when running under it
