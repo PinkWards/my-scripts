@@ -168,28 +168,29 @@ local CONFIG = {
     -- budget per scan. Oversize assemblies pin the threatening part alone (an
     -- anchor fixes the whole local assembly); spent budget falls back to ghost.
     PreFreezeEnabled = true,
-    PreFreezeNearRadius = 20,     -- any unanchored part whose SURFACE is this close is frozen now
+    PreFreezeNearRadius = 20,     -- near-contact distance kept for the fast-path threat check
     PreFreezeRadius = 56,         -- max center distance for collision-course prediction
     PreFreezeHorizon = 1.6,       -- seconds ahead for closest-approach prediction
     PreFreezeMargin = 8,          -- predicted closest surface distance that counts as a hit (studs)
-    PreFreezeMinSpeed = 0.5,      -- part speed (studs/s) below which incoming prediction ignores it (near still pins)
+    PreFreezeMinSpeed = 0.5,      -- part speed (studs/s) below which incoming prediction ignores it
+    PreFreezePinMinSpeed = 40,    -- part speed required before PreFreeze may anchor anything
     PreFreezeMinSize = 1.5,       -- part size diagonal under which nothing is pre-frozen (rain/dust)
     PreFreezeMaxHold = 3.0,       -- HARD max seconds any pre-emptive pin stays anchored (never extended)
     PreFreezeCooldown = 0.15,     -- seconds after release before the same part can be pinned again
     PreFreezeMaxParts = 320,      -- registry cap on parts held by pre-emptive pins
     PreFreezePinsPerScan = 16,    -- pin attempts per scan (assembly walk is the expensive half)
     PreFreezePinsPerStep = 8,     -- pin attempts per frame for just-spawned parts
-    PreFreezeScanInterval = 0.06, -- seconds between bounded scans (~17 Hz)
-    PreFreezeMaxQueryParts = 160, -- OverlapParams.MaxParts ceiling on the wide scan query
-    PreFreezeNearQueryParts = 128, -- OverlapParams.MaxParts ceiling on the close scan query
+    PreFreezeScanInterval = 0.1,  -- seconds between bounded scans (10 Hz)
+    PreFreezeMaxQueryParts = 128, -- OverlapParams.MaxParts ceiling on the wide scan query
+    PreFreezeNearQueryParts = 96, -- OverlapParams.MaxParts ceiling on the close scan query
     PreFreezeQueryHeight = 44,    -- half-height of the scan box around your root
     PreFreezeMaxAssemblyParts = 24, -- larger assemblies pin the threatening part only (still bounds the walk)
     PreFreezeMaxAssemblySpan = 80,  -- assembly bounding span over which only the threatening part is pinned
-    PreFreezeHotLimit = 512,      -- max parts re-asserted non-collide every frame (hot watch)
+    PreFreezeHotLimit = 320,      -- max parts re-asserted non-collide every frame (hot watch)
     PreFreezeHotHold = 1.2,       -- seconds a threat stays in the every-frame hot watch
-    PreFreezeShieldRadius = 28,   -- every-frame near query half-width (UNANCHORED parts only)
-    PreFreezeShieldHeight = 24,   -- every-frame near query half-height
-    PreFreezeShieldMaxParts = 192, -- OverlapParams.MaxParts cap for that query
+    PreFreezeShieldRadius = 22,   -- every-frame near query half-width (UNANCHORED parts only)
+    PreFreezeShieldHeight = 20,   -- every-frame near query half-height
+    PreFreezeShieldMaxParts = 96, -- OverlapParams.MaxParts cap for that query
     PreFreezeShieldFastSpeed = 18, -- map part speed that forfeits its solid shield slot
     PreFreezeFastGhostSpeed = 110, -- any unanchored part this fast inside PreFreezeRadius is ghosted on sight
 
@@ -1424,6 +1425,22 @@ function PreFreeze.tryPin(part, now, charSet)
     if PreFreeze.frozen[part] or frozenParts[part] then return false end
     if PreFreeze.frozenNum >= CONFIG.PreFreezeMaxParts then return false end
     if part.Size.Magnitude < CONFIG.PreFreezeMinSize then return false end
+    -- Map geometry is ghost-only here: anchoring map parts (and keeping them
+    -- non-collide) turned real map props into noclip walls/floor pieces.
+    if isMapPart(part) then return false end
+    -- Only a genuinely moving attack part earns an anchor. Resting props near
+    -- the player are never pinned.
+    local pinSpeed = part.AssemblyLinearVelocity.Magnitude
+    local pv = PreFreeze.prev[part]
+    if pv then
+        local dt = now - pv.at
+        if dt > 0.0005 and dt < 0.5 then
+            local ddx, ddy, ddz = part.Position.X - pv.x, part.Position.Y - pv.y, part.Position.Z - pv.z
+            local disp = math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz) / dt
+            if disp > pinSpeed then pinSpeed = disp end
+        end
+    end
+    if pinSpeed < CONFIG.PreFreezePinMinSpeed then return false end
     local skipUntil = PreFreeze.skip[part]
     if skipUntil and now < skipUntil then return false end
     local coolUntil = PreFreeze.cooldownUntil[part]
@@ -2879,9 +2896,10 @@ function PreFreeze.wouldHit(part, px, py, pz, vx, vy, vz, rootPos)
     local rx, ry, rz = rootPos.X - px, rootPos.Y - py, rootPos.Z - pz
     local halfDiag = part.Size.Magnitude * 0.5
     local dist2 = rx * rx + ry * ry + rz * rz
-    local surface = math.sqrt(dist2) - halfDiag
+    -- Static nearby props are never threats. Only motion makes a part a
+    -- pre-freeze target; the old unconditional near-radius pass pinned and
+    -- ghosted resting furniture/floor pieces, which turned them into noclip.
     if isStandingSupport(part, rootPos) then return false, 0 end
-    if surface <= CONFIG.PreFreezeNearRadius then return true, 0 end
     local reach = CONFIG.PreFreezeRadius + halfDiag
     if dist2 > reach * reach then return false, 0 end
     local v2 = vx * vx + vy * vy + vz * vz
@@ -2933,9 +2951,6 @@ function PreFreeze.threat(part, rootPos, charSet, now)
         PreFreeze.prev[part] = {x = px, y = py, z = pz, at = now}
     end
 
-    local hit, prio = PreFreeze.wouldHit(part, px, py, pz, 0, 0, 0, rootPos)
-    if hit then return prio end
-
     local lv = part.AssemblyLinearVelocity
     local vx, vy, vz = lv.X, lv.Y, lv.Z
     if hasDisp then
@@ -2945,7 +2960,7 @@ function PreFreeze.threat(part, rootPos, charSet, now)
             vx, vy, vz = dvx, dvy, dvz
         end
     end
-    hit, prio = PreFreeze.wouldHit(part, px, py, pz, vx, vy, vz, rootPos)
+    local hit, prio = PreFreeze.wouldHit(part, px, py, pz, vx, vy, vz, rootPos)
     if hit then return prio end
     -- Fast tangential movers (a ring orbiting us, a part swinging past) never
     -- close on the root line, so collision-course prediction alone misses
@@ -3031,7 +3046,7 @@ function PreFreeze.scan(myRoot, now, charSet)
             -- wide-box query is the expensive one (~1-3 ms): 12.5 Hz is plenty
             -- for collision-course prediction while the every-frame near shield
             -- covers the last 24 studs at 60 Hz and new parts are queued on spawn
-            PreFreeze.wideAt = now + (flooded and 0.35 or 0.16)
+            PreFreeze.wideAt = now + (flooded and 0.5 or 0.25)
             for i = 1, #wideFresh do
                 local part = wideFresh[i]
                 if not seen[part] then
