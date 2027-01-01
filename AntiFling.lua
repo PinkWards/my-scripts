@@ -763,18 +763,22 @@ local function applySimRadius(radius)
         end
         simClaimed = true
     end
-    -- reasserted every 0.5 s: the effective radius decays/clamps on its own
-    -- (the tornado script does the same), a one-time set fades
-    pcall(function() return sethiddenproperty(player, "SimulationRadius", radius) end)
+    -- ALWAYS shed, never claim: raising SimulationRadius above the storm value
+    -- made our client simulate/own every loose part near us (lag) and let our
+    -- local ghost/no-collide writes drive their replicated motion, which is
+    -- what made disaster parts look magnetised to the player.
+    local want = CONFIG.StormSimRadius
+    if radius and radius < want then want = radius end
+    pcall(function() return sethiddenproperty(player, "SimulationRadius", want) end)
 end
 
 local function applySimClaim(root, radius)
     if type(sethiddenproperty) ~= "function" then return end
-    applySimRadius(radius or CONFIG.SimClaimRadius)
-    local okFocus, cur = pcall(function() return player.ReplicationFocus end)
-    if not okFocus or cur ~= root then
-        pcall(function() player.ReplicationFocus = root end)
-    end
+    applySimRadius(radius or CONFIG.StormSimRadius)
+    -- never point ReplicationFocus at our root; default streaming focus only
+    pcall(function()
+        if player.ReplicationFocus ~= nil then player.ReplicationFocus = nil end
+    end)
 end
 
 local function releaseSimClaim()
@@ -927,12 +931,12 @@ end
 -- Single authority on "is this a genuine freshly-spawned hazard". A stale tag
 -- on map geometry is dropped on sight, so no later path can pin/push it.
 local function isHazardPart(part)
-    if stopHazard[part] ~= true then return false end
-    if isMapPart(part) then
-        stopHazard[part] = nil
-        return false
-    end
-    return true
+    -- Game disaster parts (meteors, lightning bolts, lava/acid debris) spawn
+    -- unanchored outside the map containers and are indistinguishable from
+    -- spawned fling hazards here. Pinning/pushing those anchored them in the
+    -- air around the player (the "magnet" effect), so hazard pinning is off:
+    -- local ghosting in the near box + spear watch is the guard.
+    return false
 end
 
 local function enterStorm(now)
