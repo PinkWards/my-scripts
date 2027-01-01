@@ -424,7 +424,18 @@ end
 local Runtime = {
     alive = true,
     connections = {},
+    -- Canonical record of every world part this guard has made non-collide.
+    -- Subsystem tables move parts between them (loose -> pre-freeze -> ...);
+    -- this ledger does not move, so an anchored transition can always be
+    -- restored even if a subsystem record was dropped on the way.
+    ghostLedger = setmetatable({}, {__mode = "k"}),
+    lastLedgerSweep = 0,
 }
+do
+    local shared = rawget(G, "__AntiFlingGhostLedger")
+    if type(shared) == "table" then Runtime.ghostLedger = shared end
+    G.__AntiFlingGhostLedger = Runtime.ghostLedger
+end
 
 local function trackConn(conn)
     if conn then table.insert(Runtime.connections, conn) end
@@ -499,6 +510,60 @@ local function writeCollide(part, collide, touch)
     part.CanTouch = touch
 end
 
+-- True when the part cannot move on its own: anchored itself, or welded into
+-- an assembly whose root is anchored. Map Structure pieces are unanchored
+-- children welded to the anchored Grass slab, so part.Anchored reads false
+-- while the object is immovable map geometry. Ghosting those is walking
+-- through anchored houses.
+function Runtime.isFixedPart(part)
+    if part.Anchored then return true end
+    local root = part.AssemblyRootPart
+    return root ~= nil and root.Anchored
+end
+
+-- Record the pre-ghost collision flags once, before the first writeNoCollide.
+-- Must stay world-only: player rig ghosting is handled by its own tables and
+-- has ~1000 entries on a full server.
+function Runtime.noteWorldGhost(part)
+    local led = Runtime.ghostLedger
+    if led[part] == nil then
+        led[part] = {collide = part.CanCollide == true, touch = part.CanTouch ~= false}
+    end
+end
+
+-- Fast anchored restore from the ledger: a part the server anchored after we
+-- ghosted it gets its original collision back within 50 ms, independent of
+-- which subsystem table still holds (or has dropped) its record.
+function Runtime.restoreAnchoredGhosts(now)
+    if (now - Runtime.lastLedgerSweep) < 0.05 then return end
+    Runtime.lastLedgerSweep = now
+    local led = Runtime.ghostLedger
+    for part, orig in pairs(led) do
+        if not part.Parent then
+            led[part] = nil
+        elseif Runtime.isFixedPart(part) then
+            led[part] = nil
+            local c, t = orig.collide, orig.touch
+            if part.CanCollide ~= c or part.CanTouch ~= t then
+                pcall(writeCollide, part, c, t)
+            end
+        elseif part.CanCollide == orig.collide and part.CanTouch == orig.touch then
+            -- restored elsewhere; nothing left to watch
+            led[part] = nil
+        end
+    end
+end
+
+function Runtime.restoreLedgerGhosts()
+    local led = Runtime.ghostLedger
+    for part, orig in pairs(led) do
+        led[part] = nil
+        if part.Parent then
+            pcall(writeCollide, part, orig.collide, orig.touch)
+        end
+    end
+end
+
 -- Anchored geometry the game owns is NEVER rewritten. Native anchored
 -- non-collide props (clouds, water dome, billboards, spawn markers, decorative
 -- rocks) are authored that way; forcing them solid built invisible walls.
@@ -525,13 +590,13 @@ local function restoreGhostedPart(part)
     if not rec then return end
     ghosted[part] = nil
     if part.Parent then
-        releaseGhostedCollide(part, rec, part.Anchored)
+        releaseGhostedCollide(part, rec, Runtime.isFixedPart(part))
     end
 end
 
 local function ghostPart(part)
     if not part:IsA("BasePart") then return end
-    if part.Anchored then return end
+    if Runtime.isFixedPart(part) then return end
     if player.Character and part:IsDescendantOf(player.Character) then return end
     if ghosted[part] then return end -- trust the table: re-reading props per sweep was a measurable cost for zero gain
     ghosted[part] = {collide = part.CanCollide, touch = part.CanTouch}
@@ -545,7 +610,7 @@ local function restoreGhosted()
         local rec = ghosted[part]
         ghosted[part] = nil
         if part.Parent then
-            releaseGhostedCollide(part, rec, part.Anchored)
+            releaseGhostedCollide(part, rec, Runtime.isFixedPart(part))
         end
     end
 end
@@ -1079,7 +1144,7 @@ local function restoreLooseGhosted()
         local rec = looseGhosted[part]
         looseGhosted[part] = nil
         if rec and part.Parent then
-            releaseGhostedCollide(part, rec, part.Anchored)
+            releaseGhostedCollide(part, rec, Runtime.isFixedPart(part))
         end
     end
     -- unfreeze everything the pin registry is holding
@@ -1107,7 +1172,7 @@ local function restoreLooseGhosted()
         local rec = PreFreeze.frozen[part]
         PreFreeze.frozen[part] = nil
         if rec and part.Parent then
-            if part.Anchored or isMapPart(part) then
+            if Runtime.isFixedPart(part) or isMapPart(part) then
                 pcall(writeCollide, part, true, true)
             elseif rec.collide ~= nil then
                 pcall(writeCollide, part, rec.collide, rec.touch)
@@ -1115,6 +1180,7 @@ local function restoreLooseGhosted()
         end
     end
     PreFreeze.restoreGhosts()
+    Runtime.restoreLedgerGhosts()
     frozenCountNum = 0
     PreFreeze.frozenNum = 0
     stopPinnedNum = 0
@@ -1323,7 +1389,7 @@ end
 local function tryPinPart(part, now, charSet, force)
     if not isHazardPart(part) then return false end
     if isMapPart(part) then return false end
-    if not CONFIG.FreezeEnabled or not part.Parent or part.Anchored then return false end
+    if not CONFIG.FreezeEnabled or not part.Parent or Runtime.isFixedPart(part) then return false end
     if frozenParts[part] or ghosted[part] then return false end
     if frozenCountNum >= CONFIG.FreezeMaxParts then return false end
     -- FreezeMinSize skips rain and sparks for the passive ambient freeze scan;
@@ -1478,7 +1544,7 @@ local stopCandidateBatch = {}
 local stopCandidatePrev = {}
 local function queueNewStopPart(inst)
     if not CONFIG.Enabled or not CONFIG.StopIncomingGuard then return end
-    if not inst:IsA("BasePart") or inst.Anchored then return end
+    if not inst:IsA("BasePart") or Runtime.isFixedPart(inst) then return end
     if inst.Size.Magnitude > CONFIG.StopMaxHazardSize then return end
     if isMapPart(inst) then return end
     if underHumanoid(inst) then return end
@@ -1495,7 +1561,7 @@ local function promoteStopCandidates()
     stopCandidatePrev = stopCandidateBatch
     stopCandidateBatch = {}
     for _, part in ipairs(ready) do
-        if part.Parent and not part.Anchored
+        if part.Parent and not Runtime.isFixedPart(part)
             and part.Size.Magnitude <= CONFIG.StopMaxHazardSize
             and not isMapPart(part)
             and not underHumanoid(part) then
@@ -1692,7 +1758,7 @@ end
 -- into the character is itself a fling.
 function PreFreeze.tryPin(part, now, charSet)
     if not CONFIG.Enabled or not CONFIG.PreFreezeEnabled then return false end
-    if not part.Parent or part.Anchored then return false end
+    if not part.Parent or Runtime.isFixedPart(part) then return false end
     if PreFreeze.frozen[part] or frozenParts[part] then return false end
     if PreFreeze.frozenNum >= CONFIG.PreFreezeMaxParts then return false end
     if part.Size.Magnitude < CONFIG.PreFreezeMinSize then return false end
@@ -1741,7 +1807,7 @@ function PreFreeze.tryPin(part, now, charSet)
             if cp ~= part then
                 -- already fixed to anchored world geometry or another pin:
                 -- the assembly cannot be driven by physics, only ghosting helps
-                if cp.Anchored or PreFreeze.frozen[cp] or frozenParts[cp] then
+                if Runtime.isFixedPart(cp) or PreFreeze.frozen[cp] or frozenParts[cp] then
                     blocked = true
                 end
             end
@@ -1766,7 +1832,7 @@ function PreFreeze.tryPin(part, now, charSet)
             toPin = {part}
         else
             for _, cp in ipairs(connected) do
-                if cp ~= part and cp.Parent and not cp.Anchored
+                if cp ~= part and cp.Parent and not Runtime.isFixedPart(cp)
                     and not PreFreeze.frozen[cp] and not frozenParts[cp]
                     and not isCharDescendant(cp, charSet) and not underHumanoid(cp) then
                     table.insert(toPin, cp)
@@ -1777,13 +1843,14 @@ function PreFreeze.tryPin(part, now, charSet)
 
     local pinned = 0
     for _, cp in ipairs(toPin) do
-        if cp.Parent and not cp.Anchored and not PreFreeze.frozen[cp] and not frozenParts[cp]
+        if cp.Parent and not Runtime.isFixedPart(cp) and not PreFreeze.frozen[cp] and not frozenParts[cp]
             and not isCharDescendant(cp, charSet) and not underHumanoid(cp) then
             if PreFreeze.frozenNum < CONFIG.PreFreezeMaxParts then
                 local origCF = cp.CFrame
                 local lrec = looseGhosted[cp]
                 local origCollide = lrec and lrec.collide or cp.CanCollide
                 local origTouch = lrec and lrec.touch or cp.CanTouch
+                Runtime.noteWorldGhost(cp)
                 if lrec then
                     looseGhostedNum = math.max(0, looseGhostedNum - 1)
                     looseGhosted[cp] = nil
@@ -1843,7 +1910,7 @@ function PreFreeze.hold(myRoot, hardRelease)
             table.insert(expired, part)
         elseif not enabled or now >= rec.expires then
             table.insert(expired, part)
-        elseif part.Anchored or isMapPart(part) then
+        elseif Runtime.isFixedPart(part) or isMapPart(part) then
             -- anchored by the server (map geometry) or moved into map/world
             -- geometry: never hold or unanchor it; release and keep it solid
             table.insert(expired, part)
@@ -1865,7 +1932,7 @@ function PreFreeze.hold(myRoot, hardRelease)
         if rec then
             PreFreeze.cooldownUntil[part] = now + CONFIG.PreFreezeCooldown
             if part.Parent then
-                if part.Anchored or isMapPart(part) then
+                if Runtime.isFixedPart(part) or isMapPart(part) then
                     -- server anchored it: it is solid world geometry now
                     pcall(writeCollide, part, true, true)
                 elseif hardRelease or rec.collide == nil then
@@ -1907,7 +1974,7 @@ function PreFreeze.releaseAll()
     for part, rec in pairs(PreFreeze.frozen) do
         PreFreeze.frozen[part] = nil
         if rec and part.Parent then
-            if part.Anchored or isMapPart(part) then
+            if Runtime.isFixedPart(part) or isMapPart(part) then
                 pcall(writeCollide, part, true, true)
             elseif rec.collide ~= nil then
                 pcall(writeCollide, part, rec.collide, rec.touch)
@@ -1927,7 +1994,7 @@ local function unGhostStoppedPart(part)
     looseGhostedNum = math.max(0, looseGhostedNum - 1)
     looseGhosted[part] = nil
     if part.Parent then
-        releaseGhostedCollide(part, rec, part.Anchored)
+        releaseGhostedCollide(part, rec, Runtime.isFixedPart(part))
     end
 end
 
@@ -2022,7 +2089,7 @@ local function sweepWatchedMovers(now, myChar, myRoot, myPos, charSet)
     for part in pairs(Runtime.moverParts) do
         if not part.Parent then
             Runtime.moverParts[part] = nil
-        elseif not part.Anchored and checked < 384 then
+        elseif not Runtime.isFixedPart(part) and checked < 384 then
             checked = checked + 1
             if not isCharDescendant(part, charSet) and not underHumanoid(part) then
                 local pp = part.Position
@@ -2121,7 +2188,7 @@ local function scanStopIncoming(myChar, myRoot)
         local part = parts[((startIdx - 1 + k) % count) + 1]
         if part.Parent then
             local pinned = frozenParts[part]
-            if part.Anchored then
+            if Runtime.isFixedPart(part) then
                 -- anchored geometry dominates the box walk in a built-up map:
                 -- no ancestor/character walk for those parts at all. Native
                 -- anchored geometry is left exactly as the game authored it;
@@ -2302,7 +2369,7 @@ end
 local function ghostLoosePart(part, now, bodyChecked, measuredSpeed)
     -- anchored geometry is a wall/floor by definition, never fling debris and
     -- NEVER ghosted (that turned real map geometry into local noclip)
-    if part.Anchored then return end
+    if Runtime.isFixedPart(part) then return end
     -- never ghost ANY part of our own rig (CollisionPart is the only collider
     -- in this game; disabling it drops us through the spawn platform)
     if player.Character and part:IsDescendantOf(player.Character) then return end
@@ -2325,6 +2392,7 @@ local function ghostLoosePart(part, now, bodyChecked, measuredSpeed)
     end
     rec.lastSeen = now
     if part.CanCollide or part.CanTouch then
+        Runtime.noteWorldGhost(part)
         pcall(writeNoCollide, part)
     end
 end
@@ -2339,9 +2407,9 @@ local function scanLooseParts(myChar, myRoot)
     for part, rec in pairs(looseGhosted) do
         if not part.Parent then
             table.insert(expired, part)
-        elseif part.Anchored then
-            -- anchored parts cannot be flung; never keep them ghosted (that
-            -- was the noclip-through-an-anchored-thing bug)
+        elseif Runtime.isFixedPart(part) then
+            -- anchored or fixed-to-anchored parts cannot be flung; never keep
+            -- them ghosted (that was the noclip-through-anchored-thing bug)
             table.insert(expired, part)
         elseif (now - rec.lastSeen) > CONFIG.LooseGhostExpire then
             -- once out of the near watch, slow parts go back to solid world.
@@ -2378,7 +2446,7 @@ local function scanLooseParts(myChar, myRoot)
         if rec then looseGhostedNum = math.max(0, looseGhostedNum - 1) end
         looseGhosted[part] = nil
         if rec and part.Parent then
-            releaseGhostedCollide(part, rec, part.Anchored)
+            releaseGhostedCollide(part, rec, Runtime.isFixedPart(part))
         end
     end
 
@@ -2459,7 +2527,7 @@ local function scanLooseParts(myChar, myRoot)
         -- 300 unanchored parts and must never read as a storm. A fresh
         -- respawn can sit outside the 0.5 s query filter, so check the
         -- Humanoid ancestor directly instead of trusting charSet alone.
-        if p.Parent and not p.Anchored and not ghosted[p] and not underHumanoid(p) then
+        if p.Parent and not Runtime.isFixedPart(p) and not ghosted[p] and not underHumanoid(p) then
             unanchoredInBox = unanchoredInBox + 1
             -- collapsing map geometry is not an attack: a disaster throwing
             -- tower floors at 1500 studs/s must not re-arm the fast guard and
@@ -2519,7 +2587,7 @@ local function scanLooseParts(myChar, myRoot)
         -- of the box is static geometry (16.7 ms of CPU at 20-33 Hz measured).
         -- Native anchored geometry is untouched; only our own ghost record is
         -- restored if the server anchored the part while we held it ghosted.
-        if part.Parent and part.Anchored then
+        if part.Parent and Runtime.isFixedPart(part) then
             if looseGhosted[part] then unGhostStoppedPart(part) end
         elseif part.Parent and not ghosted[part] and not underHumanoid(part) then
             -- Storm fast path: in a quiet storm EVERY unanchored part in the
@@ -2668,7 +2736,7 @@ local function scanLooseParts(myChar, myRoot)
             -- which is how targeted parts landed.
             local stoppedAt = stopRecent[part]
             local recentlyStopped = stoppedAt and (now - stoppedAt) < 0.5
-                and (part.Anchored or frozenParts[part] ~= nil)
+                and (Runtime.isFixedPart(part) or frozenParts[part] ~= nil)
             local shouldGhost = (not recentlyStopped) and (speed > CONFIG.LooseGhostSpeed
                 or (speed > closeSpeed
                     and surfaceDist < closeDist))
@@ -2681,7 +2749,7 @@ local function scanLooseParts(myChar, myRoot)
             -- anchored; isHazardPart clears any stale tag on map containers.
             -- Storm still pins genuine hazards (bounded per scan, hard expiry).
             if CONFIG.FreezeEnabled and isHazardPart(part)
-                and not part.Anchored and not frozenParts[part] then
+                and not Runtime.isFixedPart(part) and not frozenParts[part] then
                 local coolUntil = stopCooldown[part]
                 local cooling = coolUntil and now < coolUntil and now >= fastAlertUntil
                 if not cooling then
@@ -2900,7 +2968,7 @@ local function freezeScan(myChar, myRoot)
 
     for _, part in ipairs(parts) do
         if pinnedNow >= CONFIG.FreezePinsPerScan then break end
-        if part.Parent and not part.Anchored and not frozenParts[part] and not ghosted[part]
+        if part.Parent and not Runtime.isFixedPart(part) and not frozenParts[part] and not ghosted[part]
             and frozenCount < CONFIG.FreezeMaxParts and isHazardPart(part)
             and not (stopCooldown[part] and now < stopCooldown[part] and now >= fastAlertUntil)
             and not isCharDescendant(part, charSet) then
@@ -3089,7 +3157,7 @@ local speckCoreFilterVersion = -1
 local function queueSpearCandidate(inst)
     if not CONFIG.SpearGuard and not CONFIG.GhostAllUnanchored then return end
     if not CONFIG.Enabled then return end
-    if not inst:IsA("BasePart") or inst.Anchored then return end
+    if not inst:IsA("BasePart") or Runtime.isFixedPart(inst) then return end
     if underHumanoid(inst) then return end
     if #spearNewQueue < 128 then
         spearNewQueue[#spearNewQueue + 1] = inst
@@ -3139,7 +3207,7 @@ function PreFreeze.shield(myRoot, now)
         frozenCount = frozenCount + 1
         if frozenCount > 400 then break end
         if part.Parent then
-            if part.Anchored or isMapPart(part) then
+            if Runtime.isFixedPart(part) or isMapPart(part) then
                 -- anchored by the server: drop our hold at once and leave it
                 -- anchored solid (never force no-collide on anchored geometry)
                 if releasedMap == nil then releasedMap = {} end
@@ -3177,7 +3245,7 @@ function PreFreeze.shield(myRoot, now)
                 if stale == nil then stale = {} end
                 stale[#stale + 1] = part
             elseif fz then
-                if part.Anchored or isMapPart(part) then
+                if Runtime.isFixedPart(part) or isMapPart(part) then
                     PreFreeze.frozen[part] = nil
                     PreFreeze.frozenNum = math.max(0, PreFreeze.frozenNum - 1)
                     PreFreeze.cooldownUntil[part] = now + CONFIG.PreFreezeCooldown
@@ -3186,7 +3254,7 @@ function PreFreeze.shield(myRoot, now)
                     pcall(Runtime.holdPreFreezePart, part, fz.cf)
                     if part.CanCollide or part.CanTouch then pcall(writeNoCollide, part) end
                 end
-            elseif part.Anchored then
+            elseif Runtime.isFixedPart(part) then
                 -- server anchored a part we held ghosted: undo our own write
                 -- only, never touch native anchored geometry
                 unGhostStoppedPart(part)
@@ -3258,7 +3326,7 @@ function PreFreeze.threatLess(a, b) return a[2] < b[2] end
 -- velocity (or displacement since the last scan for CFrame-driven parts)
 -- only after the cheap near check fails.
 function PreFreeze.threat(part, rootPos, charSet, now)
-    if not part.Parent or part.Anchored then return nil end
+    if not part.Parent or Runtime.isFixedPart(part) then return nil end
     if PreFreeze.frozen[part] or frozenParts[part] then return nil end
     -- character rigs are NEVER ghosted, frozen or measured by this guard.
     -- Cheap cached Humanoid ancestor test; never trust query filters alone.
@@ -3366,13 +3434,13 @@ function PreFreeze.scan(myRoot, now, charSet)
         local sliced = false
         for k = 0, count - 1 do
             local part = nearFresh[((startIdx - 1 + k) % count) + 1]
-            if part.Parent and part.Anchored then
+            if part.Parent and Runtime.isFixedPart(part) then
                 -- release only a ghost of ours; native anchored geometry is
                 -- left exactly as the game authored it
                 if looseGhosted[part] then unGhostStoppedPart(part) end
             elseif not seen[part] then
                 seen[part] = true
-                if part.Parent and not part.Anchored then
+                if part.Parent and not Runtime.isFixedPart(part) then
                     -- quiet storm: only genuinely fast parts earn the
                     -- collision-course math; slow debris of ANY ancestry
                     -- (map or spawned clutter) is skipped. The near watch
@@ -3435,11 +3503,11 @@ function PreFreeze.scan(myRoot, now, charSet)
             PreFreeze.wideAt = now + (flooded and 0.75 or 0.4)
             for i = 1, #wideFresh do
                 local part = wideFresh[i]
-                if part.Parent and part.Anchored then
+                if part.Parent and Runtime.isFixedPart(part) then
                     if looseGhosted[part] then unGhostStoppedPart(part) end
                 elseif not seen[part] then
                     seen[part] = true
-                    if part.Parent and not part.Anchored then
+                    if part.Parent and not Runtime.isFixedPart(part) then
                         local prio, spd = PreFreeze.threat(part, rootPos, charSet, now)
                         if prio then
                             threats[#threats + 1] = {part, prio}
@@ -3460,7 +3528,7 @@ function PreFreeze.scan(myRoot, now, charSet)
     for i = 1, limit do
         if PreFreeze.frozenNum >= CONFIG.PreFreezeMaxParts then break end
         local part = threats[i][1]
-        if part.Parent and not part.Anchored and not PreFreeze.frozen[part] and not frozenParts[part] then
+        if part.Parent and not Runtime.isFixedPart(part) and not PreFreeze.frozen[part] and not frozenParts[part] then
             PreFreeze.tryPin(part, now, charSet)
         end
     end
@@ -3494,7 +3562,7 @@ function PreFreeze.step(myChar, myRoot)
         local checked = 0
         for i = 1, #PreFreeze.newQueue do
             local part = PreFreeze.newQueue[i]
-            if part.Parent and part.Anchored then
+            if part.Parent and Runtime.isFixedPart(part) then
                 if looseGhosted[part] then unGhostStoppedPart(part) end
             elseif part.Parent and not PreFreeze.frozen[part] then
                 -- flood guard: a storm-spawned wall of slow props is skipped
@@ -3538,7 +3606,7 @@ end
 
 function PreFreeze.queue(inst)
     if not CONFIG.Enabled or not CONFIG.PreFreezeEnabled then return end
-    if not inst:IsA("BasePart") or inst.Anchored then return end
+    if not inst:IsA("BasePart") or Runtime.isFixedPart(inst) then return end
     if underHumanoid(inst) then return end
     if #PreFreeze.newQueue < 128 then
         PreFreeze.newQueue[#PreFreeze.newQueue + 1] = inst
@@ -3659,9 +3727,9 @@ local function spearStep(myChar, myRoot)
                 local part = fresh[i]
                 -- native anchored geometry is left alone; only our own ghost
                 -- record is undone when the part became anchored
-                if part.Parent and part.Anchored then
+                if part.Parent and Runtime.isFixedPart(part) then
                     if looseGhosted[part] then unGhostStoppedPart(part) end
-                elseif part.Parent and not part.Anchored and not ghosted[part]
+                elseif part.Parent and not Runtime.isFixedPart(part) and not ghosted[part]
                     and not underHumanoid(part) then
                     -- flood: wide watch only holds movers; settled debris stays
                     -- out (the every-frame near box handles contact range)
@@ -3705,7 +3773,7 @@ local function spearStep(myChar, myRoot)
         local hh = wideHeight + 16
         for i = 1, #spearNewQueue do
             local part = spearNewQueue[i]
-            if part.Parent and not part.Anchored and not spearWatch[part]
+            if part.Parent and not Runtime.isFixedPart(part) and not spearWatch[part]
                 and part:IsDescendantOf(workspace) and not underHumanoid(part) then
                 local pp = part.Position
                 local ddx, ddy, ddz = pp.X - myX, pp.Y - myY, pp.Z - myZ
@@ -3799,9 +3867,9 @@ local function spearStep(myChar, myRoot)
         if okN and type(nearFresh) == "table" then
             for i = 1, #nearFresh do
                 local part = nearFresh[i]
-                if part.Parent and part.Anchored then
+                if part.Parent and Runtime.isFixedPart(part) then
                     if looseGhosted[part] then unGhostStoppedPart(part) end
-                elseif part.Parent and not part.Anchored and not ghosted[part]
+                elseif part.Parent and not Runtime.isFixedPart(part) and not ghosted[part]
                     and not underHumanoid(part) then
                     nearWatch[part] = now
                     if skipWide or flooded then
@@ -3834,7 +3902,7 @@ local function spearStep(myChar, myRoot)
                 if okC and type(coreFresh) == "table" then
                     for i = 1, #coreFresh do
                         local part = coreFresh[i]
-                        if part.Parent and not part.Anchored and not ghosted[part]
+                        if part.Parent and not Runtime.isFixedPart(part) and not ghosted[part]
                             and not underHumanoid(part) then
                             nearWatch[part] = now
                         end
@@ -3849,7 +3917,7 @@ local function spearStep(myChar, myRoot)
         for part, stamp in pairs(nearWatch) do
             if not part.Parent or ghosted[part] then
                 nearWatch[part] = nil
-            elseif part.Anchored then
+            elseif Runtime.isFixedPart(part) then
                 -- native anchored geometry stays as authored; only a ghost of
                 -- ours is restored and dropped from the watch
                 unGhostStoppedPart(part)
@@ -3920,7 +3988,7 @@ local function spearStep(myChar, myRoot)
     for part, rec in pairs(spearWatch) do
         if not part.Parent then
             spearWatch[part] = nil
-        elseif part.Anchored then
+        elseif Runtime.isFixedPart(part) then
             -- native anchored geometry stays as authored; only a ghost of ours
             -- is restored when the server anchors the part
             if looseGhosted[part] then unGhostStoppedPart(part) end
@@ -5165,6 +5233,7 @@ local function preStep()
     if not Runtime.alive or not CONFIG.Enabled then return end
     local myChar, hum, root = getLocal()
     if not myChar or not root or not root.Parent or not hum or hum.Health <= 0 then return end
+    Runtime.restoreAnchoredGhosts(os.clock())
     local tj = os.clock()
     -- root joints/constraints every pre-physics frame: a weld parented in
     -- workspace with Part1 = root never appears in a character scan and can
@@ -5268,6 +5337,7 @@ for _, d in ipairs(workspace:GetDescendants()) do
 end
 sweepGhostPlayers()
 drainGhostQueueFully() -- apply at load rather than over the next few seconds
+Runtime.restoreAnchoredGhosts(os.clock())
 local clearedAtLoad = releaseStuckBodies() -- clear pins left by a previous instance
 if clearedAtLoad > 0 then
     print(string.format("[AntiFling] released %d anchored body parts left by a previous run", clearedAtLoad))
