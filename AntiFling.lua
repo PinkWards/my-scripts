@@ -183,7 +183,7 @@ local CONFIG = {
     PreFreezePinsPerScan = 16,    -- pin attempts per scan (assembly walk is the expensive half)
     PreFreezePinsPerStep = 8,     -- pin attempts per frame for just-spawned parts
     PreFreezeScanInterval = 0.1,  -- seconds between bounded scans (10 Hz)
-    PreFreezeMaxQueryParts = 768, -- OverlapParams.MaxParts ceiling on the wide scan query
+    PreFreezeMaxQueryParts = 512, -- OverlapParams.MaxParts ceiling on the wide scan query
     PreFreezeNearQueryParts = 512, -- OverlapParams.MaxParts ceiling on the close scan query
     PreFreezeQueryHeight = 44,    -- half-height of the scan box around your root
     PreFreezeMaxAssemblyParts = 24, -- larger assemblies pin the threatening part only (still bounds the walk)
@@ -214,9 +214,11 @@ local CONFIG = {
                                   -- Kept even while slow hazards are pinned/stopped
                                   -- (only a real fast attack raises it)
     StormLooseInterval = 0.30,    -- loose scan cadence in a storm (was 0.03; 0.08 still hitched with hundreds of map parts)
-    StormStopInterval = 0.45,     -- incoming stop scan cadence in a storm (was 0.06);
-                                  -- storm also uses the small calm box, not the
-                                  -- 128x96x128 active box
+    StormStopInterval = 0.7,      -- incoming stop scan cadence in a quiet storm
+    StormStopRange = 20,          -- quiet-storm stop box half-width (was 40: a
+                                  -- 80x56x80 box over a debris field cost ~5 ms
+                                  -- per query; contact is ghosted by near watch)
+    StormStopHeight = 16,         -- quiet-storm stop box half-height
 
     -- Super Ring Parts guard: the exploit drives every unanchored part at
     -- ~1000 studs/s around its user (part.Velocity = dir * strength every
@@ -497,17 +499,11 @@ local function writeCollide(part, collide, touch)
     part.CanTouch = touch
 end
 
--- Anchored geometry is world geometry and must stay solid on this client.
--- Any anchored part found non-collide (game-native decorative prop, or a ghost
--- write that leaked before the server anchored it) is put back solid on sight.
-Runtime.solidifyAnchored = function(part)
-    if part and part.Parent and part.Anchored
-        and (not part.CanCollide or not part.CanTouch) then
-        pcall(writeCollide, part, true, true)
-        return true
-    end
-    return false
-end
+-- Anchored geometry the game owns is NEVER rewritten. Native anchored
+-- non-collide props (clouds, water dome, billboards, spawn markers, decorative
+-- rocks) are authored that way; forcing them solid built invisible walls.
+-- Only a part THIS script ghosted is restored when the server anchors it
+-- (releaseGhostedCollide with anchored=true / unGhostStoppedPart).
 
 -- Restore a ghost record. An ANCHORED part is world geometry and must always
 -- end up solid on this client: a stale ghost record must NEVER leave
@@ -1482,7 +1478,10 @@ local function queueNewStopPart(inst)
     if inst.Size.Magnitude > CONFIG.StopMaxHazardSize then return end
     if isMapPart(inst) then return end
     if underHumanoid(inst) then return end
-    if #stopCandidateBatch < 2000 then
+    -- bounded: a spawn flood of thousands of parts must not turn the
+    -- candidate promotion walk into a per-heartbeat hitch. Anything past the
+    -- cap is still covered by the near watch and loose/spear ghosting.
+    if #stopCandidateBatch < 256 then
         stopCandidateBatch[#stopCandidateBatch + 1] = inst
     end
 end
@@ -1823,6 +1822,18 @@ function PreFreeze.hold(myRoot, hardRelease)
     local enabled = CONFIG.Enabled and CONFIG.PreFreezeEnabled
     if not enabled then hardRelease = true end
     local expired = {}
+    if Runtime.isFlooded() then
+        -- flooded field: stop re-zeroing held parts and release the registry
+        -- in bounded batches (24 per 0.1 s tick) so nothing stays frozen in a
+        -- debris pile. Clear the hot watch table; loose/near ghost now own it.
+        if PreFreeze.hotNum > 0 then PreFreeze.restoreGhosts() end
+        local budget = 24
+        for part in pairs(PreFreeze.frozen) do
+            if budget <= 0 then break end
+            table.insert(expired, part)
+            budget = budget - 1
+        end
+    else
     for part, rec in pairs(PreFreeze.frozen) do
         if not part.Parent then
             table.insert(expired, part)
@@ -1841,6 +1852,7 @@ function PreFreeze.hold(myRoot, hardRelease)
                 pcall(writeNoCollide, part)
             end
         end
+    end
     end
     for _, part in ipairs(expired) do
         local rec = PreFreeze.frozen[part]
@@ -2030,10 +2042,31 @@ local function scanStopIncoming(myChar, myRoot)
     local now = os.clock()
     local fastNow = now < fastAlertUntil
     local stormQuiet = stormActive and not fastNow
-    local interval = stormQuiet and CONFIG.StormStopInterval or CONFIG.StopInterval
+    local floodedStop = Runtime.isFlooded()
+    local interval
+    if floodedStop then
+        interval = 0.5
+    else
+        interval = stormQuiet and CONFIG.StormStopInterval or CONFIG.StopInterval
+    end
     if (now - lastStopScan) < interval then return end
     lastStopScan = now
     if not myRoot.Parent then return end
+    -- flooded field: skip the spatial stop query and its 500-part walk whole
+    -- (it cost 8-10 ms per call at 800 unanchored parts). Contact is covered
+    -- by the every-frame near ghost watch and the spear tripwire; mover-driven
+    -- attacks are still caught by the bounded mover sweep.
+    if floodedStop then
+        sweepWatchedMovers(now, myChar, myRoot, myRoot.Position, buildCharSet())
+        return
+    end
+    -- quiet storm + a large tracked field: the spatial stop query over
+    -- hundreds of parts cost ~5-11 ms per call while contact is already fully
+    -- covered by the near watch, loose scan and spear watch. Skip it until
+    -- the field thins or a real fast attack leaves quiet storm.
+    if stormQuiet and (spearWatchedNum > 120 or looseScanParts > 120) then
+        return
+    end
     if stopParamsChar ~= myChar then
         stopParamsChar = myChar
         stopParams = OverlapParams.new()
@@ -2050,8 +2083,10 @@ local function scanStopIncoming(myChar, myRoot)
     -- kept extending it before, so the giant box ran back-to-back through the
     -- whole disaster). A real fast attack still opens the wide box at full rate.
     local activeBox = fastNow or (not stormActive and (now < stopHotUntil or now < stopLockUntil))
-    local range = activeBox and CONFIG.StopRange or CONFIG.StopCalmRange
-    local stHeight = activeBox and CONFIG.StopHeight or CONFIG.StopCalmHeight
+    local range = activeBox and CONFIG.StopRange
+        or (stormQuiet and CONFIG.StormStopRange or CONFIG.StopCalmRange)
+    local stHeight = activeBox and CONFIG.StopHeight
+        or (stormQuiet and CONFIG.StormStopHeight or CONFIG.StopCalmHeight)
     local tQ = os.clock()
     local okQ, parts = pcall(function()
         return workspace:GetPartBoundsInBox(myRoot.CFrame,
@@ -2070,17 +2105,24 @@ local function scanStopIncoming(myChar, myRoot)
     local stoppedNow = sweepWatchedMovers(now, myChar, myRoot, myPos, charSet)
     local heldNow = 0
     local pins = 0
+    local movers = Runtime.moverParts
+    local count = #parts
+    local startIdx = 1
+    if stormQuiet and count > 0 then
+        startIdx = ((Runtime.stopWalkCursor or 0) % count) + 1
+    end
+    local processed = 0
 
-    for _, part in ipairs(parts) do
+    for k = 0, count - 1 do
+        local part = parts[((startIdx - 1 + k) % count) + 1]
         if part.Parent then
             local pinned = frozenParts[part]
             if part.Anchored then
                 -- anchored geometry dominates the box walk in a built-up map:
-                -- no ancestor/character walk for those parts at all, but a
-                -- non-collide anchored part is restored solid on sight
-                if not part.CanCollide or not part.CanTouch then
-                    Runtime.solidifyAnchored(part)
-                end
+                -- no ancestor/character walk for those parts at all. Native
+                -- anchored geometry is left exactly as the game authored it;
+                -- only a ghost of ours that became anchored is restored.
+                if looseGhosted[part] then unGhostStoppedPart(part) end
                 if pinned and stopPinned[part] then
                     -- still held: counted for the ON log
                     heldNow = heldNow + 1
@@ -2092,11 +2134,26 @@ local function scanStopIncoming(myChar, myRoot)
                 end
                 -- size first: map slabs/houses are rejected before any position
                 -- or velocity read
+                -- Only spawned hazards and parts carrying a registered mover
+                -- can ever be stopped here (allowStop = hazard or moverAim;
+                -- moverAim requires a mover child). Natural unanchored debris
+                -- has neither, so it is skipped before any position/velocity
+                -- or CFrame math: a flood of thousands of loose parts is then
+                -- just a table lookup per part.
+                local hazard = isHazardPart(part)
+                local driven = movers[part] or stopDriven[part] or pinned
                 local pSize = part.Size.Magnitude
-                if pSize <= CONFIG.StopMaxHazardSize then
+                if pSize <= CONFIG.StopMaxHazardSize and (hazard or driven) then
                 local pos = part.Position
                 local relx, rely, relz = pos.X - myX, pos.Y - myY, pos.Z - myZ
                 local surface = math.sqrt(relx * relx + rely * rely + relz * relz) - pSize * 0.5
+                -- quiet storm: a hazard far outside freeze reach is skipped
+                -- whole; the near watch ghosts everything at contact range
+                if stormQuiet and not driven and not frozenParts[part]
+                    and surface > CONFIG.StopPinRange then
+                    hazard = false
+                end
+                if hazard or driven then
                 -- displacement speed catches CFrame-driven followers whose
                 -- velocity properties read ~0 between replicated updates
                 local prev = stopLastPos[part]
@@ -2127,7 +2184,6 @@ local function scanStopIncoming(myChar, myRoot)
                 local rvx, rvy, rvz = vx - myVelX, vy - myVelY, vz - myVelZ
                 local rv2 = rvx * rvx + rvy * rvy + rvz * rvz
                 local moving = sp >= minSp
-                local hazard = isHazardPart(part)
                 -- trajectory collision prediction (used for spawned hazards
                 -- and as a cue to inspect a map part for driving movers; a
                 -- natural falling map part by itself is never stopped)
@@ -2194,9 +2250,21 @@ local function scanStopIncoming(myChar, myRoot)
                     stoppedNow = stoppedNow + 1
                 end
                 end
+                end
+            end
+        end
+        -- quiet storm: cap the walk to ~1.5 ms and resume where it stopped
+        -- next scan, so a flood of hazard-tagged parts can never own a frame
+        if stormQuiet then
+            processed = processed + 1
+            if processed >= 32 and (processed % 32) == 0
+                and (os.clock() - tW) > 0.0015 then
+                Runtime.stopWalkCursor = ((startIdx - 1 + k) % count) + 1
+                break
             end
         end
     end
+    if not stormQuiet and count > 0 then Runtime.stopWalkCursor = 0 end
     if stoppedNow > 0 then stats.stopThreats = stats.stopThreats + 1 end
     if stoppedNow > 0 and not wasHot then
         -- stop guard hot spell: separate from fastAlertUntil so a slow
@@ -2260,6 +2328,7 @@ end
 local function scanLooseParts(myChar, myRoot)
     if not CONFIG.Enabled or not CONFIG.LoosePartGuard then return end
     local now = os.clock()
+    local flooded = Runtime.isFlooded and Runtime.isFlooded() or false
 
     -- restore parts that stopped being fast (or were destroyed) a while ago
     local expired = {}
@@ -2338,7 +2407,14 @@ local function scanLooseParts(myChar, myRoot)
         looseParts = looseCachedParts
     else
         local boxSize
-        if fastActive then
+        if stormActive and (now >= fastAlertUntil or flooded) then
+            -- storm (quiet or a flooded debris field): a small box is plenty;
+            -- the near watch handles contact and the wide spear watch samples
+            -- fast attackers. A 112x80x112 box over hundreds of parts was the
+            -- biggest single query cost in the flood.
+            looseParams.MaxParts = 192
+            boxSize = Vector3.new(32, 24, 32)
+        elseif fastActive then
             looseParams.MaxParts = CONFIG.FastGuardMaxParts
             boxSize = Vector3.new(CONFIG.FastGuardRange * 2, CONFIG.FastGuardHeight * 2,
                 CONFIG.FastGuardRange * 2)
@@ -2383,8 +2459,10 @@ local function scanLooseParts(myChar, myRoot)
             unanchoredInBox = unanchoredInBox + 1
             -- collapsing map geometry is not an attack: a disaster throwing
             -- tower floors at 1500 studs/s must not re-arm the fast guard and
-            -- force 33 Hz wide scans over hundreds of parts
-            if not isMapPart(p) then
+            -- force 33 Hz wide scans over hundreds of parts. In a flooded
+            -- field skip the velocity read here entirely; the near watch and
+            -- spear watch carry the drive-attack tripwire.
+            if not flooded and not isMapPart(p) then
                 local pv = p.AssemblyLinearVelocity
                 if pv:Dot(pv) >= CONFIG.FastThreatSpeed * CONFIG.FastThreatSpeed
                     and isFastAttackVector(pv) then
@@ -2404,7 +2482,7 @@ local function scanLooseParts(myChar, myRoot)
         end
         fastAlertUntil = now + CONFIG.FastAlertHold
     end
-    updateStorm(unanchoredInBox, now)
+    updateStorm(math.max(unanchoredInBox, flooded and spearWatchedNum or 0), now)
 
     -- forget parts not seen for a while, so a reappearing part's first
     -- displacement reads as new instead of a stale teleport spike
@@ -2430,21 +2508,42 @@ local function scanLooseParts(myChar, myRoot)
     -- parts in one frame; 4 per scan at 33 Hz / storm cadence is plenty.
     local pinBudget = CONFIG.FreezePinsPerScan
     local pinsPinned = 0
+    local quietStorm = stormActive and (now >= fastAlertUntil or flooded)
     for _, part in ipairs(looseParts) do
-        -- Anchored geometry is always solid world: if a non-collide anchored
-        -- part is in range (native decorative prop or a stale ghost write),
-        -- put it back solid. This is the part the player was walking through.
-        if part.Parent and part.Anchored
-            and (not part.CanCollide or not part.CanTouch) then
-            Runtime.solidifyAnchored(part)
-        end
         -- anchored parts cannot be flung: no physics, no assembly to drag you.
         -- Walking them was the bulk of this scan in a built-up map, where most
         -- of the box is static geometry (16.7 ms of CPU at 20-33 Hz measured).
-        -- Map geometry is skipped whole: it is never ghosted, and reading its
-        -- speed/CFrame every scan is what dropped an unanchored map to 12 fps.
-        if part.Parent and not part.Anchored and not ghosted[part]
-            and not underHumanoid(part) then
+        -- Native anchored geometry is untouched; only our own ghost record is
+        -- restored if the server anchored the part while we held it ghosted.
+        if part.Parent and part.Anchored then
+            if looseGhosted[part] then unGhostStoppedPart(part) end
+        elseif part.Parent and not ghosted[part] and not underHumanoid(part) then
+            -- Storm fast path: in a quiet storm EVERY unanchored part in the
+            -- box (map debris, loose props, spawned clutter) only gets a
+            -- velocity read here. The CFrame/rotation/displacement math and
+            -- hazard pin work below is skipped whole: contact range is ghosted
+            -- by the near watch every refresh, hazards cannot hurt while
+            -- ghosted, and a real fast attack suspends storm mode entirely,
+            -- dropping back to the full scan.
+            if quietStorm then
+                local mv = part.AssemblyLinearVelocity
+                local mspeed = mv.Magnitude
+                if mspeed > looseMaxSpeed then looseMaxSpeed = mspeed end
+                -- a driven horizontal/upward fast attack suspends storm
+                -- stand-down immediately; plain vertical debris fall does not
+                if mspeed >= CONFIG.FastThreatSpeed and isFastAttackVector(mv)
+                    and now >= fastAlertUntil then
+                    fastAlertUntil = now + CONFIG.FastAlertHold
+                    stats.fastAlerts = stats.fastAlerts + 1
+                end
+                local mrec = looseGhosted[part]
+                if mrec then mrec.speed = mspeed end
+                if mspeed > CONFIG.LooseGhostSpeed and not flooded and not (
+                    stopRecent[part] and (now - stopRecent[part]) < 0.5
+                    and frozenParts[part] ~= nil) then
+                    ghostLoosePart(part, now, true, mspeed)
+                end
+            else
             -- contact velocity at your position: linear part velocity plus the
             -- surface sweep from assembly spin, omega x (you - part centre).
             -- The box query already proves proximity by overlap, so no centre
@@ -2609,6 +2708,7 @@ local function scanLooseParts(myChar, myRoot)
                     end
                 end
             end
+            end
         end
     end
     mark("looseWalk", tWalk)
@@ -2634,6 +2734,40 @@ local function holdFrozenParts(myRoot)
     if not CONFIG.FreezeEnabled then return end
     if frozenCountNum <= 0 and not next(frozenParts) then return end
     local now = os.clock()
+    if Runtime.isFlooded() then
+        -- flooded field: stop pinning/holding; drain existing pins in bounded
+        -- batches and unanchor them back to gravity. No near-player/drift walk.
+        local batch = {}
+        local n = 0
+        for part in pairs(frozenParts) do
+            if n >= 24 then break end
+            batch[#batch + 1] = part
+            n = n + 1
+        end
+        for i = 1, #batch do
+            local part = batch[i]
+            local rec = frozenParts[part]
+            local wasStopPinned = stopPinned[part] ~= nil
+            frozenParts[part] = nil
+            if rec and rec.hazard then
+                stopHazardPins = math.max(0, stopHazardPins - 1)
+            end
+            if wasStopPinned then
+                stopPinned[part] = nil
+                stopPinnedNum = math.max(0, stopPinnedNum - 1)
+            end
+            if rec then
+                local cooldown = (wasStopPinned or stopDriven[part])
+                    and CONFIG.StopPinCooldown or CONFIG.FreezeReleaseCooldown
+                stopCooldown[part] = now + cooldown
+                if part.Parent and not isMapPart(part) then
+                    pcall(function() part.Anchored = rec.origAnchored end)
+                end
+            end
+        end
+        frozenCountNum = math.max(0, frozenCountNum - n)
+        return
+    end
     if stormActive and now >= fastAlertUntil and stopHazardPins == 0 then return end
     -- Every pin has a HARD deadline (rec.expires = firstAt + FreezeMaxHold).
     -- Nothing extends it: a held hazard is re-pinned only after it drops and
@@ -2929,6 +3063,14 @@ end
 -- no anchors, no position writes, map untouched.
 local spearWatch = setmetatable({}, {__mode = "k"}) -- part -> {x,y,z,at,seen}
 local spearWatchedNum = 0
+-- Flooded field: a storm with hundreds of unanchored parts around the player.
+-- Every wide spatial query and every full per-part walk backs off to a
+-- bounded/cheap cadence here, even while loose parts are colliding fast; the
+-- near-box ghost watch and the spear velocity tripwire remain the safety net.
+Runtime.isFlooded = function()
+    return stormActive and (stormUnanchored >= 96 or looseScanParts >= 160
+        or spearWatchedNum >= 240)
+end
 local spearQueryParams = nil
 local spearFilterVersion = -1
 local lastSpearQuery = 0
@@ -3041,9 +3183,9 @@ function PreFreeze.shield(myRoot, now)
                     if part.CanCollide or part.CanTouch then pcall(writeNoCollide, part) end
                 end
             elseif part.Anchored then
-                -- anchored = world geometry now, restore it solid and stop
+                -- server anchored a part we held ghosted: undo our own write
+                -- only, never touch native anchored geometry
                 unGhostStoppedPart(part)
-                Runtime.solidifyAnchored(part)
                 if stale == nil then stale = {} end
                 stale[#stale + 1] = part
             elseif (now - at) > hold then
@@ -3202,42 +3344,74 @@ function PreFreeze.scan(myRoot, now, charSet)
     local rootCF = myRoot.CFrame
     local threats = {}
     local seen = {}
+    local quietStorm = stormActive and now >= fastAlertUntil
+    local fastThreat2 = CONFIG.FastThreatSpeed * CONFIG.FastThreatSpeed
     local tScanQ = os.clock()
     local nearHalf = CONFIG.PreFreezeNearRadius + 8
     local okN, nearFresh = pcall(function()
         return workspace:GetPartBoundsInBox(rootCF,
             Vector3.new(nearHalf * 2, nearHalf * 2, nearHalf * 2), PreFreeze.paramsNear)
     end)
-    if okN and type(nearFresh) == "table" then
-        for i = 1, #nearFresh do
-            local part = nearFresh[i]
-            if part.Parent and part.Anchored
-                and (not part.CanCollide or not part.CanTouch) then
-                Runtime.solidifyAnchored(part)
-            end
-            if not seen[part] then
+    if okN and type(nearFresh) == "table" and #nearFresh > 0 then
+        local count = #nearFresh
+        local startIdx = 1
+        if quietStorm then
+            startIdx = ((PreFreeze.nearCursor or 0) % count) + 1
+        end
+        local tWalk = os.clock()
+        local sliced = false
+        for k = 0, count - 1 do
+            local part = nearFresh[((startIdx - 1 + k) % count) + 1]
+            if part.Parent and part.Anchored then
+                -- release only a ghost of ours; native anchored geometry is
+                -- left exactly as the game authored it
+                if looseGhosted[part] then unGhostStoppedPart(part) end
+            elseif not seen[part] then
                 seen[part] = true
                 if part.Parent and not part.Anchored then
-                    local prio, spd = PreFreeze.threat(part, rootPos, charSet, now)
-                    if prio then
-                        threats[#threats + 1] = {part, prio}
-                        -- ghost NOW, before the pin budget is even consulted:
-                        -- a threatening part is non-collide on this client
-                        -- from the scan that saw it, pin or no pin
-                        PreFreeze.markHot(part, now)
-                        ghostLoosePart(part, now, true, spd)
+                    -- quiet storm: only genuinely fast parts earn the
+                    -- collision-course math; slow debris of ANY ancestry
+                    -- (map or spawned clutter) is skipped. The near watch
+                    -- ghosts everything at contact range and a fast attack
+                    -- suspends storm mode entirely.
+                    local skip = quietStorm
+                    if skip then
+                        local lv = part.AssemblyLinearVelocity
+                        if lv:Dot(lv) >= fastThreat2 then skip = false end
+                    end
+                    if not skip then
+                        local prio, spd = PreFreeze.threat(part, rootPos, charSet, now)
+                        if prio then
+                            threats[#threats + 1] = {part, prio}
+                            -- ghost NOW, before the pin budget is even consulted:
+                            -- a threatening part is non-collide on this client
+                            -- from the scan that saw it, pin or no pin
+                            PreFreeze.markHot(part, now)
+                            ghostLoosePart(part, now, true, spd)
+                        end
                     end
                 end
             end
+            -- quiet storm: slice the walk to ~1.2 ms and resume from the
+            -- cursor next scan, so a saturated 512-part box never stalls a frame
+            if quietStorm and (k % 32) == 31 and (os.clock() - tWalk) > 0.0012 then
+                PreFreeze.nearCursor = ((startIdx - 1 + k) % count) + 1
+                sliced = true
+                break
+            end
         end
+        if not sliced then PreFreeze.nearCursor = 0 end
     end
     mark("preScanQ", tScanQ)
     -- Wide collision-course query. When the box is saturated (hundreds of
     -- unanchored parts around) it backs off to ~8 Hz so the flood cannot turn
     -- the pre-freeze scan into its own lag source; the near box above still
     -- runs every scan and every pin is capped by the same fixed budget.
+    -- In a quiet storm the wide box is skipped whole: hundreds of slow map
+    -- debris parts make it the single most expensive query, and the near box,
+    -- spear watch and loose scan still cover contact and fast movers.
     local tWide = os.clock()
-    if now >= PreFreeze.wideAt then
+    if not quietStorm and now >= PreFreeze.wideAt then
         local wideRange = CONFIG.PreFreezeRadius + 12
         local wideH = CONFIG.PreFreezeQueryHeight
         local okW, wideFresh = pcall(function()
@@ -3250,14 +3424,16 @@ function PreFreeze.scan(myRoot, now, charSet)
             -- for collision-course prediction while the every-frame near shield
             -- covers the last 24 studs at 60 Hz and new parts are queued on spawn.
             -- 300+ parts (NDS Structure is 1600 unanchored parts) back it to 2 Hz.
-            PreFreeze.wideAt = now + (flooded and 0.5 or 0.25)
+            -- the wide query is the single most expensive spatial call in a
+            -- built-up map (hundreds of anchored parts fill it); 2.5 Hz calm /
+            -- 1.3 Hz flooded is plenty for a 1.6 s collision-course horizon
+            -- while the near box, spear watch and loose scan stay fast.
+            PreFreeze.wideAt = now + (flooded and 0.75 or 0.4)
             for i = 1, #wideFresh do
                 local part = wideFresh[i]
-                if part.Parent and part.Anchored
-                    and (not part.CanCollide or not part.CanTouch) then
-                    Runtime.solidifyAnchored(part)
-                end
-                if not seen[part] then
+                if part.Parent and part.Anchored then
+                    if looseGhosted[part] then unGhostStoppedPart(part) end
+                elseif not seen[part] then
                     seen[part] = true
                     if part.Parent and not part.Anchored then
                         local prio, spd = PreFreeze.threat(part, rootPos, charSet, now)
@@ -3270,7 +3446,7 @@ function PreFreeze.scan(myRoot, now, charSet)
                 end
             end
         else
-            PreFreeze.wideAt = now + CONFIG.PreFreezeScanInterval
+            PreFreeze.wideAt = now + math.max(CONFIG.PreFreezeScanInterval, 0.4)
         end
     end
     mark("preScanWide", tWide)
@@ -3293,6 +3469,13 @@ end
 -- switch the freeze off, it only spends the same fixed pin budget.
 function PreFreeze.step(myChar, myRoot)
     if not CONFIG.Enabled or not CONFIG.PreFreezeEnabled then return end
+    if Runtime.isFlooded() then
+        -- flooded field: no pre-freeze scan, hot re-assert or pin walk. The
+        -- near watch ghosts every contact-range part every frame, and frozen
+        -- holds are drained by PreFreeze.hold in bounded batches.
+        if #PreFreeze.newQueue > 0 then PreFreeze.newQueue = {} end
+        return
+    end
     local now = os.clock()
     local charSet = buildCharSet()
     -- every-frame pre-physics shield: frozen re-anchor/no-collide, hot watch,
@@ -3302,28 +3485,47 @@ function PreFreeze.step(myChar, myRoot)
     if #PreFreeze.newQueue > 0 then
         local rootPos = myRoot.Position
         local budget = CONFIG.PreFreezePinsPerStep
+        local quietStormQ = stormActive and now >= fastAlertUntil
+        local fastQ2 = CONFIG.FastThreatSpeed * CONFIG.FastThreatSpeed
+        local checked = 0
         for i = 1, #PreFreeze.newQueue do
             local part = PreFreeze.newQueue[i]
             if part.Parent and part.Anchored then
-                Runtime.solidifyAnchored(part)
+                if looseGhosted[part] then unGhostStoppedPart(part) end
             elseif part.Parent and not PreFreeze.frozen[part] then
-                local prio, spd = PreFreeze.threat(part, rootPos, charSet, now)
-                if prio then
-                    PreFreeze.markHot(part, now)
-                    ghostLoosePart(part, now, true, spd)
-                    if budget > 0 and PreFreeze.frozenNum < CONFIG.PreFreezeMaxParts then
-                        budget = budget - 1
-                        PreFreeze.tryPin(part, now, charSet)
+                -- flood guard: a storm-spawned wall of slow props is skipped
+                -- before threat() allocates state; a fast one still runs
+                local skipQ = false
+                if quietStormQ then
+                    local lv = part.AssemblyLinearVelocity
+                    skipQ = lv:Dot(lv) < fastQ2
+                end
+                if not skipQ then
+                    checked = checked + 1
+                    local prio, spd = PreFreeze.threat(part, rootPos, charSet, now)
+                    if prio then
+                        PreFreeze.markHot(part, now)
+                        ghostLoosePart(part, now, true, spd)
+                        if budget > 0 and PreFreeze.frozenNum < CONFIG.PreFreezeMaxParts then
+                            budget = budget - 1
+                            PreFreeze.tryPin(part, now, charSet)
+                        end
                     end
                 end
             end
+            if quietStormQ and checked >= 48 then break end
         end
         PreFreeze.newQueue = {}
     end
     mark("preQueue", tQueue)
     -- Keep scanning even at the pin registry cap: pin attempts stop at the cap
     -- inside scan, but ghosting/hot marking of fresh threats must never stop.
-    if (now - PreFreeze.lastScan) < CONFIG.PreFreezeScanInterval then return end
+    -- A quiet storm slows the scan: the near watch already covers contact.
+    local scanInterval = CONFIG.PreFreezeScanInterval
+    if stormActive and now >= fastAlertUntil then
+        scanInterval = math.max(scanInterval, 0.35)
+    end
+    if (now - PreFreeze.lastScan) < scanInterval then return end
     PreFreeze.lastScan = now
     local tScan = os.clock()
     PreFreeze.scan(myRoot, now, charSet)
@@ -3376,6 +3578,7 @@ local function spearStep(myChar, myRoot)
     local now = os.clock()
     local myPos = myRoot.Position
     local myX, myY, myZ = myPos.X, myPos.Y, myPos.Z
+    local flooded = Runtime.isFlooded and Runtime.isFlooded() or false
 
     -- while a targeted-part fling is active (a block, an aimed mover, or a
     -- fast part sighting) widen both shells and refresh the wide box every
@@ -3391,14 +3594,43 @@ local function spearStep(myChar, myRoot)
     -- In a storm the watch list is full of falling map debris (hundreds of
     -- parts) and refreshing it every 0.07 s was the single biggest script
     -- cost at low fps; new parts are still queued and velocity-checked every
-    -- frame, so a slower wide refresh loses no fast attacker.
-    local queryInterval = stormActive and math.max(CONFIG.SpearQueryInterval, 0.16)
-        or CONFIG.SpearQueryInterval
-    if attackHot then queryInterval = 0.03 end
-    local sampleInterval = stormActive and math.max(CONFIG.SpearSampleInterval, 0.06)
-        or CONFIG.SpearSampleInterval
+    -- frame, so a slower wide refresh loses no fast attacker. A quiet storm
+    -- (no fast drive seen) backs the wide query off to 0.5 s and the slow
+    -- sample throttle to 0.15 s: fast drives suspend storm stand-down.
+    local quietStorm = stormActive and now >= fastAlertUntil
+    local queryInterval
+    if flooded then
+        -- flooded field: refresh the watch list rarely; the lightweight loop
+        -- below reads velocity every frame and samples CFrame movers spuriously
+        queryInterval = attackHot and 0.35 or 0.75
+    elseif quietStorm then
+        queryInterval = 0.5
+    elseif stormActive then
+        queryInterval = math.max(CONFIG.SpearQueryInterval, 0.16)
+    else
+        queryInterval = CONFIG.SpearQueryInterval
+    end
+    if attackHot and not flooded then queryInterval = 0.03 end
+    local sampleInterval
+    if flooded then
+        sampleInterval = 0.5
+    elseif quietStorm then
+        sampleInterval = 0.4
+    elseif stormActive then
+        sampleInterval = math.max(CONFIG.SpearSampleInterval, 0.06)
+    else
+        sampleInterval = CONFIG.SpearSampleInterval
+    end
+    -- quiet storm with a large tracked field: skip the wide query and watch
+    -- loop completely (96x72x96 query cost ~8 ms with hundreds of parts).
+    -- Near watch still ghosts every contact-range part at 33 Hz and checks
+    -- drive speed there; a drive attack raises fast alert and leaves quiet
+    -- storm, restoring the full wide watch. Flooded fields keep the wide
+    -- refresh (rare) but use the lightweight watch loop below.
+    local skipWide = (not flooded) and quietStorm
+        and (looseScanParts > 120 or spearWatchedNum > 120)
     local tq = os.clock()
-    if spearOn and (now - lastSpearQuery) >= queryInterval then
+    if spearOn and not skipWide and (now - lastSpearQuery) >= queryInterval then
         lastSpearQuery = now
         if not spearQueryParams then
             spearQueryParams = OverlapParams.new()
@@ -3416,21 +3648,40 @@ local function spearStep(myChar, myRoot)
                 spearQueryParams)
         end)
         if okQ and type(fresh) == "table" then
+            local cheapMode = quietStorm or flooded
+            local addThresh = cheapMode and CONFIG.FastThreatSpeed or CONFIG.SpearMinSpeed
+            local addThresh2 = addThresh * addThresh
             for i = 1, #fresh do
                 local part = fresh[i]
-                if part.Parent and part.Anchored and (not part.CanCollide or not part.CanTouch) then
-                    Runtime.solidifyAnchored(part)
-                end
-                if part.Parent and not part.Anchored and not ghosted[part]
+                -- native anchored geometry is left alone; only our own ghost
+                -- record is undone when the part became anchored
+                if part.Parent and part.Anchored then
+                    if looseGhosted[part] then unGhostStoppedPart(part) end
+                elseif part.Parent and not part.Anchored and not ghosted[part]
                     and not underHumanoid(part) then
-                    if addSpearWatch(part, now) then
+                    -- flood: wide watch only holds movers; settled debris stays
+                    -- out (the every-frame near box handles contact range)
+                    local watchable = true
+                    if flooded and not spearWatch[part] then
+                        local plv = part.AssemblyLinearVelocity
+                        if plv:Dot(plv) < CONFIG.SpearMinSpeed * CONFIG.SpearMinSpeed then
+                            local pav = part.AssemblyAngularVelocity
+                            if pav.Magnitude * math.max(part.Size.Magnitude * 0.35, 0.5)
+                                < CONFIG.SpearMinSpeed then
+                                watchable = false
+                            end
+                        end
+                    end
+                    if watchable and addSpearWatch(part, now) then
                         local lv = part.AssemblyLinearVelocity
-                        if lv:Dot(lv) >= CONFIG.SpearMinSpeed * CONFIG.SpearMinSpeed then
-                            ghostLoosePart(part, now, true)
+                        if lv:Dot(lv) >= addThresh2 then
+                            if not cheapMode or isFastAttackVector(lv) then
+                                ghostLoosePart(part, now, true)
+                            end
                         else
                             local av = part.AssemblyAngularVelocity
                             if av.Magnitude * math.max(part.Size.Magnitude * 0.35, 0.5)
-                                >= CONFIG.SpearMinSpeed then
+                                >= addThresh then
                                 ghostLoosePart(part, now, true)
                             end
                         end
@@ -3474,12 +3725,16 @@ local function spearStep(myChar, myRoot)
                             -- sample lets a 1000 studs/s part cross 15 studs
                             -- and hit before the second sample can see it move
                             local lv = part.AssemblyLinearVelocity
-                            if lv:Dot(lv) >= CONFIG.SpearMinSpeed * CONFIG.SpearMinSpeed then
-                                ghostLoosePart(part, now, true)
+                            local cheapNew = quietStorm or flooded
+                            local qThresh = cheapNew and CONFIG.FastThreatSpeed or CONFIG.SpearMinSpeed
+                            if lv:Dot(lv) >= qThresh * qThresh then
+                                if not cheapNew or isFastAttackVector(lv) then
+                                    ghostLoosePart(part, now, true)
+                                end
                             else
                                 local av = part.AssemblyAngularVelocity
                                 if av.Magnitude * math.max(part.Size.Magnitude * 0.35, 0.5)
-                                    >= CONFIG.SpearMinSpeed then
+                                    >= qThresh then
                                     ghostLoosePart(part, now, true)
                                 end
                             end
@@ -3497,7 +3752,19 @@ local function spearStep(myChar, myRoot)
     -- pre-physics frame (GhostAllRefresh 0) so a fast part can never cross the
     -- box between refreshes; iterated every frame. Kept separate from the wide
     -- spear watch so storms cannot multiply per-frame work.
-    if CONFIG.GhostAllUnanchored and (now - lastNearQuery) >= CONFIG.GhostAllRefresh then
+    local nearRefresh
+    if flooded then
+        -- keep the near box every frame in a flood: it is the contact safety
+        -- net while all wide walks are pared back
+        nearRefresh = 0
+    elseif skipWide then
+        nearRefresh = 0.03
+    elseif quietStorm then
+        nearRefresh = math.max(CONFIG.GhostAllRefresh, 0.05)
+    else
+        nearRefresh = CONFIG.GhostAllRefresh
+    end
+    if CONFIG.GhostAllUnanchored and (now - lastNearQuery) >= nearRefresh then
         lastNearQuery = now
         if not speckNearParams then
             speckNearParams = OverlapParams.new()
@@ -3528,13 +3795,23 @@ local function spearStep(myChar, myRoot)
         if okN and type(nearFresh) == "table" then
             for i = 1, #nearFresh do
                 local part = nearFresh[i]
-                if part.Parent and part.Anchored
-                    and (not part.CanCollide or not part.CanTouch) then
-                    Runtime.solidifyAnchored(part)
-                end
-                if part.Parent and not part.Anchored and not ghosted[part]
+                if part.Parent and part.Anchored then
+                    if looseGhosted[part] then unGhostStoppedPart(part) end
+                elseif part.Parent and not part.Anchored and not ghosted[part]
                     and not underHumanoid(part) then
                     nearWatch[part] = now
+                    if skipWide or flooded then
+                        -- drive-attack tripwire inside the near box: cheap
+                        -- velocity read, horizontal/upward or spin only
+                        local nlv = part.AssemblyLinearVelocity
+                        if nlv:Dot(nlv) >= CONFIG.FastThreatSpeed * CONFIG.FastThreatSpeed
+                            and isFastAttackVector(nlv) then
+                            if now >= fastAlertUntil then
+                                stats.fastAlerts = stats.fastAlerts + 1
+                            end
+                            fastAlertUntil = math.max(fastAlertUntil, now + CONFIG.FastAlertHold)
+                        end
+                    end
                 end
             end
             -- The query returns anchored geometry too, and a cluttered house
@@ -3569,10 +3846,9 @@ local function spearStep(myChar, myRoot)
             if not part.Parent or ghosted[part] then
                 nearWatch[part] = nil
             elseif part.Anchored then
-                -- anchored map geometry is solid: restore it and never keep it
-                -- ghosted (this was the noclip-through-an-anchored-thing bug)
+                -- native anchored geometry stays as authored; only a ghost of
+                -- ours is restored and dropped from the watch
                 unGhostStoppedPart(part)
-                Runtime.solidifyAnchored(part)
                 nearWatch[part] = nil
             elseif (now - stamp) > 0.35 then
                 nearWatch[part] = nil
@@ -3621,19 +3897,29 @@ local function spearStep(myChar, myRoot)
     end
     mark("spNearLoop", tnl)
 
+    if skipWide then
+        return
+    end
     local anyThreat = false
     local anyFastAttack = false
     local count = 0
     local sl0 = os.clock()
     local ghostTime = 0
+    -- quiet storm / flood: cap full per-part samples per frame; unsampled
+    -- parts stay eligible (nextAt in the past) and rotate ahead of sampled
+    -- ones next frame. A 300+ part field drops from ~70 samples/frame to 12.
+    local cheapSpear = quietStorm or flooded
+    local cheapSampleCap = flooded and 14 or 12
+    local cheapSamples = 0
+    local floodGhosts = 0
     if spearOn then
     for part, rec in pairs(spearWatch) do
         if not part.Parent then
             spearWatch[part] = nil
         elseif part.Anchored then
-            -- anchored geometry is world geometry now: restore solid at once
+            -- native anchored geometry stays as authored; only a ghost of ours
+            -- is restored when the server anchors the part
             if looseGhosted[part] then unGhostStoppedPart(part) end
-            Runtime.solidifyAnchored(part)
             spearWatch[part] = nil
         elseif ghosted[part] then
             spearWatch[part] = nil
@@ -3644,11 +3930,16 @@ local function spearStep(myChar, myRoot)
             -- The attacker's client sets CanCollide on its own parts every
             -- heartbeat (Super Ring does exactly this) and that write can win;
             -- without a re-assert the ghosted part collided again while the
-            -- table still said "ghosted".
-            local g = looseGhosted[part]
-            if part.CanCollide or part.CanTouch then
-                pcall(writeNoCollide, part)
-                g.lastSeen = now
+            -- table still said "ghosted". In a quiet storm the recheck drops
+            -- to 5 Hz: a re-asserting attacker raises fast alert and leaves
+            -- quiet storm, and the near watch ghosts everything at contact.
+            if not cheapSpear or now >= (rec.checkAt or 0) then
+                rec.checkAt = now + (cheapSpear and 0.5 or 0.2)
+                local g = looseGhosted[part]
+                if g and (part.CanCollide or part.CanTouch) then
+                    pcall(writeNoCollide, part)
+                    g.lastSeen = now
+                end
             end
             count = count + 1
         elseif not rec.fast and now < rec.nextAt and (now - (rec.born or 0)) > 0.12 then
@@ -3658,8 +3949,13 @@ local function spearStep(myChar, myRoot)
             -- sample skips 33 studs between looks and the part crosses the
             -- body between samples, which is how a Super Ring landed.
             count = count + 1
+        elseif cheapSpear and cheapSamples >= cheapSampleCap then
+            -- budget spent this frame; leave nextAt in the past so this part
+            -- is first in line next frame
+            count = count + 1
         else
             count = count + 1
+            if cheapSpear then cheapSamples = cheapSamples + 1 end
             rec.nextAt = now + sampleInterval
             local pos = part.Position
             local dx, dy, dz = pos.X - rec.x, pos.Y - rec.y, pos.Z - rec.z
@@ -3678,17 +3974,44 @@ local function spearStep(myChar, myRoot)
             end
             -- spin-in-place attack: AssemblyLinearVelocity reads ~0 while the
             -- part is spun at tens of thousands of rad/s around the player.
-            -- Rim speed uses the same lever as the loose scan.
+            -- Rim speed uses the same lever as the loose scan. In a quiet
+            -- storm spin is sampled at 2 Hz per part; a spinning attacker
+            -- raises aimed/fast alert and leaves quiet storm.
             local spinSpeed = 0
             if speed < CONFIG.FastThreatSpeed then
-                local av = part.AssemblyAngularVelocity
-                spinSpeed = av.Magnitude * math.max(part.Size.Magnitude * 0.35, 0.5)
+                if not cheapSpear or now >= (rec.spinAt or 0) then
+                    if cheapSpear then rec.spinAt = now + (flooded and 1.0 or 0.5) end
+                    local av = part.AssemblyAngularVelocity
+                    spinSpeed = av.Magnitude * math.max(part.Size.Magnitude * 0.35, 0.5)
+                end
             end
-            local movingThreat = jump or speed >= CONFIG.SpearMinSpeed
-                or spinSpeed >= CONFIG.SpearMinSpeed
-            if jump or speed >= CONFIG.SpearMinSpeed or spinSpeed >= CONFIG.SpearMinSpeed then
+            -- quiet storm: hundreds of falling map/loose debris parts cross
+            -- SpearMinSpeed (50) on gravity alone. Only FastThreatSpeed earns
+            -- every-frame sampling / ghosting here; the near watch still
+            -- ghosts everything at contact range and a fast drive suspends
+            -- storm mode (raising this back to SpearMinSpeed).
+            local spearThresh = cheapSpear and CONFIG.FastThreatSpeed or CONFIG.SpearMinSpeed
+            local driveAttack = ly >= CONFIG.FastThreatSpeed
+                or (lx * lx + lz * lz) >= CONFIG.FastThreatHorizontal * CONFIG.FastThreatHorizontal
+                or spinSpeed >= spearThresh
+            local movingThreat = jump or speed >= spearThresh
+                or spinSpeed >= spearThresh
+            -- quiet storm / flood: falling debris crosses FastThreatSpeed on
+            -- gravity alone; only actual horizontal/upward drive or spin earns
+            -- every-frame sampling, or hundreds of falling parts own the loop.
+            if cheapSpear then
+                if driveAttack and (movingThreat or speed >= CONFIG.FastThreatHorizontal) then
+                    rec.fast = true
+                elseif speed < spearThresh * 0.5 and spinSpeed < spearThresh * 0.5 then
+                    rec.fast = false
+                    -- flood: drop settled parts from the wide watch so the
+                    -- per-frame loop stays small; the wide query re-adds any
+                    -- mover above SpearMinSpeed, near box covers contact
+                    if flooded then spearWatch[part] = nil end
+                end
+            elseif jump or movingThreat then
                 rec.fast = true -- every-frame sampling from now on
-            elseif speed < CONFIG.SpearMinSpeed * 0.5 and spinSpeed < CONFIG.SpearMinSpeed * 0.5 then
+            elseif speed < spearThresh * 0.5 and spinSpeed < spearThresh * 0.5 then
                 rec.fast = false
             end
             if movingThreat then
@@ -3710,27 +4033,45 @@ local function spearStep(myChar, myRoot)
                         aimed = true
                     end
                 end
-                if spinSpeed >= CONFIG.SpearMinSpeed and rdist2 < 1024 then
+                if spinSpeed >= spearThresh and rdist2 < 1024 then
                     aimed = true
+                end
+                -- cheap mode: plain vertical gravity fall directly above the
+                -- player points at them by geometry alone; only a driven
+                -- (horizontal / upward / spin) mover counts as aimed here
+                if aimed and cheapSpear and not driveAttack then
+                    aimed = false
                 end
                 if aimed then
                     attackHotUntil = math.max(attackHotUntil, now + CONFIG.AttackHotHold)
                 end
-                local g0 = os.clock()
-                ghostLoosePart(part, now, true, math.max(speed, spinSpeed))
-                ghostTime = ghostTime + (os.clock() - g0)
-                anyThreat = true
-                if speed >= CONFIG.FastThreatSpeed or spinSpeed >= CONFIG.FastThreatSpeed then
-                    -- in a storm, map debris thrown by a tornado/volcano
-                    -- routinely exceeds these speeds; it is still ghosted as a
-                    -- moving threat, but must not keep the wide fast-attack
-                    -- scans (and the old 72-stud claim) hot for the whole storm
-                    -- -- unless it is a driven spin, which no disaster produces.
-                    if spinSpeed >= CONFIG.FastThreatSpeed
-                        or ((not stormActive or not isMapPart(part))
-                            and (vy >= CONFIG.FastThreatSpeed
-                                or (vx * vx + vz * vz) >= CONFIG.FastThreatHorizontal * CONFIG.FastThreatHorizontal)) then
-                        anyFastAttack = true
+                -- flood: the every-frame near watch already ghosts everything
+                -- in contact range; the wide loop only ghosts genuine drive/
+                -- spin or aimed movers, capped per frame, so hundreds of
+                -- falling debris parts never spam ghost writes
+                local ghostNow = true
+                if flooded then
+                    ghostNow = driveAttack or aimed
+                    if ghostNow and floodGhosts >= 6 then ghostNow = false end
+                end
+                if ghostNow then
+                    floodGhosts = floodGhosts + 1
+                    local g0 = os.clock()
+                    ghostLoosePart(part, now, true, math.max(speed, spinSpeed))
+                    ghostTime = ghostTime + (os.clock() - g0)
+                    anyThreat = true
+                    if speed >= CONFIG.FastThreatSpeed or spinSpeed >= CONFIG.FastThreatSpeed then
+                        -- in a storm, map debris thrown by a tornado/volcano
+                        -- routinely exceeds these speeds; it is still ghosted as a
+                        -- moving threat, but must not keep the wide fast-attack
+                        -- scans (and the old 72-stud claim) hot for the whole storm
+                        -- -- unless it is a driven spin, which no disaster produces.
+                        if spinSpeed >= CONFIG.FastThreatSpeed
+                            or ((not stormActive or not isMapPart(part))
+                                and (vy >= CONFIG.FastThreatSpeed
+                                    or (vx * vx + vz * vz) >= CONFIG.FastThreatHorizontal * CONFIG.FastThreatHorizontal)) then
+                            anyFastAttack = true
+                        end
                     end
                 end
             end
@@ -4209,7 +4550,10 @@ local function onHeartbeat()
         -- guard overrides the backoff: ring parts at ~1000 studs/s cannot wait
         -- 0.08 s between scans.
         local looseInterval = CONFIG.LooseScanInterval
-        if os.clock() < fastAlertUntil then
+        if Runtime.isFlooded() then
+            -- flooded storm: small box, low cadence; near/spear carry contact
+            looseInterval = 0.35
+        elseif os.clock() < fastAlertUntil then
             looseInterval = CONFIG.LooseScanInterval
         elseif stormActive then
             looseInterval = CONFIG.StormLooseInterval
@@ -4802,7 +5146,16 @@ local API = {
 G.__AntiFlingShutdown = shutdown
 G.AntiFling = API
 
-trackConn(RunService.Heartbeat:Connect(onHeartbeat))
+trackConn(RunService.Heartbeat:Connect(function()
+    local ok, err = xpcall(onHeartbeat, debug.traceback)
+    if not ok then
+        Runtime.lastErr = "heartbeat: " .. tostring(err)
+        if Runtime.lastErrPrint ~= Runtime.lastErr then
+            Runtime.lastErrPrint = Runtime.lastErr
+            warn("[AntiFling] " .. Runtime.lastErr)
+        end
+    end
+end))
 
 local function preStep()
     if not Runtime.alive or not CONFIG.Enabled then return end
@@ -4838,7 +5191,9 @@ local function preStep()
         -- GhostAllUnanchored still runs every frame. Pre-freeze is independent
         -- and always runs above, bounded per scan.
         local quietStorm = stormActive and os.clock() >= fastAlertUntil
-        if CONFIG.GhostAllUnanchored or not quietStorm then
+        -- flooded fields always run spearStep: its near box is the every-frame
+        -- contact safety net and its wide loop is the cheap saturated path
+        if CONFIG.GhostAllUnanchored or Runtime.isFlooded() or not quietStorm then
             local t0 = os.clock()
             spearStep(myChar, root)
             mark("spear", t0)
@@ -4857,7 +5212,16 @@ do
         if okS and sigS then preSimSignal = sigS end
     end
 end
-trackConn((preSimSignal or RunService.Heartbeat):Connect(preStep))
+trackConn((preSimSignal or RunService.Heartbeat):Connect(function()
+    local ok, err = xpcall(preStep, debug.traceback)
+    if not ok then
+        Runtime.lastErr = "preStep: " .. tostring(err)
+        if Runtime.lastErrPrint ~= Runtime.lastErr then
+            Runtime.lastErrPrint = Runtime.lastErr
+            warn("[AntiFling] " .. Runtime.lastErr)
+        end
+    end
+end))
 
 local function onDescendantAdded(inst)
     if inst:IsA("Humanoid") then
