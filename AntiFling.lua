@@ -253,6 +253,7 @@ local CONFIG = {
     SpearSampleInterval = 0.03,  -- per-part sample throttle for SLOW parts (new
                                  -- parts and any part once seen moving fast are
                                  -- sampled every frame instead)
+    SpearFreshWindow = 0.35,     -- seconds a newly watched part is sampled every frame
     SpearMaxParts = 512,         -- query cap (128 saturated in NDS: 291 parts in the live 96x72x96 box)
     SpearMinSpeed = 50,          -- unanchored part speed (studs/s) inside the box
                                   -- that ghosts it before the physics step runs
@@ -271,6 +272,9 @@ local CONFIG = {
     GhostAllContactMargin = 4.5, -- kept for spawned-part queue checks; box parts ghost on sight
     GhostAllMaxSpeedForSupport = 0.5, -- support stays solid below this speed (studs/s); a moving slab is a threat
     GhostAllMinSupportSpan = 6,    -- floor/ramp must be at least this wide to count
+    AttackGhostRadius = 44,       -- expanded near box while a targeted-part fling is active
+    AttackGhostHeight = 28,       -- expanded near box half-height while a fling is active
+    AttackHotHold = 1.5,          -- seconds the expanded shell stays after a block or fast part sighting
                                    -- as standing support; smaller props always ghost
 
     -- tpua / disaster follower stop guard: Infinite Yield's `tpua <player>`
@@ -444,12 +448,15 @@ local stats = {
     preFreezes = 0, -- incoming unanchored assemblies pre-emptively anchored before contact
     flingRescues = 0, -- catastrophic out-of-bounds states snapped back to anchor
     flingRespawns = 0, -- character kills forced because no anchor held
+    flingWelds = 0, -- foreign joints/constraints welded onto YOUR character and cut
+    preBlocks = 0, -- fling spikes caught in the pre-physics guard
 }
 
 local cached = {char = nil, hum = nil, root = nil}
 local lastSafe = nil -- {cframe, vel, ang} from the last non-spike frame
 local prevVel = nil
 local armedUntil = 0
+local attackHotUntil = 0 -- targeted-part fling active: expanded near ghost shell
 local suspectNearUntil = 0 -- a foreign character within DetectRadius (any speed)
 local lastForeignRootCF = setmetatable({}, {__mode = "k"}) -- player -> {cf=, at=} for displacement arming
 local prevJumpPos, prevJumpAt = nil, nil -- last heartbeat root position/time for the jump guard
@@ -580,14 +587,23 @@ local function resetGhostSweep()
 end
 
 local function watchChar(char)
-    if watchedChars[char] then return end
-    watchedChars[char] = true
+    local rec = watchedChars[char]
+    if rec then return rec end
+    rec = {parts = {}, seen = setmetatable({}, {__mode = "k"})}
+    watchedChars[char] = rec
     trackConn(char.DescendantAdded:Connect(function(desc)
-        if CONFIG.Enabled and CONFIG.GhostPlayers and desc:IsA("BasePart") and not ghosted[desc] then
-            ghostQueueLen = ghostQueueLen + 1
-            ghostQueue[ghostQueueLen] = desc
+        if desc:IsA("BasePart") then
+            if not rec.seen[desc] then
+                rec.seen[desc] = true
+                rec.parts[#rec.parts + 1] = desc
+            end
+            if CONFIG.Enabled and CONFIG.GhostPlayers and not ghosted[desc] then
+                ghostQueueLen = ghostQueueLen + 1
+                ghostQueue[ghostQueueLen] = desc
+            end
         end
     end))
+    return rec
 end
 
 local function sweepGhostPlayers()
@@ -596,7 +612,7 @@ local function sweepGhostPlayers()
         if other ~= player then
             local char = other.Character
             if char then
-                watchChar(char)
+                local rec = watchChar(char)
                 -- walk each character once: DescendantAdded covers everything
                 -- that arrives later. The old 20 s re-walk walked a rig every
                 -- second across a 20-player server (14.8 ms worst here) for
@@ -607,9 +623,15 @@ local function sweepGhostPlayers()
                         -- BasePart gate here, not in the drain: a rig is 60-100
                         -- descendants of which ~15 are parts, and the old code
                         -- pushed Humanoids, scripts and sounds into the queue
-                        if desc:IsA("BasePart") and not ghosted[desc] then
-                            ghostQueueLen = ghostQueueLen + 1
-                            ghostQueue[ghostQueueLen] = desc
+                        if desc:IsA("BasePart") then
+                            if not rec.seen[desc] then
+                                rec.seen[desc] = true
+                                rec.parts[#rec.parts + 1] = desc
+                            end
+                            if not ghosted[desc] then
+                                ghostQueueLen = ghostQueueLen + 1
+                                ghostQueue[ghostQueueLen] = desc
+                            end
                         end
                     end
                 end
@@ -630,49 +652,52 @@ end
 -- happened nothing ever looked again. Only rigs within 40 studs are re-checked,
 -- so the cost is one or two characters at 10 Hz.
 local lastCloseGhost = 0
+Runtime.cachedPlayerRoots = {}
+Runtime.refreshPlayerRoots = nil
 
 local function reassertCloseGhosts(myPos)
-    for _, other in ipairs(Players:GetPlayers()) do
-        if other ~= player and other.Character then
-            local r = other.Character:FindFirstChild("HumanoidRootPart")
-            if r and (r.Position - myPos).Magnitude < 40 then
-                -- direct children only. GetDescendants here measured 19.4 ms of
-                -- CPU at 10 Hz on this client (AntiFling.perf), which is a full
-                -- frame every time it ran -- the periodic stutter in the map.
-                -- A rig's own parts are children; an accessory carries its part
-                -- in a Handle child, so those are read one level down.
-                local parts = other.Character:GetChildren()
-                local n = #parts
-                for i = 1, n do
-                    local d = parts[i]
-                    if d:IsA("BasePart") then
-                        if d.Anchored then
-                            restoreGhostedPart(d)
-                        elseif d.CanCollide or d.CanTouch then
-                            if not ghosted[d] then
-                                ghosted[d] = {collide = d.CanCollide, touch = d.CanTouch}
-                            end
-                            pcall(writeNoCollide, d)
-                            stats.ghostReassert = stats.ghostReassert + 1
-                        end
-                    elseif d:IsA("Model") then
-                        local h = d:FindFirstChild("Handle")
-                        if h and h:IsA("BasePart") then
-                            if h.Anchored then
-                                restoreGhostedPart(h)
-                            elseif h.CanCollide or h.CanTouch then
-                                if not ghosted[h] then
-                                    ghosted[h] = {collide = h.CanCollide, touch = h.CanTouch}
+    Runtime.refreshPlayerRoots()
+    local now = os.clock()
+    local outerDue = (now - lastCloseGhost) >= 0.2
+    for _, entry in ipairs(Runtime.cachedPlayerRoots) do
+        local r = entry.root
+        if r and r.Parent then
+            local dx, dy, dz = r.Position.X - myPos.X, r.Position.Y - myPos.Y, r.Position.Z - myPos.Z
+            local d2 = dx * dx + dy * dy + dz * dz
+            if d2 < 1600 then
+                -- very close attackers are re-checked every pre-physics frame;
+                -- the 16-40 ring at 5 Hz so a crowd stays cheap
+                if d2 < 256 or outerDue then
+                    local other = entry.player
+                    local ochar = other and other.Character
+                    local rec = ochar and watchedChars[ochar]
+                    local parts = rec and rec.parts
+                    if parts then
+                        local n = #parts
+                        local keep = 0
+                        for i = 1, n do
+                            local d = parts[i]
+                            if d.Parent then
+                                keep = keep + 1
+                                parts[keep] = d
+                                if d.Anchored then
+                                    restoreGhostedPart(d)
+                                elseif d.CanCollide or d.CanTouch then
+                                    if not ghosted[d] then
+                                        ghosted[d] = {collide = d.CanCollide, touch = d.CanTouch}
+                                    end
+                                    pcall(writeNoCollide, d)
+                                    stats.ghostReassert = stats.ghostReassert + 1
                                 end
-                                pcall(writeNoCollide, h)
-                                stats.ghostReassert = stats.ghostReassert + 1
                             end
                         end
+                        for i = keep + 1, n do parts[i] = nil end
                     end
                 end
             end
         end
     end
+    if outerDue then lastCloseGhost = now end
 end
 
 local function ghostedCount()
@@ -815,6 +840,49 @@ local function isMapPart(part)
     return result
 end
 
+-- Standing support must actually be stationary: a map slab driven by CFrame
+-- can report zero velocity and still be used as a moving platform to throw the
+-- player. Track CFrame displacement between calls; real motion disqualifies it
+-- from the solid exception for a short window so every caller agrees this frame.
+Runtime.supportMotion = setmetatable({}, {__mode = "k"})
+Runtime.markSupportFast = function(part, now)
+    local rec = Runtime.supportMotion[part]
+    if not rec then
+        local cf = part.CFrame
+        rec = {pos = cf.Position, cf = cf, at = now, fastUntil = 0}
+        Runtime.supportMotion[part] = rec
+    end
+    rec.fastUntil = now + 0.25
+    return true
+end
+Runtime.supportIsMoving = function(part)
+    local now = os.clock()
+    local rec = Runtime.supportMotion[part]
+    if rec and rec.fastUntil and now < rec.fastUntil then return true end
+    local maxSp = CONFIG.GhostAllMaxSpeedForSupport
+    local lv = part.AssemblyLinearVelocity
+    if lv:Dot(lv) > maxSp * maxSp then return Runtime.markSupportFast(part, now) end
+    local av = part.AssemblyAngularVelocity
+    if av.Magnitude * math.max(part.Size.X, part.Size.Y, part.Size.Z) > maxSp then
+        return Runtime.markSupportFast(part, now)
+    end
+    local cf = part.CFrame
+    if not rec then
+        Runtime.supportMotion[part] = {pos = cf.Position, cf = cf, at = now, fastUntil = 0}
+        return false
+    end
+    local dt = now - rec.at
+    if dt < 0.004 then return false end
+    local moved = (cf.Position - rec.pos).Magnitude
+    local rot = (cf.LookVector - rec.cf.LookVector).Magnitude
+    rec.pos, rec.cf, rec.at = cf.Position, cf, now
+    if (moved / dt) > maxSp
+        or (rot / dt * math.max(part.Size.X, part.Size.Y, part.Size.Z)) > maxSp then
+        rec.fastUntil = now + 0.25
+        return true
+    end
+    return false
+end
 local function isStandingSupport(part, rootPos)
     -- Only a real map floor slab under the character's feet may stay solid:
     -- the unanchored Sand/Road/Floor/Deck tiles the game itself walks on.
@@ -836,11 +904,7 @@ local function isStandingSupport(part, rootPos)
     if math.abs(lp.X) > sx + 2.5 or math.abs(lp.Z) > sz + 2.5 then return false end
     local above = (lp.Y - sy) * upY
     if above < -0.5 or above > 6 then return false end
-    local maxSp = CONFIG.GhostAllMaxSpeedForSupport
-    local lv = part.AssemblyLinearVelocity
-    if lv:Dot(lv) > maxSp * maxSp then return false end
-    local av = part.AssemblyAngularVelocity
-    if av.Magnitude * math.max(part.Size.X, part.Size.Y, part.Size.Z) > maxSp then return false end
+    if Runtime.supportIsMoving(part) then return false end
     return true
 end
 
@@ -964,6 +1028,7 @@ local perf = {
     preHold = 0, preFreeze = 0,
     preNear = 0, preHot = 0, preQueue = 0, preScan = 0,
     preScanQ = 0, preScanWide = 0, preScanPin = 0,
+    motion = 0, joints = 0,
 }
 local perfSum = {}
 local perfFrames = 0
@@ -1189,7 +1254,7 @@ local function zeroPartMotion(part)
     part.AssemblyAngularVelocity = Vector3.zero
 end
 
-local cachedPlayerRoots = {} -- {player=, root=} refreshed at 2 Hz by updateArmed
+Runtime.cachedPlayerRoots = {} -- {player=, root=} refreshed at 2 Hz by updateArmed
 
 -- True when another player's root is inside/near this part. Pinning a hazard
 -- around somebody else is what froze other players; hazards near anyone but
@@ -1197,7 +1262,7 @@ local cachedPlayerRoots = {} -- {player=, root=} refreshed at 2 Hz by updateArme
 local function nearOtherPlayer(pos, radius)
     local r2 = radius * radius
     local px, py, pz = pos.X, pos.Y, pos.Z
-    for _, entry in ipairs(cachedPlayerRoots) do
+    for _, entry in ipairs(Runtime.cachedPlayerRoots) do
         local r = entry.root
         if r and r.Parent then
             local rp = r.Position
@@ -2582,7 +2647,7 @@ end
 -- a top frame cost in crowded servers; roots barely move between refreshes
 local lastRootsRefresh = 0
 
-local function refreshPlayerRoots()
+Runtime.refreshPlayerRoots = function()
     local now = os.clock()
     if lastRootsRefresh > 0 and (now - lastRootsRefresh) < 0.5 then return end
     lastRootsRefresh = now
@@ -2597,7 +2662,7 @@ local function refreshPlayerRoots()
             end
         end
     end
-    cachedPlayerRoots = list
+    Runtime.cachedPlayerRoots = list
     queryFilterChars = chars
     queryFilterVersion = queryFilterVersion + 1
 end
@@ -2611,9 +2676,9 @@ local function updateArmed(myRoot)
     local now = os.clock()
     if (now - lastArmedAt) < ARMED_INTERVAL then return end
     lastArmedAt = now
-    refreshPlayerRoots()
+    Runtime.refreshPlayerRoots()
     local myPos = myRoot.Position
-    for _, entry in ipairs(cachedPlayerRoots) do
+    for _, entry in ipairs(Runtime.cachedPlayerRoots) do
         local other = entry.player
         local oRoot = entry.root
         if oRoot and oRoot.Parent then
@@ -3100,6 +3165,16 @@ local function spearStep(myChar, myRoot)
     local myPos = myRoot.Position
     local myX, myY, myZ = myPos.X, myPos.Y, myPos.Z
 
+    -- while a targeted-part fling is active (a block, an aimed mover, or a
+    -- fast part sighting) widen both shells and refresh the wide box every
+    -- frame; the normal 16-stud near box lets a 500+ studs/s part cross from
+    -- outside it to contact inside one physics step between queries
+    local attackHot = now < attackHotUntil
+    local nearRadius = attackHot and CONFIG.AttackGhostRadius or CONFIG.GhostAllRadius
+    local nearHeight = attackHot and CONFIG.AttackGhostHeight or CONFIG.GhostAllHeight
+    local wideRadius = attackHot and math.max(CONFIG.SpearRange, 64) or CONFIG.SpearRange
+    local wideHeight = attackHot and math.max(CONFIG.SpearHeight, 44) or CONFIG.SpearHeight
+
     -- wide refresh: collect every unanchored part inside the watch box.
     -- In a storm the watch list is full of falling map debris (hundreds of
     -- parts) and refreshing it every 0.07 s was the single biggest script
@@ -3107,6 +3182,7 @@ local function spearStep(myChar, myRoot)
     -- frame, so a slower wide refresh loses no fast attacker.
     local queryInterval = stormActive and math.max(CONFIG.SpearQueryInterval, 0.16)
         or CONFIG.SpearQueryInterval
+    if attackHot then queryInterval = 0.03 end
     local sampleInterval = stormActive and math.max(CONFIG.SpearSampleInterval, 0.06)
         or CONFIG.SpearSampleInterval
     local tq = os.clock()
@@ -3124,7 +3200,7 @@ local function spearStep(myChar, myRoot)
         end
         local okQ, fresh = pcall(function()
             return workspace:GetPartBoundsInBox(myRoot.CFrame,
-                Vector3.new(CONFIG.SpearRange * 2, CONFIG.SpearHeight * 2, CONFIG.SpearRange * 2),
+                Vector3.new(wideRadius * 2, wideHeight * 2, wideRadius * 2),
                 spearQueryParams)
         end)
         if okQ and type(fresh) == "table" then
@@ -3154,9 +3230,9 @@ local function spearStep(myChar, myRoot)
     -- query ticks, so a part that is spawned and driven at you on the same
     -- heartbeat is already watched before the physics step that moves it
     if #spearNewQueue > 0 then
-        local hr = CONFIG.SpearRange + 16
+        local hr = wideRadius + 16
         local hr2 = hr * hr
-        local hh = CONFIG.SpearHeight + 16
+        local hh = wideHeight + 16
         for i = 1, #spearNewQueue do
             local part = spearNewQueue[i]
             if part.Parent and not part.Anchored and not spearWatch[part]
@@ -3170,9 +3246,9 @@ local function spearStep(myChar, myRoot)
                         -- no speed requirement, no waiting on the 0.06 s near
                         -- query refresh. The slow floor under the feet is the
                         -- one exception that stays solid.
-                        local inNearBox = math.abs(ddx) <= CONFIG.GhostAllRadius
-                            and math.abs(ddy) <= CONFIG.GhostAllHeight
-                            and math.abs(ddz) <= CONFIG.GhostAllRadius
+                        local inNearBox = math.abs(ddx) <= nearRadius
+                            and math.abs(ddy) <= nearHeight
+                            and math.abs(ddz) <= nearRadius
                         if inNearBox then
                             if not isStandingSupport(part, myPos) then
                                 ghostLoosePart(part, now, true)
@@ -3228,7 +3304,7 @@ local function spearStep(myChar, myRoot)
         end
         local okN, nearFresh = pcall(function()
             return workspace:GetPartBoundsInBox(myRoot.CFrame,
-                Vector3.new(CONFIG.GhostAllRadius * 2, CONFIG.GhostAllHeight * 2, CONFIG.GhostAllRadius * 2),
+                Vector3.new(nearRadius * 2, nearHeight * 2, nearRadius * 2),
                 speckNearParams)
         end)
         -- Merge by stamp instead of replacing the whole watch every query: a
@@ -3247,8 +3323,10 @@ local function spearStep(myChar, myRoot)
             -- near the player is listed. When saturated, sweep a tight core
             -- box so the parts closest to the character are never crowded out.
             if #nearFresh >= speckNearParams.MaxParts then
-                local coreR = CONFIG.GhostAllRadius * 0.6
-                local coreH = CONFIG.GhostAllHeight * 0.6
+                -- core box stays inside the touch radius even when the outer
+                -- shell is enlarged during an active targeted fling
+                local coreR = math.min(nearRadius * 0.6, 10)
+                local coreH = math.min(nearHeight * 0.6, 8)
                 local okC, coreFresh = pcall(function()
                     return workspace:GetPartBoundsInBox(myRoot.CFrame,
                         Vector3.new(coreR * 2, coreH * 2, coreR * 2), speckCoreParams)
@@ -3280,9 +3358,9 @@ local function spearStep(myChar, myRoot)
             else
                 local pp = part.Position
                 local half = part.Size.Magnitude * 0.5 + 2
-                if math.abs(pp.X - myX) > CONFIG.GhostAllRadius + half
-                    or math.abs(pp.Y - myY) > CONFIG.GhostAllHeight + half
-                    or math.abs(pp.Z - myZ) > CONFIG.GhostAllRadius + half then
+                if math.abs(pp.X - myX) > nearRadius + half
+                    or math.abs(pp.Y - myY) > nearHeight + half
+                    or math.abs(pp.Z - myZ) > nearRadius + half then
                     nearWatch[part] = nil
                 else
                     local g = looseGhosted[part]
@@ -3392,18 +3470,35 @@ local function spearStep(myChar, myRoot)
                 rec.fast = false
             end
             if movingThreat then
+                -- aimed-closing test: a part driven at the player keeps the
+                -- expanded shell hot even when it approaches at moderate speed
+                local rdx, rdy, rdz = myX - pos.X, myY - pos.Y, myZ - pos.Z
+                local rdist2 = rdx * rdx + rdy * rdy + rdz * rdz
+                local vx, vy, vz = lx, ly, lz
+                if lin2 < 1 and dt > 0.0005 then
+                    local inv = 1 / dt
+                    vx, vy, vz = dx * inv, dy * inv, dz * inv
+                end
+                local vmag2 = vx * vx + vy * vy + vz * vz
+                local aimed = false
+                if rdist2 > 0.01 and vmag2 > 0.01 and rdist2 < 6400 then
+                    local rdist = math.sqrt(rdist2)
+                    local vmag = math.sqrt(vmag2)
+                    if (rdx * vx + rdy * vy + rdz * vz) / (rdist * vmag) > 0.75 then
+                        aimed = true
+                    end
+                end
+                if spinSpeed >= CONFIG.SpearMinSpeed and rdist2 < 1024 then
+                    aimed = true
+                end
+                if aimed then
+                    attackHotUntil = math.max(attackHotUntil, now + CONFIG.AttackHotHold)
+                end
                 local g0 = os.clock()
                 ghostLoosePart(part, now, true, math.max(speed, spinSpeed))
                 ghostTime = ghostTime + (os.clock() - g0)
                 anyThreat = true
                 if speed >= CONFIG.FastThreatSpeed or spinSpeed >= CONFIG.FastThreatSpeed then
-                    -- velocity vector, or displacement direction when a
-                    -- CFrame-driven part reads zero velocity
-                    local vx, vy, vz = lx, ly, lz
-                    if lin2 < 1 and dt > 0.0005 then
-                        local inv = 1 / dt
-                        vx, vy, vz = dx * inv, dy * inv, dz * inv
-                    end
                     -- in a storm, map debris thrown by a tornado/volcano
                     -- routinely exceeds these speeds; it is still ghosted as a
                     -- moving threat, but must not keep the wide fast-attack
@@ -3493,6 +3588,255 @@ local function recordSafe(root, vel, ang)
     lastSafe = {cframe = root.CFrame, vel = vel, ang = ang}
 end
 
+-- Cut any joint/constraint that ties a part of YOUR character to a part
+-- outside it (fling scripts weld a spinning unanchored part onto the victim's
+-- root; ghosting does not stop a weld, the constraint has to go). Native rig
+-- joints and tools/accessories are descendants of the character, so both
+-- endpoints are inside and they are left alone. Seated characters keep their
+-- seat weld.
+Runtime.cutForeignJoint = function(j, myChar, now, seen)
+    if not j then return end
+    if seen then
+        if seen[j] == "done" then return end
+        seen[j] = "done"
+    end
+    local p0, p1 = nil, nil
+    if j:IsA("JointInstance") or j:IsA("WeldConstraint") then
+        local ok = pcall(function() p0, p1 = j.Part0, j.Part1 end)
+        if not ok then return end
+    elseif j:IsA("Constraint") then
+        local ok = pcall(function()
+            p0 = j.Attachment0 and j.Attachment0.Parent or nil
+            p1 = j.Attachment1 and j.Attachment1.Parent or nil
+        end)
+        if not ok then return end
+    else
+        return
+    end
+    if not p0 or not p1 then return end
+    local in0 = p0:IsDescendantOf(myChar)
+    local in1 = p1:IsDescendantOf(myChar)
+    if in0 == in1 then return end -- both ours (native rig/tool) or both foreign
+    local disabled = false
+    pcall(function()
+        j.Enabled = false
+        disabled = (j.Enabled == false)
+    end)
+    if not disabled then pcall(function() j:Destroy() end) end
+    stats.flingWelds = stats.flingWelds + 1
+    if CONFIG.Verbose and (now - stats.lastWarnAt) > 1 then
+        stats.lastWarnAt = now
+        warn(string.format("[AntiFling] cut foreign joint %s on your character", tostring(j.ClassName)))
+    end
+end
+
+-- Every pre-physics frame: only the root's own joints/attachment constraints.
+-- A weld a fling script parents in Workspace with Part1 = your root never shows
+-- up in a character descendant scan; root:GetJoints() sees it immediately.
+Runtime.stripRootJoints = function(myChar, hum, root)
+    if not myChar or not root or not root.Parent then return end
+    if hum and hum.Sit then return end
+    local now = os.clock()
+    local okJ, joints = pcall(function() return root:GetJoints() end)
+    if okJ and type(joints) == "table" then
+        for i = 1, #joints do Runtime.cutForeignJoint(joints[i], myChar, now, nil) end
+    end
+    local kids = root:GetChildren()
+    for i = 1, #kids do
+        local ch = kids[i]
+        if ch:IsA("Attachment") then
+            local okC, cons = pcall(function() return ch:GetConstraints() end)
+            if okC and type(cons) == "table" then
+                for k = 1, #cons do Runtime.cutForeignJoint(cons[k], myChar, now, nil) end
+            end
+        end
+    end
+end
+
+Runtime.stripForeignJoints = function(myChar, hum)
+    if not myChar or not myChar.Parent then return end
+    local now = os.clock()
+    local jg = Runtime.jointGuard
+    if not jg then
+        jg = {nextAt = 0}
+        Runtime.jointGuard = jg
+    end
+    if now < jg.nextAt then return end
+    jg.nextAt = now + 0.2
+    if hum and hum.Sit then return end
+    local seen = {}
+    local desc = myChar:GetDescendants()
+    for i = 1, #desc do
+        local d = desc[i]
+        if d:IsA("BasePart") then
+            local okJ, joints = pcall(function() return d:GetJoints() end)
+            if okJ and type(joints) == "table" then
+                for k = 1, #joints do Runtime.cutForeignJoint(joints[k], myChar, now, seen) end
+            end
+        elseif d:IsA("Attachment") then
+            local okC, cons = pcall(function() return d:GetConstraints() end)
+            if okC and type(cons) == "table" then
+                for k = 1, #cons do Runtime.cutForeignJoint(cons[k], myChar, now, seen) end
+            end
+        end
+    end
+end
+
+-- Pre-physics root guard. A body-fling applied on RenderStepped/Stepped/Heartbeat
+-- can spike velocity and move the root between two heartbeats, so the same
+-- extreme caps and displacement rules run again here before the solver reads
+-- them. Also clamps to the armed caps whenever a foreign character is within
+-- 20 studs, so contact drag never builds into a throw.
+Runtime.preMotionGuard = function(myChar, hum, root)
+    local mg = Runtime.motionGuard
+    if not mg then
+        mg = {pos = nil, at = 0, jumpAt = 0, jumpCount = 0}
+        Runtime.motionGuard = mg
+    end
+    local now = os.clock()
+    local pos = root.Position
+    local vel = root.AssemblyLinearVelocity
+    local ang = root.AssemblyAngularVelocity
+    local prevPos = mg.pos
+    local prevAt = mg.at
+    local dt = prevPos and (now - prevAt) or 0
+    local moved = prevPos and (pos - prevPos).Magnitude or 0
+    mg.pos, mg.at = pos, now
+    if now <= selfMoveUntil or G.__FlashbackActive == true then return end
+    local sit = hum and hum.Sit
+    if sit then return end
+    local capH, capU, capD, capA = CONFIG.MaxHorizontalSpeed, CONFIG.MaxUpSpeed,
+        CONFIG.MaxDownSpeed, CONFIG.MaxAngularSpeed
+    local horiz = Vector3.new(vel.X, 0, vel.Z).Magnitude
+    local angMag = ang.Magnitude
+    local clickOK = CONFIG.ClickTeleportAllow
+        and (now - lastClickAt) <= CONFIG.ClickTeleportWindow
+    local teleporting = clickOK or now < teleportGuardOff
+
+    local function rollback(kind, lockChain)
+        stats.blocks = stats.blocks + 1
+        stats.preBlocks = stats.preBlocks + 1
+        stats.lastBlockAt = now
+        stats.lastBlockKind = kind
+        stats.lastBlockVel = vel
+        -- a blocked spike or teleport means someone is actively attacking:
+        -- keep the expanded ghost shell and fast scans hot instead of cooling
+        attackHotUntil = math.max(attackHotUntil, now + CONFIG.AttackHotHold)
+        fastAlertUntil = math.max(fastAlertUntil, now + CONFIG.FastAlertHold)
+        spearAlertUntil = math.max(spearAlertUntil, now + CONFIG.SpearAlertHold)
+        armedUntil = math.max(armedUntil, now + CONFIG.ArmedDuration)
+        local safeVel = clampVelocity(lastSafe and lastSafe.vel or Vector3.zero,
+            capH, capU, capD)
+        local safeAng = clampAngular(lastSafe and lastSafe.ang or Vector3.zero, capA)
+        if lastSafe and lastSafe.cframe then
+            root.CFrame = lastSafe.cframe
+        end
+        root.AssemblyLinearVelocity = safeVel
+        root.AssemblyAngularVelocity = safeAng
+        prevVel = safeVel
+        prevJumpPos, prevJumpAt = root.Position, now
+        mg.pos = root.Position
+        if lockChain then
+            -- stay locked while the teleport loop keeps landing: resetting the
+            -- count to 0 allowed two more jumps every block (net 8+ studs/frame)
+            mg.jumpAt = now
+            mg.jumpCount = CONFIG.TeleportRepeatJumps
+        else
+            mg.jumpCount = 0
+        end
+    end
+
+    if horiz > capH or vel.Y > capU or vel.Y < -capD or angMag > capA then
+        local kind = "pre-horizontal"
+        if horiz <= capH then
+            if vel.Y > capU then kind = "pre-up"
+            elseif vel.Y < -capD then kind = "pre-down"
+            else kind = "pre-spin" end
+        end
+        rollback(kind)
+        return
+    end
+
+    local fastStep = dt > 0.001 and dt < 0.25 and not teleporting
+        and (moved > CONFIG.TeleportGuardDistance
+            or (moved > 6 and (moved / dt) > 500)
+            -- smooth external CFrame drag (8 studs/frame at 60 fps read 480
+            -- studs/s, under the hard rate gate; at 8.0 exactly it also sits
+            -- on the JumpMinDelta boundary) still leaves velocity behind: same
+            -- unexplained-rate test the heartbeat jump guard uses
+            or (moved > 6
+                and (moved / dt - vel.Magnitude) > CONFIG.JumpUnexplainedRate))
+    if fastStep then
+        local blocked = not inMapBounds(pos)
+        Runtime.refreshPlayerRoots()
+        if not blocked and prevPos then
+            -- a foreign character right on top of where we were and moving =
+            -- a body-fling rider; block the first throw, not the third
+            for _, entry in ipairs(Runtime.cachedPlayerRoots) do
+                local orr = entry.root
+                if orr and orr.Parent and not orr.Anchored then
+                    local d = (orr.Position - prevPos).Magnitude
+                    if d < 18 then
+                        local ov = orr.AssemblyLinearVelocity.Magnitude
+                        local oa = orr.AssemblyAngularVelocity.Magnitude
+                        if ov > 30 or oa > 10 then
+                            blocked = true
+                            break
+                        end
+                    end
+                end
+            end
+        end
+        if not blocked then
+            if (now - mg.jumpAt) <= CONFIG.TeleportRepeatWindow then
+                mg.jumpCount = mg.jumpCount + 1
+            else
+                mg.jumpCount = 1
+            end
+            mg.jumpAt = now
+            if mg.jumpCount >= CONFIG.TeleportRepeatJumps then blocked = true end
+        end
+        if blocked then
+            rollback("pre-teleport", true)
+            return
+        end
+    end
+
+    -- close foreign rider: clamp to the armed caps before physics reads us
+    local riderNear = false
+    Runtime.refreshPlayerRoots()
+    for _, entry in ipairs(Runtime.cachedPlayerRoots) do
+        local orr = entry.root
+        if orr and orr.Parent and not orr.Anchored then
+            local dx, dy, dz = orr.Position.X - pos.X, orr.Position.Y - pos.Y, orr.Position.Z - pos.Z
+            if (dx * dx + dy * dy + dz * dz) < 400 then
+                riderNear = true
+                break
+            end
+        end
+    end
+    if riderNear then
+        if horiz > CONFIG.ArmedHorizontalSpeed or vel.Y > CONFIG.ArmedUpSpeed
+            or vel.Y < -CONFIG.ArmedDownSpeed or angMag > CONFIG.ArmedAngularSpeed then
+            local cH = math.min(capH, CONFIG.ArmedHorizontalSpeed)
+            local cU = math.min(capU, CONFIG.ArmedUpSpeed)
+            local cD = math.min(capD, CONFIG.ArmedDownSpeed)
+            local cA = math.min(capA, CONFIG.ArmedAngularSpeed)
+            local cv = clampVelocity(vel, cH, cU, cD)
+            local ca = clampAngular(ang, cA)
+            root.AssemblyLinearVelocity = cv
+            root.AssemblyAngularVelocity = ca
+            stats.preBlocks = stats.preBlocks + 1
+            stats.lastBlockKind = "pre-rider-clamp"
+            stats.lastBlockVel = vel
+            prevVel = cv
+            attackHotUntil = math.max(attackHotUntil, now + CONFIG.AttackHotHold)
+            fastAlertUntil = math.max(fastAlertUntil, now + CONFIG.FastAlertHold)
+            spearAlertUntil = math.max(spearAlertUntil, now + CONFIG.SpearAlertHold)
+        end
+    end
+end
+
 local function onHeartbeat()
     perfFrames = perfFrames + 1
     if not Runtime.alive then return end
@@ -3579,13 +3923,6 @@ local function onHeartbeat()
         else
             teleportHoldUntil, teleportHoldCF = 0, nil
         end
-    end
-
-    if CONFIG.GhostPlayers and (os.clock() - lastCloseGhost) >= 0.5 then
-        lastCloseGhost = os.clock()
-        local tc = os.clock()
-        reassertCloseGhosts(root.Position)
-        mark("closeGhost", tc)
     end
 
     if CONFIG.FreezeEnabled or CONFIG.StopIncomingGuard then
@@ -4149,7 +4486,7 @@ local API = {
     end,
     stats = function()
         return string.format(
-            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s tpSeen=%d shieldHidden=%d storm=%s stormParts=%d fast=%s fastParts=%d fastAlerts=%d stops=%d stopThreats=%d stopAlerts=%d spear=%s spearParts=%d spearAlerts=%d preFreezes=%d preHeld=%d preHot=%d flingRescues=%d flingRespawns=%d",
+            "enabled=%s blocks=%d lastKind=%s lastBlockVel=%s armed=%s ghost=%s ghostedParts=%d looseGhosted=%d looseMax=%.0f looseParts=%d freezes=%d bodySkips=%d bodyUnstuck=%d ghostReassert=%d reject=%s tpSeen=%d shieldHidden=%d storm=%s stormParts=%d fast=%s fastParts=%d fastAlerts=%d stops=%d stopThreats=%d stopAlerts=%d spear=%s spearParts=%d spearAlerts=%d preFreezes=%d preHeld=%d preHot=%d flingRescues=%d flingRespawns=%d welds=%d preBlocks=%d",
             tostring(CONFIG.Enabled), stats.blocks, stats.lastBlockKind,
             tostring(stats.lastBlockVel), tostring(os.clock() <= armedUntil),
             tostring(CONFIG.GhostPlayers and CONFIG.Enabled), ghostedCount(), looseGhostedCount(),
@@ -4161,7 +4498,8 @@ local API = {
             tostring(os.clock() < spearAlertUntil), spearWatchedNum, stats.spearAlerts,
             stats.preFreezes, PreFreeze.frozenNum,
             PreFreeze.hotNum,
-            stats.flingRescues, stats.flingRespawns)
+            stats.flingRescues, stats.flingRespawns,
+            stats.flingWelds, stats.preBlocks)
     end,
     -- internal state, for catching a live fling that went through. The stats
     -- string only says what happened; this says which window was standing open
@@ -4184,10 +4522,10 @@ local API = {
         local f = math.max(1, perfFrames)
         local function avg(k) return (perfSum[k] or 0) * 1000 / f end
         local s = string.format(
-            "frames=%d avgMs/frame: ghostSweep=%.3f ghostDrain=%.3f release=%.3f closeGhost=%.3f armed=%.3f "
+            "frames=%d avgMs/frame: ghostSweep=%.3f ghostDrain=%.3f release=%.3f closeGhost=%.3f motion=%.3f joints=%.3f armed=%.3f "
                 .. "spear=%.3f(q%.3f nq%.3f nl%.3f loop%.3f ghost%.3f) stop=%.3f(q%.3f w%.3f) loose=%.3f(q%.3f w%.3f) freeze=%.3f(q%.3f w%.3f) hold=%.3f preFreeze=%.3f(near%.3f hot%.3f q%.3f scan%.3f[wide%.3f pin%.3f]) preHold=%.3f",
             perfFrames, avg("ghostSweep"), avg("ghostDrain"), avg("release"), avg("closeGhost"),
-            avg("armed"), avg("spear"),
+            avg("motion"), avg("joints"), avg("armed"), avg("spear"),
             avg("spQuery"), avg("spNearQuery"), avg("spNearLoop"), avg("spLoop"), avg("spGhost"),
             avg("stop"), avg("stopQuery"), avg("stopWalk"),
             avg("loose"), avg("looseQuery"), avg("looseWalk"),
@@ -4246,11 +4584,28 @@ trackConn(RunService.Heartbeat:Connect(onHeartbeat))
 
 local function preStep()
     if not Runtime.alive or not CONFIG.Enabled then return end
+    local myChar, hum, root = getLocal()
+    if not myChar or not root or not root.Parent or not hum or hum.Health <= 0 then return end
+    local tj = os.clock()
+    -- root joints/constraints every pre-physics frame: a weld parented in
+    -- workspace with Part1 = root never appears in a character scan and can
+    -- spin the whole rig before the 5 Hz descendant pass catches it
+    Runtime.stripRootJoints(myChar, hum, root)
+    Runtime.stripForeignJoints(myChar, hum)
+    mark("joints", tj)
+    local tmg = os.clock()
+    Runtime.preMotionGuard(myChar, hum, root)
+    mark("motion", tmg)
+    if CONFIG.GhostPlayers then
+        local tcg = os.clock()
+        -- every pre-physics frame: an attacker replays CanCollide=true on their
+        -- rig from their own client, so the 0.5 s heartbeat sweep loses the race
+        reassertCloseGhosts(root.Position)
+        mark("closeGhost", tcg)
+    end
     local wantPre = CONFIG.PreFreezeEnabled
     local wantSpear = CONFIG.SpearGuard or CONFIG.GhostAllUnanchored
     if not wantPre and not wantSpear then return end
-    local myChar, hum, root = getLocal()
-    if not root or not root.Parent or not hum or hum.Health <= 0 then return end
     if wantPre then
         local tp = os.clock()
         PreFreeze.step(myChar, root)
