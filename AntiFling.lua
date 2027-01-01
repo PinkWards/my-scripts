@@ -49,11 +49,13 @@
 -- collision writes only; no anchors, no teleports, no map edits.
 --
 -- Pre-emptive freeze: the same pre-physics watch predicts closest approach
--- for every unanchored part in range (map debris, props, spawned hazards)
--- and anchors the whole connected assembly before it can reach your root.
--- Each pin has a short hard hold and a cooldown, releases back to gravity
--- when it expires or you walk away, and falls back to ghosting when an
--- assembly is too big or the pin budget is spent.
+-- for every unanchored part in range (map debris, props, spawned hazards) and
+-- holds the whole connected assembly non-collide with its pose reset every
+-- frame before it can reach your root. The hold NEVER anchors a part: an
+-- anchored + non-collide part is an anchored-looking wall the player walks
+-- through. Each hold has a short hard hold and a cooldown, releases back to
+-- gravity when it expires or you walk away, and falls back to ghosting when an
+-- assembly is too big or the hold budget is spent.
 --
 -- Toggle: F9. Manual test: getgenv().AntiFling.selfTest()
 -- Stats: getgenv().AntiFling.stats()
@@ -156,17 +158,17 @@ local CONFIG = {
 
     -- pre-emptive freeze: any unanchored part (map debris, prop, spawned
     -- hazard, Super Ring part) whose surface is inside PreFreezeNearRadius is
-    -- frozen (anchored AND locally non-collide) immediately, and any part on a
-    -- collision course with your root inside PreFreezeRadius is frozen before
+    -- held non-collide immediately (never anchored), and any part on a
+    -- collision course with your root inside PreFreezeRadius is held before
     -- contact. Non-collide is essential: an attacker-owned part still receives
-    -- replicated CFrame updates even while locally anchored, and a solid
-    -- anchored part shoved into the character is itself a fling. Frozen parts
-    -- stay non-collide for the whole hold; player rigs and anything welded to
-    -- them are NEVER pinned. Runs in the pre-physics watch on its own bounded
-    -- scan, independent of storm mode: nearest/deadliest first, query capped
-    -- at PreFreezeMaxQueryParts, registry capped at PreFreezeMaxParts, pin
-    -- budget per scan. Oversize assemblies pin the threatening part alone (an
-    -- anchor fixes the whole local assembly); spent budget falls back to ghost.
+    -- replicated CFrame updates, and a solid part shoved into the character is
+    -- itself a fling; anchoring it instead left an anchored-looking ghost.
+    -- Player rigs and anything welded to them are NEVER held. Runs in the
+    -- pre-physics watch on its own bounded scan, independent of storm mode:
+    -- nearest/deadliest first, query capped at PreFreezeMaxQueryParts,
+    -- registry capped at PreFreezeMaxParts, hold budget per scan. Oversize
+    -- assemblies hold the threatening part alone. Spent budget falls back to
+    -- ghosting.
     PreFreezeEnabled = true,
     PreFreezeNearRadius = 20,     -- near-contact distance kept for the fast-path threat check
     PreFreezeRadius = 56,         -- max center distance for collision-course prediction
@@ -493,6 +495,18 @@ end
 local function writeCollide(part, collide, touch)
     part.CanCollide = collide
     part.CanTouch = touch
+end
+
+-- Anchored geometry is world geometry and must stay solid on this client.
+-- Any anchored part found non-collide (game-native decorative prop, or a ghost
+-- write that leaked before the server anchored it) is put back solid on sight.
+Runtime.solidifyAnchored = function(part)
+    if part and part.Parent and part.Anchored
+        and (not part.CanCollide or not part.CanTouch) then
+        pcall(writeCollide, part, true, true)
+        return true
+    end
+    return false
 end
 
 -- Restore a ghost record. An ANCHORED part is world geometry and must always
@@ -1000,7 +1014,9 @@ local function releaseFrozenBatch(limit)
             end
             done = done + 1
             if part.Parent then
-                pcall(function() part.Anchored = rec.origAnchored end)
+                if not isMapPart(part) then
+                    pcall(function() part.Anchored = rec.origAnchored end)
+                end
                 if isMapPart(part) then
                     pcall(writeCollide, part, true, true)
                 elseif rec.collide ~= nil then
@@ -1074,7 +1090,9 @@ local function restoreLooseGhosted()
         frozenParts[part] = nil
         stopPinned[part] = nil
         if rec and part.Parent then
-            pcall(function() part.Anchored = rec.origAnchored end)
+            if not isMapPart(part) then
+                pcall(function() part.Anchored = rec.origAnchored end)
+            end
             if isMapPart(part) then
                 pcall(writeCollide, part, true, true)
             elseif rec.collide ~= nil then
@@ -1082,15 +1100,14 @@ local function restoreLooseGhosted()
             end
         end
     end
-    -- release pre-emptive freeze pins back to gravity
+    -- release pre-emptive freeze holds back to gravity (no anchors are set)
     local pre = {}
     for part in pairs(PreFreeze.frozen) do table.insert(pre, part) end
     for _, part in ipairs(pre) do
         local rec = PreFreeze.frozen[part]
         PreFreeze.frozen[part] = nil
         if rec and part.Parent then
-            pcall(function() part.Anchored = rec.origAnchored end)
-            if isMapPart(part) then
+            if part.Anchored or isMapPart(part) then
                 pcall(writeCollide, part, true, true)
             elseif rec.collide ~= nil then
                 pcall(writeCollide, part, rec.collide, rec.touch)
@@ -1266,6 +1283,14 @@ local function pinPartProps(part, cf)
     part.AssemblyAngularVelocity = Vector3.zero
     part.CFrame = cf
 end
+-- PreFreeze holds a threatening part by zeroing motion and restoring its pose
+-- every frame WITHOUT anchoring it. Anchoring here left unanchored hazards as
+-- anchored + non-collide -- an anchored-looking part the player walked through.
+Runtime.holdPreFreezePart = function(part, cf)
+    part.AssemblyLinearVelocity = Vector3.zero
+    part.AssemblyAngularVelocity = Vector3.zero
+    part.CFrame = cf
+end
 local function zeroPartMotion(part)
     part.AssemblyLinearVelocity = Vector3.zero
     part.AssemblyAngularVelocity = Vector3.zero
@@ -1395,14 +1420,16 @@ local function tryPinPart(part, now, charSet, force)
                 neutralizePartMovers(cp, now)
             end
             pcall(pinPartProps, cp, origCF)
-            -- a pinned part is a solid frozen obstacle: restore its original
+            -- a pinned hazard is a solid frozen obstacle: restore its original
             -- collision if the loose guard had ghosted it (no noclip through
             -- frozen/anchored parts)
             local lrec = looseGhosted[cp]
             if lrec then
                 looseGhostedNum = math.max(0, looseGhostedNum - 1)
                 looseGhosted[cp] = nil
-                if cp.Parent then pcall(writeCollide, cp, lrec.collide, lrec.touch) end
+                if cp.Parent then pcall(writeCollide, cp, true, true) end
+            else
+                pcall(writeCollide, cp, true, true)
             end
         end
     end
@@ -1766,9 +1793,9 @@ function PreFreeze.tryPin(part, now, charSet)
                 }
                 PreFreeze.frozenNum = PreFreeze.frozenNum + 1
                 neutralizePartMovers(cp, now)
-                pcall(pinPartProps, cp, origCF)
-                -- frozen stays non-collide: replicated CFrame updates from an
-                -- attacker-owned part must never collide with the character
+                -- hold by pose reset, not by anchoring: an anchored + non-collide
+                -- part is an anchored-looking wall the player walks straight through
+                pcall(Runtime.holdPreFreezePart, cp, origCF)
                 pcall(writeNoCollide, cp)
                 pinned = pinned + 1
             end
@@ -1801,17 +1828,15 @@ function PreFreeze.hold(myRoot, hardRelease)
             table.insert(expired, part)
         elseif not enabled or now >= rec.expires then
             table.insert(expired, part)
-        elseif isMapPart(part) then
-            -- part was moved into map/world geometry (or the server anchored
-            -- it): never hold a map part pinned or non-collide
+        elseif part.Anchored or isMapPart(part) then
+            -- anchored by the server (map geometry) or moved into map/world
+            -- geometry: never hold or unanchor it; release and keep it solid
             table.insert(expired, part)
         elseif rootPos and (part.Position - rootPos).Magnitude
             > CONFIG.PreFreezeRadius + part.Size.Magnitude + 16 then
             table.insert(expired, part)
         else
-            if not part.Anchored then
-                pcall(pinPartProps, part, rec.cf)
-            end
+            pcall(Runtime.holdPreFreezePart, part, rec.cf)
             if part.CanCollide or part.CanTouch then
                 pcall(writeNoCollide, part)
             end
@@ -1824,38 +1849,33 @@ function PreFreeze.hold(myRoot, hardRelease)
         if rec then
             PreFreeze.cooldownUntil[part] = now + CONFIG.PreFreezeCooldown
             if part.Parent then
-                if isMapPart(part) then
-                    -- map/world geometry: undo our own pin and leave it solid
-                    pcall(function() part.Anchored = rec.origAnchored end)
+                if part.Anchored or isMapPart(part) then
+                    -- server anchored it: it is solid world geometry now
                     pcall(writeCollide, part, true, true)
+                elseif hardRelease or rec.collide == nil then
+                    if rec.collide ~= nil then
+                        releaseGhostedCollide(part, rec, false)
+                    end
                 else
-                    pcall(function() part.Anchored = rec.origAnchored end)
-                    if hardRelease or rec.collide == nil then
-                        if rec.collide ~= nil then
-                            releaseGhostedCollide(part, rec, part.Anchored)
+                    local nearRoot = rootPos
+                        and (part.Position - rootPos).Magnitude
+                            <= CONFIG.PreFreezeRadius + part.Size.Magnitude + 16
+                    -- Map/world geometry and the floor under the player's feet
+                    -- are never handed to the loose ghost on release: they go
+                    -- straight back to solid original collision.
+                    local keepGhost = nearRoot
+                        and not isMapPart(part)
+                        and not (rootPos and isStandingSupport(part, rootPos))
+                    if keepGhost then
+                        if not looseGhosted[part] then
+                            looseGhosted[part] = {
+                                collide = rec.collide, touch = rec.touch, lastSeen = now,
+                            }
+                            looseGhostedNum = looseGhostedNum + 1
                         end
+                        pcall(writeNoCollide, part)
                     else
-                        local nearRoot = rootPos
-                            and (part.Position - rootPos).Magnitude
-                                <= CONFIG.PreFreezeRadius + part.Size.Magnitude + 16
-                        -- Map/world geometry and the floor under the player's feet
-                        -- are never handed to the loose ghost on release: they go
-                        -- straight back to solid original collision.
-                        local keepGhost = nearRoot
-                            and not part.Anchored
-                            and not isMapPart(part)
-                            and not (rootPos and isStandingSupport(part, rootPos))
-                        if keepGhost then
-                            if not looseGhosted[part] then
-                                looseGhosted[part] = {
-                                    collide = rec.collide, touch = rec.touch, lastSeen = now,
-                                }
-                                looseGhostedNum = looseGhostedNum + 1
-                            end
-                            pcall(writeNoCollide, part)
-                        else
-                            releaseGhostedCollide(part, rec, part.Anchored)
-                        end
+                        releaseGhostedCollide(part, rec, false)
                     end
                 end
             end
@@ -1871,8 +1891,7 @@ function PreFreeze.releaseAll()
     for part, rec in pairs(PreFreeze.frozen) do
         PreFreeze.frozen[part] = nil
         if rec and part.Parent then
-            pcall(function() part.Anchored = rec.origAnchored end)
-            if isMapPart(part) then
+            if part.Anchored or isMapPart(part) then
                 pcall(writeCollide, part, true, true)
             elseif rec.collide ~= nil then
                 pcall(writeCollide, part, rec.collide, rec.touch)
@@ -2057,7 +2076,11 @@ local function scanStopIncoming(myChar, myRoot)
             local pinned = frozenParts[part]
             if part.Anchored then
                 -- anchored geometry dominates the box walk in a built-up map:
-                -- no ancestor/character walk for those parts at all
+                -- no ancestor/character walk for those parts at all, but a
+                -- non-collide anchored part is restored solid on sight
+                if not part.CanCollide or not part.CanTouch then
+                    Runtime.solidifyAnchored(part)
+                end
                 if pinned and stopPinned[part] then
                     -- still held: counted for the ON log
                     heldNow = heldNow + 1
@@ -2408,6 +2431,13 @@ local function scanLooseParts(myChar, myRoot)
     local pinBudget = CONFIG.FreezePinsPerScan
     local pinsPinned = 0
     for _, part in ipairs(looseParts) do
+        -- Anchored geometry is always solid world: if a non-collide anchored
+        -- part is in range (native decorative prop or a stale ghost write),
+        -- put it back solid. This is the part the player was walking through.
+        if part.Parent and part.Anchored
+            and (not part.CanCollide or not part.CanTouch) then
+            Runtime.solidifyAnchored(part)
+        end
         -- anchored parts cannot be flung: no physics, no assembly to drag you.
         -- Walking them was the bulk of this scan in a built-up map, where most
         -- of the box is static geometry (16.7 ms of CPU at 20-33 Hz measured).
@@ -2637,7 +2667,9 @@ local function holdFrozenParts(myRoot)
                 badParent = true
             end
             if badParent then
-                pcall(function() part.Anchored = rec.origAnchored end)
+                if not isMapPart(part) then
+                    pcall(function() part.Anchored = rec.origAnchored end)
+                end
                 table.insert(expired, part)
             else
                 -- drift detection used to read part.CFrame and FuzzyEq it (a fresh
@@ -2649,7 +2681,9 @@ local function holdFrozenParts(myRoot)
                 local expires = rec.expires or ((rec.at or now) + CONFIG.FreezeMaxHold)
                 if now >= expires then
                     -- hard deadline reached: always drop back to gravity
-                    pcall(function() part.Anchored = rec.origAnchored end)
+                    if not isMapPart(part) then
+                        pcall(function() part.Anchored = rec.origAnchored end)
+                    end
                     table.insert(expired, part)
                 elseif drifted then
                     pcall(pinPartProps, part, rec.cf)
@@ -2959,18 +2993,15 @@ function PreFreeze.shield(myRoot, now)
         frozenCount = frozenCount + 1
         if frozenCount > 400 then break end
         if part.Parent then
-            if isMapPart(part) then
-                -- part is map/world geometry: drop our pin at once and leave
-                -- it anchored solid (never force no-collide on map geometry)
+            if part.Anchored or isMapPart(part) then
+                -- anchored by the server: drop our hold at once and leave it
+                -- anchored solid (never force no-collide on anchored geometry)
                 if releasedMap == nil then releasedMap = {} end
                 releasedMap[#releasedMap + 1] = part
             else
-                -- already anchored by us and non-collide: nothing to reassert, and
-                -- skip the Position read. A replicated Anchored=false flips this
-                -- branch and pinPartProps puts the pin straight back.
-                if not part.Anchored then
-                    pcall(pinPartProps, part, rec.cf)
-                end
+                -- held by pose reset (not by anchoring): re-zero motion and
+                -- re-assert non-collide against replicated attacker writes
+                pcall(Runtime.holdPreFreezePart, part, rec.cf)
                 if part.CanCollide or part.CanTouch then
                     pcall(writeNoCollide, part)
                 end
@@ -2984,8 +3015,8 @@ function PreFreeze.shield(myRoot, now)
             if rec then
                 PreFreeze.frozen[part] = nil
                 PreFreeze.frozenNum = math.max(0, PreFreeze.frozenNum - 1)
+                PreFreeze.cooldownUntil[part] = os.clock() + CONFIG.PreFreezeCooldown
                 if part.Parent then
-                    pcall(function() part.Anchored = rec.origAnchored end)
                     pcall(writeCollide, part, true, true)
                 end
             end
@@ -3000,20 +3031,19 @@ function PreFreeze.shield(myRoot, now)
                 if stale == nil then stale = {} end
                 stale[#stale + 1] = part
             elseif fz then
-                if isMapPart(part) then
+                if part.Anchored or isMapPart(part) then
                     PreFreeze.frozen[part] = nil
                     PreFreeze.frozenNum = math.max(0, PreFreeze.frozenNum - 1)
-                    pcall(function() part.Anchored = fz.origAnchored end)
+                    PreFreeze.cooldownUntil[part] = now + CONFIG.PreFreezeCooldown
                     pcall(writeCollide, part, true, true)
                 else
-                    -- pinned parts are Anchored by US: never treat them as world
-                    -- geometry and never restore their original CanCollide
-                    if not part.Anchored then pcall(pinPartProps, part, fz.cf) end
+                    pcall(Runtime.holdPreFreezePart, part, fz.cf)
                     if part.CanCollide or part.CanTouch then pcall(writeNoCollide, part) end
                 end
             elseif part.Anchored then
                 -- anchored = world geometry now, restore it solid and stop
                 unGhostStoppedPart(part)
+                Runtime.solidifyAnchored(part)
                 if stale == nil then stale = {} end
                 stale[#stale + 1] = part
             elseif (now - at) > hold then
@@ -3181,6 +3211,10 @@ function PreFreeze.scan(myRoot, now, charSet)
     if okN and type(nearFresh) == "table" then
         for i = 1, #nearFresh do
             local part = nearFresh[i]
+            if part.Parent and part.Anchored
+                and (not part.CanCollide or not part.CanTouch) then
+                Runtime.solidifyAnchored(part)
+            end
             if not seen[part] then
                 seen[part] = true
                 if part.Parent and not part.Anchored then
@@ -3219,6 +3253,10 @@ function PreFreeze.scan(myRoot, now, charSet)
             PreFreeze.wideAt = now + (flooded and 0.5 or 0.25)
             for i = 1, #wideFresh do
                 local part = wideFresh[i]
+                if part.Parent and part.Anchored
+                    and (not part.CanCollide or not part.CanTouch) then
+                    Runtime.solidifyAnchored(part)
+                end
                 if not seen[part] then
                     seen[part] = true
                     if part.Parent and not part.Anchored then
@@ -3266,7 +3304,9 @@ function PreFreeze.step(myChar, myRoot)
         local budget = CONFIG.PreFreezePinsPerStep
         for i = 1, #PreFreeze.newQueue do
             local part = PreFreeze.newQueue[i]
-            if part.Parent and not part.Anchored and not PreFreeze.frozen[part] then
+            if part.Parent and part.Anchored then
+                Runtime.solidifyAnchored(part)
+            elseif part.Parent and not PreFreeze.frozen[part] then
                 local prio, spd = PreFreeze.threat(part, rootPos, charSet, now)
                 if prio then
                     PreFreeze.markHot(part, now)
@@ -3378,6 +3418,9 @@ local function spearStep(myChar, myRoot)
         if okQ and type(fresh) == "table" then
             for i = 1, #fresh do
                 local part = fresh[i]
+                if part.Parent and part.Anchored and (not part.CanCollide or not part.CanTouch) then
+                    Runtime.solidifyAnchored(part)
+                end
                 if part.Parent and not part.Anchored and not ghosted[part]
                     and not underHumanoid(part) then
                     if addSpearWatch(part, now) then
@@ -3485,6 +3528,10 @@ local function spearStep(myChar, myRoot)
         if okN and type(nearFresh) == "table" then
             for i = 1, #nearFresh do
                 local part = nearFresh[i]
+                if part.Parent and part.Anchored
+                    and (not part.CanCollide or not part.CanTouch) then
+                    Runtime.solidifyAnchored(part)
+                end
                 if part.Parent and not part.Anchored and not ghosted[part]
                     and not underHumanoid(part) then
                     nearWatch[part] = now
@@ -3522,8 +3569,10 @@ local function spearStep(myChar, myRoot)
             if not part.Parent or ghosted[part] then
                 nearWatch[part] = nil
             elseif part.Anchored then
-                -- never leave anchored map geometry ghosted: restore it solid
+                -- anchored map geometry is solid: restore it and never keep it
+                -- ghosted (this was the noclip-through-an-anchored-thing bug)
                 unGhostStoppedPart(part)
+                Runtime.solidifyAnchored(part)
                 nearWatch[part] = nil
             elseif (now - stamp) > 0.35 then
                 nearWatch[part] = nil
@@ -3584,6 +3633,7 @@ local function spearStep(myChar, myRoot)
         elseif part.Anchored then
             -- anchored geometry is world geometry now: restore solid at once
             if looseGhosted[part] then unGhostStoppedPart(part) end
+            Runtime.solidifyAnchored(part)
             spearWatch[part] = nil
         elseif ghosted[part] then
             spearWatch[part] = nil
