@@ -181,8 +181,8 @@ local CONFIG = {
     PreFreezePinsPerScan = 16,    -- pin attempts per scan (assembly walk is the expensive half)
     PreFreezePinsPerStep = 8,     -- pin attempts per frame for just-spawned parts
     PreFreezeScanInterval = 0.1,  -- seconds between bounded scans (10 Hz)
-    PreFreezeMaxQueryParts = 128, -- OverlapParams.MaxParts ceiling on the wide scan query
-    PreFreezeNearQueryParts = 96, -- OverlapParams.MaxParts ceiling on the close scan query
+    PreFreezeMaxQueryParts = 768, -- OverlapParams.MaxParts ceiling on the wide scan query
+    PreFreezeNearQueryParts = 512, -- OverlapParams.MaxParts ceiling on the close scan query
     PreFreezeQueryHeight = 44,    -- half-height of the scan box around your root
     PreFreezeMaxAssemblyParts = 24, -- larger assemblies pin the threatening part only (still bounds the walk)
     PreFreezeMaxAssemblySpan = 80,  -- assembly bounding span over which only the threatening part is pinned
@@ -233,7 +233,7 @@ local CONFIG = {
                                   -- the full-claim lag the storm mode removes.
     FastGuardRange = 56,          -- half-width of the wide fast-part ghost box
     FastGuardHeight = 40,         -- half-height of that box
-    FastGuardMaxParts = 320,      -- query cap for the wide box
+    FastGuardMaxParts = 768,      -- query cap for the wide box (NDS Structure is 1600 unanchored parts; 320 saturated)
     FastAlertHold = 2,            -- seconds the fast guard stays armed after last sighting
 
     -- targeted-part guard (Super Ring Parts / driven unanchored map parts aimed
@@ -253,7 +253,7 @@ local CONFIG = {
     SpearSampleInterval = 0.03,  -- per-part sample throttle for SLOW parts (new
                                  -- parts and any part once seen moving fast are
                                  -- sampled every frame instead)
-    SpearMaxParts = 128,         -- query cap
+    SpearMaxParts = 512,         -- query cap (128 saturated in NDS: 291 parts in the live 96x72x96 box)
     SpearMinSpeed = 50,          -- unanchored part speed (studs/s) inside the box
                                   -- that ghosts it before the physics step runs
     SpearJumpDelta = 40,         -- one-frame position jump inside the box that
@@ -269,7 +269,7 @@ local CONFIG = {
     GhostAllHeight = 12,         -- half-height of that box
     GhostAllRefresh = 0,         -- seconds between near-box refreshes; 0 = every pre-physics frame
     GhostAllContactMargin = 4.5, -- kept for spawned-part queue checks; box parts ghost on sight
-    GhostAllMaxSpeedForSupport = 4, -- support stays solid below this speed (studs/s)
+    GhostAllMaxSpeedForSupport = 0.5, -- support stays solid below this speed (studs/s); a moving slab is a threat
     GhostAllMinSupportSpan = 6,    -- floor/ramp must be at least this wide to count
                                    -- as standing support; smaller props always ghost
 
@@ -295,7 +295,7 @@ local CONFIG = {
     StopHeight = 40,              -- half-height of the active box
     StopCalmRange = 40,           -- smaller box while nothing is attacking
     StopCalmHeight = 28,
-    StopMaxParts = 112,           -- query cap (was 800; every returned part is walked)
+    StopMaxParts = 512,           -- query cap; 112 saturated in NDS (268-325 parts in the stop box)
     StopMinSpeed = 4,             -- min speed (studs/s) stopped near you
     StopBigMinSpeed = 2,          -- ...for big hazard parts (lava blocks, snow chunks)
     StopHorizon = 1.5,            -- seconds ahead for closest-approach prediction
@@ -488,24 +488,50 @@ local function writeCollide(part, collide, touch)
     part.CanTouch = touch
 end
 
+-- Restore a ghost record. On an ANCHORED part never write a stale false over
+-- world/server collision: only undo a solid flag we turned off. This is the
+-- anchored-noclip fix: a part ghosted while CanCollide=false got anchored with
+-- CanCollide=true, and the old restore wrote the stale false back on it.
+local function releaseGhostedCollide(part, rec, anchored)
+    if not rec then return end
+    if anchored then
+        local c = rec.collide and true or part.CanCollide
+        local t = rec.touch and true or part.CanTouch
+        if c ~= part.CanCollide or t ~= part.CanTouch then
+            pcall(writeCollide, part, c, t)
+        end
+    else
+        pcall(writeCollide, part, rec.collide, rec.touch)
+    end
+end
+
+local function restoreGhostedPart(part)
+    local rec = ghosted[part]
+    if not rec then return end
+    ghosted[part] = nil
+    if part.Parent then
+        releaseGhostedCollide(part, rec, part.Anchored)
+    end
+end
+
 local function ghostPart(part)
     if not part:IsA("BasePart") then return end
+    if part.Anchored then return end
+    if player.Character and part:IsDescendantOf(player.Character) then return end
     if ghosted[part] then return end -- trust the table: re-reading props per sweep was a measurable cost for zero gain
-    if not ghosted[part] then
-        ghosted[part] = {collide = part.CanCollide, touch = part.CanTouch}
-    end
+    ghosted[part] = {collide = part.CanCollide, touch = part.CanTouch}
     pcall(writeNoCollide, part)
 end
 
 local function restoreGhosted()
-    for part, rec in pairs(ghosted) do
-        pcall(function()
-            if part.Parent then
-                part.CanCollide = rec.collide
-                part.CanTouch = rec.touch
-            end
-        end)
+    local parts = {}
+    for part in pairs(ghosted) do table.insert(parts, part) end
+    for _, part in ipairs(parts) do
+        local rec = ghosted[part]
         ghosted[part] = nil
+        if part.Parent then
+            releaseGhostedCollide(part, rec, part.Anchored)
+        end
     end
 end
 
@@ -620,7 +646,9 @@ local function reassertCloseGhosts(myPos)
                 for i = 1, n do
                     local d = parts[i]
                     if d:IsA("BasePart") then
-                        if d.CanCollide or d.CanTouch then
+                        if d.Anchored then
+                            restoreGhostedPart(d)
+                        elseif d.CanCollide or d.CanTouch then
                             if not ghosted[d] then
                                 ghosted[d] = {collide = d.CanCollide, touch = d.CanTouch}
                             end
@@ -629,12 +657,16 @@ local function reassertCloseGhosts(myPos)
                         end
                     elseif d:IsA("Model") then
                         local h = d:FindFirstChild("Handle")
-                        if h and h:IsA("BasePart") and (h.CanCollide or h.CanTouch) then
-                            if not ghosted[h] then
-                                ghosted[h] = {collide = h.CanCollide, touch = h.CanTouch}
+                        if h and h:IsA("BasePart") then
+                            if h.Anchored then
+                                restoreGhostedPart(h)
+                            elseif h.CanCollide or h.CanTouch then
+                                if not ghosted[h] then
+                                    ghosted[h] = {collide = h.CanCollide, touch = h.CanTouch}
+                                end
+                                pcall(writeNoCollide, h)
+                                stats.ghostReassert = stats.ghostReassert + 1
                             end
-                            pcall(writeNoCollide, h)
-                            stats.ghostReassert = stats.ghostReassert + 1
                         end
                     end
                 end
@@ -954,13 +986,8 @@ local function restoreLooseGhosted()
     for _, part in ipairs(parts) do
         local rec = looseGhosted[part]
         looseGhosted[part] = nil
-        if rec then
-            pcall(function()
-                if part.Parent then
-                    part.CanCollide = rec.collide
-                    part.CanTouch = rec.touch
-                end
-            end)
+        if rec and part.Parent then
+            releaseGhostedCollide(part, rec, part.Anchored)
         end
     end
     -- unfreeze everything the pin registry is holding
@@ -1601,7 +1628,7 @@ function PreFreeze.hold(myRoot, hardRelease)
                 pcall(function() part.Anchored = rec.origAnchored end)
                 if hardRelease or rec.collide == nil then
                     if rec.collide ~= nil then
-                        pcall(writeCollide, part, rec.collide, rec.touch)
+                        releaseGhostedCollide(part, rec, part.Anchored)
                     end
                 else
                     local nearRoot = rootPos
@@ -1611,6 +1638,7 @@ function PreFreeze.hold(myRoot, hardRelease)
                     -- are never handed to the loose ghost on release: they go
                     -- straight back to solid original collision.
                     local keepGhost = nearRoot
+                        and not part.Anchored
                         and not isMapPart(part)
                         and not (rootPos and isStandingSupport(part, rootPos))
                     if keepGhost then
@@ -1622,7 +1650,7 @@ function PreFreeze.hold(myRoot, hardRelease)
                         end
                         pcall(writeNoCollide, part)
                     else
-                        pcall(writeCollide, part, rec.collide, rec.touch)
+                        releaseGhostedCollide(part, rec, part.Anchored)
                     end
                 end
             end
@@ -1656,7 +1684,9 @@ local function unGhostStoppedPart(part)
     if not rec then return end
     looseGhostedNum = math.max(0, looseGhostedNum - 1)
     looseGhosted[part] = nil
-    if part.Parent then pcall(writeCollide, part, rec.collide, rec.touch) end
+    if part.Parent then
+        releaseGhostedCollide(part, rec, part.Anchored)
+    end
 end
 
 -- Push a SMALL spawned hazard that is inside touching distance out to
@@ -2044,7 +2074,7 @@ local function scanLooseParts(myChar, myRoot)
         if rec then looseGhostedNum = math.max(0, looseGhostedNum - 1) end
         looseGhosted[part] = nil
         if rec and part.Parent then
-            pcall(writeCollide, part, rec.collide, rec.touch)
+            releaseGhostedCollide(part, rec, part.Anchored)
         end
     end
 
@@ -2052,12 +2082,7 @@ local function scanLooseParts(myChar, myRoot)
         looseParamsChar = myChar
         looseParams = OverlapParams.new()
         looseParams.FilterType = Enum.RaycastFilterType.Exclude
-        looseParams.MaxParts = 96 -- was 256, then 512. The query allocates the
-                                  -- result table every scan and the box is walked
-                                  -- in full; 96 fast moves cover everything that
-                                  -- can reach you inside this box's 20-stud half
-                                  -- width. Measured 96.7 ms per query at n=98 in
-                                  -- an NDS house interior.
+        looseParams.MaxParts = 384 -- 96 saturated in NDS (174 parts live in the 40x30x40 box)
         looseFilterVersion = -1
     end
     if looseFilterVersion ~= queryFilterVersion then
@@ -2087,7 +2112,7 @@ local function scanLooseParts(myChar, myRoot)
             boxSize = Vector3.new(CONFIG.FastGuardRange * 2, CONFIG.FastGuardHeight * 2,
                 CONFIG.FastGuardRange * 2)
         else
-            looseParams.MaxParts = 96
+            looseParams.MaxParts = 384
             boxSize = Vector3.new(40, 30, 40)
         end
         local tQuery = os.clock()
@@ -2451,7 +2476,7 @@ local function freezeScan(myChar, myRoot)
     if not freezeParams then
         freezeParams = OverlapParams.new()
         freezeParams.FilterType = Enum.RaycastFilterType.Exclude
-        freezeParams.MaxParts = 160 -- was 600, then 300. Every returned part is
+        freezeParams.MaxParts = 384 -- 160 saturated in NDS; every returned part is
                                     -- walked, and the query itself measured
                                     -- 133 ms at 300 in an NDS house interior.
         freezeFilterVersion = -1
@@ -2472,7 +2497,7 @@ local function freezeScan(myChar, myRoot)
             freezeFilterVersion = queryFilterVersion
             freezeParams.FilterDescendantsInstances = queryFilterChars
         end
-        freezeParams.MaxParts = 160
+        freezeParams.MaxParts = 384
         local tQuery = os.clock()
         local ok, fresh = pcall(function()
             return workspace:GetPartBoundsInBox(myRoot.CFrame, Vector3.new(CONFIG.FreezeRadius * 2, 70, CONFIG.FreezeRadius * 2), freezeParams)
@@ -2949,10 +2974,11 @@ function PreFreeze.scan(myRoot, now, charSet)
                 Vector3.new(wideRange * 2, wideH * 2, wideRange * 2), PreFreeze.paramsWide)
         end)
         if okW and type(wideFresh) == "table" then
-            local flooded = #wideFresh >= CONFIG.PreFreezeMaxQueryParts
+            local flooded = #wideFresh >= math.min(CONFIG.PreFreezeMaxQueryParts, 300)
             -- wide-box query is the expensive one (~1-3 ms): 12.5 Hz is plenty
             -- for collision-course prediction while the every-frame near shield
-            -- covers the last 24 studs at 60 Hz and new parts are queued on spawn
+            -- covers the last 24 studs at 60 Hz and new parts are queued on spawn.
+            -- 300+ parts (NDS Structure is 1600 unanchored parts) back it to 2 Hz.
             PreFreeze.wideAt = now + (flooded and 0.5 or 0.25)
             for i = 1, #wideFresh do
                 local part = wideFresh[i]
@@ -3185,11 +3211,11 @@ local function spearStep(myChar, myRoot)
         if not speckNearParams then
             speckNearParams = OverlapParams.new()
             speckNearParams.FilterType = Enum.RaycastFilterType.Exclude
-            speckNearParams.MaxParts = 128
+            speckNearParams.MaxParts = 512
             speckNearFilterVersion = -1
             speckCoreParams = OverlapParams.new()
             speckCoreParams.FilterType = Enum.RaycastFilterType.Exclude
-            speckCoreParams.MaxParts = 64
+            speckCoreParams.MaxParts = 256
             speckCoreFilterVersion = -1
         end
         if speckNearFilterVersion ~= queryFilterVersion then
@@ -3205,13 +3231,15 @@ local function spearStep(myChar, myRoot)
                 Vector3.new(CONFIG.GhostAllRadius * 2, CONFIG.GhostAllHeight * 2, CONFIG.GhostAllRadius * 2),
                 speckNearParams)
         end)
-        local freshNear = {}
+        -- Merge by stamp instead of replacing the whole watch every query: a
+        -- saturated or momentarily noisy query used to drop a known nearby
+        -- unanchored part, letting its ghost expire and turn solid again.
         if okN and type(nearFresh) == "table" then
             for i = 1, #nearFresh do
                 local part = nearFresh[i]
                 if part.Parent and not part.Anchored and not ghosted[part]
                     and not underHumanoid(part) then
-                    freshNear[part] = part.Size.Magnitude * 0.5
+                    nearWatch[part] = now
                 end
             end
             -- The query returns anchored geometry too, and a cluttered house
@@ -3230,54 +3258,63 @@ local function spearStep(myChar, myRoot)
                         local part = coreFresh[i]
                         if part.Parent and not part.Anchored and not ghosted[part]
                             and not underHumanoid(part) then
-                            freshNear[part] = part.Size.Magnitude * 0.5
+                            nearWatch[part] = now
                         end
                     end
                 end
             end
         end
-        nearWatch = freshNear
     end
     mark("spNearQuery", tnq)
     local tnl = os.clock()
     if CONFIG.GhostAllUnanchored then
-        for part, halfDiag in pairs(nearWatch) do
+        for part, stamp in pairs(nearWatch) do
             if not part.Parent or ghosted[part] then
                 nearWatch[part] = nil
             elseif part.Anchored then
                 -- never leave anchored map geometry ghosted: restore it solid
                 unGhostStoppedPart(part)
                 nearWatch[part] = nil
+            elseif (now - stamp) > 0.35 then
+                nearWatch[part] = nil
             else
-                local g = looseGhosted[part]
-                if g then
-                    -- the slow floor slab under the player's feet is the only
-                    -- unanchored thing allowed back to solid while close; it
-                    -- must never be a ghost hole to fall through
-                    if isStandingSupport(part, rootPos) then
-                        looseGhosted[part] = nil
-                        looseGhostedNum = math.max(0, looseGhostedNum - 1)
-                        pcall(writeCollide, part, g.collide, g.touch)
-                    else
-                        g.lastSeen = now
-                        -- an attacker-owned part that re-writes CanCollide=true
-                        -- every heartbeat must not stay solid for a physics
-                        -- frame while it sits inside ghost range
-                        if part.CanCollide or part.CanTouch then
-                            pcall(writeNoCollide, part)
-                        end
-                    end
+                local pp = part.Position
+                local half = part.Size.Magnitude * 0.5 + 2
+                if math.abs(pp.X - myX) > CONFIG.GhostAllRadius + half
+                    or math.abs(pp.Y - myY) > CONFIG.GhostAllHeight + half
+                    or math.abs(pp.Z - myZ) > CONFIG.GhostAllRadius + half then
+                    nearWatch[part] = nil
                 else
-                    -- ALL unanchored geometry returned by the near box is
-                    -- ghosted the same pre-physics frame, no speed or margin
-                    -- gate: map props, signs, paths, debris, spawned hazards,
-                    -- driven and CFrame-pushed parts. A 1000 studs/s part can
-                    -- cross the old 4.5-stud margin inside one physics tick,
-                    -- so waiting for surface proximity let it hit first. The
-                    -- only exception is the slow map floor currently holding
-                    -- the character up (isStandingSupport).
-                    if not isStandingSupport(part, rootPos) then
-                        ghostLoosePart(part, now, true)
+                    local g = looseGhosted[part]
+                    if g then
+                        -- the slow floor slab under the player's feet is the only
+                        -- unanchored thing allowed back to solid while close; it
+                        -- must never be a ghost hole to fall through
+                        if isStandingSupport(part, rootPos) then
+                            looseGhosted[part] = nil
+                            looseGhostedNum = math.max(0, looseGhostedNum - 1)
+                            pcall(writeCollide, part, g.collide, g.touch)
+                        else
+                            g.lastSeen = now
+                            -- an attacker-owned part that re-writes CanCollide=true
+                            -- every heartbeat must not stay solid for a physics
+                            -- frame while it sits inside ghost range
+                            if part.CanCollide or part.CanTouch then
+                                pcall(writeNoCollide, part)
+                            end
+                        end
+                    else
+                        -- ALL unanchored geometry returned by the near box is
+                        -- ghosted the same pre-physics frame, no speed or margin
+                        -- gate: map props, signs, paths, debris, spawned hazards,
+                        -- driven and CFrame-pushed parts. A 1000 studs/s part can
+                        -- cross the old 4.5-stud margin inside one physics tick,
+                        -- so waiting for surface proximity let it hit first. The
+                        -- only exception is the slow map floor currently holding
+                        -- the character up (isStandingSupport).
+                        if not isStandingSupport(part, rootPos) then
+                            ghostLoosePart(part, now, true)
+                        end
                     end
                 end
             end
