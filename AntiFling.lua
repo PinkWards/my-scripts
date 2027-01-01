@@ -495,17 +495,15 @@ local function writeCollide(part, collide, touch)
     part.CanTouch = touch
 end
 
--- Restore a ghost record. On an ANCHORED part never write a stale false over
--- world/server collision: only undo a solid flag we turned off. This is the
--- anchored-noclip fix: a part ghosted while CanCollide=false got anchored with
--- CanCollide=true, and the old restore wrote the stale false back on it.
+-- Restore a ghost record. An ANCHORED part is world geometry and must always
+-- end up solid on this client: a stale ghost record must NEVER leave
+-- CanCollide=false on something the server anchored (anchored-noclip bug).
+-- Unanchored parts get their exact original flags back.
 local function releaseGhostedCollide(part, rec, anchored)
     if not rec then return end
     if anchored then
-        local c = rec.collide and true or part.CanCollide
-        local t = rec.touch and true or part.CanTouch
-        if c ~= part.CanCollide or t ~= part.CanTouch then
-            pcall(writeCollide, part, c, t)
+        if not part.CanCollide or not part.CanTouch then
+            pcall(writeCollide, part, true, true)
         end
     else
         pcall(writeCollide, part, rec.collide, rec.touch)
@@ -823,11 +821,14 @@ local MAP_CONTAINERS = {
     NPCs = true,
     ContentModel = true,
 }
-local mapPartCache = setmetatable({}, {__mode = "k"})
+local mapPartCache = setmetatable({}, {__mode = "k"}) -- part -> last parent checked
+local mapPartCachedResult = setmetatable({}, {__mode = "k"}) -- part -> bool
 local function isMapPart(part)
-    local cached = mapPartCache[part]
-    if cached ~= nil then return cached end
-    local anc = part.Parent
+    local par = part.Parent
+    if mapPartCache[part] == par and par ~= nil then
+        return mapPartCachedResult[part] == true
+    end
+    local anc = par
     local result = false
     while anc and anc ~= workspace do
         if MAP_CONTAINERS[anc.Name] then
@@ -836,7 +837,8 @@ local function isMapPart(part)
         end
         anc = anc.Parent
     end
-    mapPartCache[part] = result
+    mapPartCache[part] = par
+    mapPartCachedResult[part] = result
     return result
 end
 
@@ -884,6 +886,10 @@ Runtime.supportIsMoving = function(part)
     return false
 end
 local function isStandingSupport(part, rootPos)
+    -- A part driven by an active force/velocity mover is never standing support,
+    -- even a map floor slab the attacker unanchored and is shoving: it ghosts
+    -- and the player falls to solid ground instead of riding the weapon.
+    if Runtime.drivenUntil and (Runtime.drivenUntil[part] or 0) > os.clock() then return false end
     -- Only a real map floor slab under the character's feet may stay solid:
     -- the unanchored Sand/Road/Floor/Deck tiles the game itself walks on.
     -- Spawned/attacker parts (cubes, props, wall pieces) are NEVER support and
@@ -995,6 +1001,11 @@ local function releaseFrozenBatch(limit)
             done = done + 1
             if part.Parent then
                 pcall(function() part.Anchored = rec.origAnchored end)
+                if isMapPart(part) then
+                    pcall(writeCollide, part, true, true)
+                elseif rec.collide ~= nil then
+                    pcall(writeCollide, part, rec.collide, rec.touch)
+                end
             end
         end
     end
@@ -1062,10 +1073,13 @@ local function restoreLooseGhosted()
         local rec = frozenParts[part]
         frozenParts[part] = nil
         stopPinned[part] = nil
-        if rec then
-            pcall(function()
-                if part.Parent then part.Anchored = rec.origAnchored end
-            end)
+        if rec and part.Parent then
+            pcall(function() part.Anchored = rec.origAnchored end)
+            if isMapPart(part) then
+                pcall(writeCollide, part, true, true)
+            elseif rec.collide ~= nil then
+                pcall(writeCollide, part, rec.collide, rec.touch)
+            end
         end
     end
     -- release pre-emptive freeze pins back to gravity
@@ -1074,10 +1088,13 @@ local function restoreLooseGhosted()
     for _, part in ipairs(pre) do
         local rec = PreFreeze.frozen[part]
         PreFreeze.frozen[part] = nil
-        if rec then
-            pcall(function()
-                if part.Parent then part.Anchored = rec.origAnchored end
-            end)
+        if rec and part.Parent then
+            pcall(function() part.Anchored = rec.origAnchored end)
+            if isMapPart(part) then
+                pcall(writeCollide, part, true, true)
+            elseif rec.collide ~= nil then
+                pcall(writeCollide, part, rec.collide, rec.touch)
+            end
         end
     end
     PreFreeze.restoreGhosts()
@@ -1353,10 +1370,14 @@ local function tryPinPart(part, now, charSet, force)
         if cp.Parent and not frozenParts[cp] and not ghosted[cp] and not isCharDescendant(cp, charSet)
             and not isMapPart(cp) then
             local origCF = cp.CFrame
+            local lrec0 = looseGhosted[cp]
+            local origCollide = lrec0 and lrec0.collide or cp.CanCollide
+            local origTouch = lrec0 and lrec0.touch or cp.CanTouch
             frozenParts[cp] = {
                 cf = origCF, at = now, origAnchored = cp.Anchored,
                 parent = cp.Parent,
                 hazard = true,
+                collide = origCollide, touch = origTouch,
                 -- HARD deadline: every pin drops back to gravity when this
                 -- passes. Nothing extends it: no pin can hang in the air forever.
                 expires = now + CONFIG.FreezeMaxHold,
@@ -1527,6 +1548,108 @@ neutralizePartMovers = function(part, now)
     return active
 end
 
+-- Any active mover that pushes a part toward the local root, in or out of a
+-- storm. Checked by the stop guard and the watched-mover sweep so
+-- BodyForce/VectorForce/velocity-driven map parts cannot bypass the guard on
+-- velocity alone (the live Structure fling zero-velocity buildup).
+Runtime.moverClassSet = {
+    BodyPosition = true, BodyVelocity = true, BodyForce = true, BodyThrust = true,
+    VectorForce = true, LineForce = true, RocketPropulsion = true,
+    AlignPosition = true, AlignOrientation = true, LinearVelocity = true,
+    AngularVelocity = true, BodyAngularVelocity = true, BodyGyro = true,
+    Torque = true,
+}
+Runtime.moverParts = setmetatable({}, {__mode = "k"})
+Runtime.registerMover = function(inst)
+    if not inst or not Runtime.moverClassSet[inst.ClassName] then return end
+    local p = inst.Parent
+    if p and p:IsA("BasePart") then
+        Runtime.moverParts[p] = true
+    end
+end
+
+Runtime.moverAimsAt = function(part, mx, my, mz)
+    local ok, kids = pcall(function() return part:GetChildren() end)
+    if not ok or type(kids) ~= "table" then return false end
+    local pp = part.Position
+    local tx, ty, tz = mx - pp.X, my - pp.Y, mz - pp.Z
+    local tlen = math.sqrt(tx * tx + ty * ty + tz * tz)
+    if tlen < 0.001 then tlen = 0.001 end
+    local function toward(vx, vy, vz, needMag)
+        local m = math.sqrt(vx * vx + vy * vy + vz * vz)
+        if m <= needMag then return false end
+        return (vx * tx + vy * ty + vz * tz) > 0.25 * m * tlen
+    end
+    for i = 1, #kids do
+        local ch = kids[i]
+        local cn = ch.ClassName
+        if cn == "BodyForce" then
+            local okF, f = pcall(function() return ch.Force end)
+            if okF and f and toward(f.X, f.Y, f.Z, 1) then return true end
+        elseif cn == "BodyThrust" or cn == "VectorForce" or cn == "LineForce" then
+            local enabled = true
+            if cn == "VectorForce" or cn == "LineForce" then
+                local okE, e = pcall(function() return ch.Enabled end)
+                if not okE or not e then enabled = false end
+            end
+            if enabled then
+                local okF, f = pcall(function() return ch.Force end)
+                if okF and f and toward(f.X, f.Y, f.Z, 1) then return true end
+            end
+        elseif cn == "BodyVelocity" then
+            local okM, mf = pcall(function() return ch.MaxForce end)
+            if okM and mf and mf.Magnitude > 0.001 then
+                local okV, v = pcall(function() return ch.Velocity end)
+                if okV and v and toward(v.X, v.Y, v.Z, 4) then return true end
+            end
+        elseif cn == "LinearVelocity" then
+            local okE, e = pcall(function() return ch.Enabled end)
+            if okE and e then
+                local okV, v = pcall(function() return ch.VectorVelocity end)
+                if okV and v and toward(v.X, v.Y, v.Z, 4) then return true end
+            end
+        elseif cn == "BodyPosition" then
+            local okM, mf = pcall(function() return ch.MaxForce end)
+            if okM and mf and mf.Magnitude > 0.001 then
+                local okP, p = pcall(function() return ch.Position end)
+                if okP and p then
+                    local ddx, ddy, ddz = p.X - mx, p.Y - my, p.Z - mz
+                    local ar = CONFIG.StopAimRadius
+                    if ddx * ddx + ddy * ddy + ddz * ddz <= ar * ar then return true end
+                end
+            end
+        elseif cn == "AlignPosition" or cn == "AlignOrientation" then
+            local okE, e = pcall(function() return ch.Enabled end)
+            if okE and e then
+                if cn == "AlignPosition" then
+                    local okA, a1, a0 = pcall(function() return ch.Attachment1, ch.Attachment0 end)
+                    if okA then
+                        local ar2 = CONFIG.StopAimRadius * CONFIG.StopAimRadius
+                        for _, att in ipairs({a1, a0}) do
+                            if att and att:IsA("Attachment") then
+                                local okW, wp = pcall(function() return att.WorldPosition end)
+                                if okW and wp then
+                                    local ddx, ddy, ddz = wp.X - mx, wp.Y - my, wp.Z - mz
+                                    if ddx * ddx + ddy * ddy + ddz * ddz <= ar2 then return true end
+                                end
+                            end
+                        end
+                    end
+                elseif tlen <= CONFIG.StopAimRadius + part.Size.Magnitude * 0.5 then
+                    return true
+                end
+            end
+        elseif cn == "RocketPropulsion" then
+            local okT, mt = pcall(function() return ch.MaxThrust end)
+            if okT and (mt or 0) > 0 then return true end
+        elseif cn == "Torque" or cn == "BodyAngularVelocity"
+            or cn == "AngularVelocity" or cn == "BodyGyro" then
+            if tlen <= CONFIG.StopAimRadius + part.Size.Magnitude * 0.5 then return true end
+        end
+    end
+    return false
+end
+
 -- Pre-emptive freeze: freeze (anchor + local non-collide) an unanchored part
 -- and its connected assembly before it reaches the local root. Unlike the
 -- hazard freeze pin this accepts any unanchored geometry (map debris, props,
@@ -1576,6 +1699,13 @@ function PreFreeze.tryPin(part, now, charSet)
             -- character (body, accessory, or an attacker weld onto a rig)
             if isCharDescendant(cp, charSet) or underHumanoid(cp) then
                 PreFreeze.skip[part] = now + 1.5
+                return false
+            end
+            -- never anchor map/world geometry or anything welded to it: map
+            -- parts stay ghost-only and are never pinned (anchoring them was
+            -- turning real map props into floating noclip walls)
+            if isMapPart(cp) then
+                PreFreeze.skip[part] = now + 1.0
                 return false
             end
             if cp ~= part then
@@ -1671,6 +1801,10 @@ function PreFreeze.hold(myRoot, hardRelease)
             table.insert(expired, part)
         elseif not enabled or now >= rec.expires then
             table.insert(expired, part)
+        elseif isMapPart(part) then
+            -- part was moved into map/world geometry (or the server anchored
+            -- it): never hold a map part pinned or non-collide
+            table.insert(expired, part)
         elseif rootPos and (part.Position - rootPos).Magnitude
             > CONFIG.PreFreezeRadius + part.Size.Magnitude + 16 then
             table.insert(expired, part)
@@ -1690,32 +1824,38 @@ function PreFreeze.hold(myRoot, hardRelease)
         if rec then
             PreFreeze.cooldownUntil[part] = now + CONFIG.PreFreezeCooldown
             if part.Parent then
-                pcall(function() part.Anchored = rec.origAnchored end)
-                if hardRelease or rec.collide == nil then
-                    if rec.collide ~= nil then
-                        releaseGhostedCollide(part, rec, part.Anchored)
-                    end
+                if isMapPart(part) then
+                    -- map/world geometry: undo our own pin and leave it solid
+                    pcall(function() part.Anchored = rec.origAnchored end)
+                    pcall(writeCollide, part, true, true)
                 else
-                    local nearRoot = rootPos
-                        and (part.Position - rootPos).Magnitude
-                            <= CONFIG.PreFreezeRadius + part.Size.Magnitude + 16
-                    -- Map/world geometry and the floor under the player's feet
-                    -- are never handed to the loose ghost on release: they go
-                    -- straight back to solid original collision.
-                    local keepGhost = nearRoot
-                        and not part.Anchored
-                        and not isMapPart(part)
-                        and not (rootPos and isStandingSupport(part, rootPos))
-                    if keepGhost then
-                        if not looseGhosted[part] then
-                            looseGhosted[part] = {
-                                collide = rec.collide, touch = rec.touch, lastSeen = now,
-                            }
-                            looseGhostedNum = looseGhostedNum + 1
+                    pcall(function() part.Anchored = rec.origAnchored end)
+                    if hardRelease or rec.collide == nil then
+                        if rec.collide ~= nil then
+                            releaseGhostedCollide(part, rec, part.Anchored)
                         end
-                        pcall(writeNoCollide, part)
                     else
-                        releaseGhostedCollide(part, rec, part.Anchored)
+                        local nearRoot = rootPos
+                            and (part.Position - rootPos).Magnitude
+                                <= CONFIG.PreFreezeRadius + part.Size.Magnitude + 16
+                        -- Map/world geometry and the floor under the player's feet
+                        -- are never handed to the loose ghost on release: they go
+                        -- straight back to solid original collision.
+                        local keepGhost = nearRoot
+                            and not part.Anchored
+                            and not isMapPart(part)
+                            and not (rootPos and isStandingSupport(part, rootPos))
+                        if keepGhost then
+                            if not looseGhosted[part] then
+                                looseGhosted[part] = {
+                                    collide = rec.collide, touch = rec.touch, lastSeen = now,
+                                }
+                                looseGhostedNum = looseGhostedNum + 1
+                            end
+                            pcall(writeNoCollide, part)
+                        else
+                            releaseGhostedCollide(part, rec, part.Anchored)
+                        end
                     end
                 end
             end
@@ -1732,7 +1872,9 @@ function PreFreeze.releaseAll()
         PreFreeze.frozen[part] = nil
         if rec and part.Parent then
             pcall(function() part.Anchored = rec.origAnchored end)
-            if rec.collide ~= nil then
+            if isMapPart(part) then
+                pcall(writeCollide, part, true, true)
+            elseif rec.collide ~= nil then
                 pcall(writeCollide, part, rec.collide, rec.touch)
             end
         end
@@ -1831,12 +1973,44 @@ local function stopUnanchoredPart(part, now, charSet, myRoot, myPos, doPin)
     return pinnedNow
 end
 
+-- Bounded sweep over parts that carry driving movers seen by DescendantAdded
+-- (and seeded at load). Catches aimed BodyForce/VectorForce/velocity map parts
+-- without a wide box query and keeps working inside storm mode.
+local lastMoverSweep = 0
+local function sweepWatchedMovers(now, myChar, myRoot, myPos, charSet)
+    if (now - lastMoverSweep) < 0.35 then return 0 end
+    lastMoverSweep = now
+    local stopped = 0
+    local checked = 0
+    local mx, my, mz = myPos.X, myPos.Y, myPos.Z
+    local maxDist2 = 110 * 110
+    for part in pairs(Runtime.moverParts) do
+        if not part.Parent then
+            Runtime.moverParts[part] = nil
+        elseif not part.Anchored and checked < 384 then
+            checked = checked + 1
+            if not isCharDescendant(part, charSet) and not underHumanoid(part) then
+                local pp = part.Position
+                local ddx, ddy, ddz = pp.X - mx, pp.Y - my, pp.Z - mz
+                if ddx * ddx + ddy * ddy + ddz * ddz <= maxDist2
+                    and Runtime.moverAimsAt(part, mx, my, mz) then
+                    local coolUntil = stopCooldown[part]
+                    if not (coolUntil and now < coolUntil and now >= fastAlertUntil) then
+                        stopUnanchoredPart(part, now, charSet, myRoot, myPos, false)
+                        stopped = stopped + 1
+                    end
+                end
+            end
+        end
+    end
+    return stopped
+end
+
 local function scanStopIncoming(myChar, myRoot)
     if not CONFIG.StopIncomingGuard or not CONFIG.Enabled then return end
     local now = os.clock()
     local fastNow = now < fastAlertUntil
     local stormQuiet = stormActive and not fastNow
-    if stormQuiet then return end -- ghost-all covers contact in storms; skip the heavy stop walk
     local interval = stormQuiet and CONFIG.StormStopInterval or CONFIG.StopInterval
     if (now - lastStopScan) < interval then return end
     lastStopScan = now
@@ -1874,7 +2048,7 @@ local function scanStopIncoming(myChar, myRoot)
     local myX, myY, myZ = myPos.X, myPos.Y, myPos.Z
     local charSet = buildCharSet()
     local wasHot = now < stopHotUntil
-    local stoppedNow = 0
+    local stoppedNow = sweepWatchedMovers(now, myChar, myRoot, myPos, charSet)
     local heldNow = 0
     local pins = 0
 
@@ -1888,8 +2062,7 @@ local function scanStopIncoming(myChar, myRoot)
                     -- still held: counted for the ON log
                     heldNow = heldNow + 1
                 end
-            elseif not isCharDescendant(part, charSet)
-                and not (stormQuiet and isMapPart(part)) then
+            elseif not isCharDescendant(part, charSet) then
                 if not pinned and stopPinned[part] then
                     stopPinned[part] = nil
                     stopPinnedNum = math.max(0, stopPinnedNum - 1)
@@ -1959,43 +2132,13 @@ local function scanStopIncoming(myChar, myRoot)
                 -- slowly. Disabled/zeroed movers (already neutralised) do not
                 -- count, so a stopped map part is left to fall under gravity.
                 local moverAim = false
-                if not skipMoverStop and pSize >= CONFIG.StopAimSize
+                if pSize >= CONFIG.StopAimSize
                     and surface < CONFIG.StopAimRange then
-                    local bp = part:FindFirstChildWhichIsA("BodyPosition")
-                    if bp then
-                        local okBp, bpos, bmf = pcall(function()
-                            return bp.Position, bp.MaxForce
-                        end)
-                        if okBp and bpos and bmf and bmf.Magnitude > 0.001 then
-                            local bdx, bdy, bdz = bpos.X - myX, bpos.Y - myY, bpos.Z - myZ
-                            local ar = CONFIG.StopAimRadius
-                            if (bdx * bdx + bdy * bdy + bdz * bdz) <= ar * ar then
-                                moverAim = true
-                            end
-                        end
-                    end
-                    if not moverAim then
-                        local ap = part:FindFirstChildWhichIsA("AlignPosition")
-                        if ap then
-                            local okAp, a1, a0, enabled = pcall(function()
-                                return ap.Attachment1, ap.Attachment0, ap.Enabled
-                            end)
-                            if okAp and enabled then
-                                local ar2 = CONFIG.StopAimRadius * CONFIG.StopAimRadius
-                                for _, att in ipairs({a1, a0}) do
-                                    if att and att:IsA("Attachment") then
-                                        local okW, wp = pcall(function() return att.WorldPosition end)
-                                        if okW and wp then
-                                            local adx, ady, adz = wp.X - myX, wp.Y - myY, wp.Z - myZ
-                                            if adx * adx + ady * ady + adz * adz <= ar2 then
-                                                moverAim = true
-                                                break
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
+                    if Runtime.moverAimsAt(part, myX, myY, myZ) then
+                        moverAim = true
+                        -- aimed at us: do not leave it running just because
+                        -- another player happens to be nearby
+                        skipMoverStop = false
                     end
                 end
                 -- other constraint/velocity movers on a map part that is on a
@@ -2811,18 +2954,40 @@ end
 function PreFreeze.shield(myRoot, now)
     local tHot = os.clock()
     local frozenCount = 0
+    local releasedMap = nil
     for part, rec in pairs(PreFreeze.frozen) do
         frozenCount = frozenCount + 1
         if frozenCount > 400 then break end
         if part.Parent then
-            -- already anchored by us and non-collide: nothing to reassert, and
-            -- skip the Position read. A replicated Anchored=false flips this
-            -- branch and pinPartProps puts the pin straight back.
-            if not part.Anchored then
-                pcall(pinPartProps, part, rec.cf)
+            if isMapPart(part) then
+                -- part is map/world geometry: drop our pin at once and leave
+                -- it anchored solid (never force no-collide on map geometry)
+                if releasedMap == nil then releasedMap = {} end
+                releasedMap[#releasedMap + 1] = part
+            else
+                -- already anchored by us and non-collide: nothing to reassert, and
+                -- skip the Position read. A replicated Anchored=false flips this
+                -- branch and pinPartProps puts the pin straight back.
+                if not part.Anchored then
+                    pcall(pinPartProps, part, rec.cf)
+                end
+                if part.CanCollide or part.CanTouch then
+                    pcall(writeNoCollide, part)
+                end
             end
-            if part.CanCollide or part.CanTouch then
-                pcall(writeNoCollide, part)
+        end
+    end
+    if releasedMap then
+        for i = 1, #releasedMap do
+            local part = releasedMap[i]
+            local rec = PreFreeze.frozen[part]
+            if rec then
+                PreFreeze.frozen[part] = nil
+                PreFreeze.frozenNum = math.max(0, PreFreeze.frozenNum - 1)
+                if part.Parent then
+                    pcall(function() part.Anchored = rec.origAnchored end)
+                    pcall(writeCollide, part, true, true)
+                end
             end
         end
     end
@@ -2835,10 +3000,17 @@ function PreFreeze.shield(myRoot, now)
                 if stale == nil then stale = {} end
                 stale[#stale + 1] = part
             elseif fz then
-                -- pinned parts are Anchored by US: never treat them as world
-                -- geometry and never restore their original CanCollide
-                if not part.Anchored then pcall(pinPartProps, part, fz.cf) end
-                if part.CanCollide or part.CanTouch then pcall(writeNoCollide, part) end
+                if isMapPart(part) then
+                    PreFreeze.frozen[part] = nil
+                    PreFreeze.frozenNum = math.max(0, PreFreeze.frozenNum - 1)
+                    pcall(function() part.Anchored = fz.origAnchored end)
+                    pcall(writeCollide, part, true, true)
+                else
+                    -- pinned parts are Anchored by US: never treat them as world
+                    -- geometry and never restore their original CanCollide
+                    if not part.Anchored then pcall(pinPartProps, part, fz.cf) end
+                    if part.CanCollide or part.CanTouch then pcall(writeNoCollide, part) end
+                end
             elseif part.Anchored then
                 -- anchored = world geometry now, restore it solid and stop
                 unGhostStoppedPart(part)
@@ -4641,6 +4813,7 @@ local function onDescendantAdded(inst)
     if inst:IsA("Humanoid") then
         forgetHumanoidCaches()
     end
+    Runtime.registerMover(inst)
     queueNewStopPart(inst)
     queueSpearCandidate(inst)
     PreFreeze.queue(inst)
@@ -4672,6 +4845,9 @@ if type(liveState) == "table" then
     liveState.onCleanup(shutdown)
 end
 
+for _, d in ipairs(workspace:GetDescendants()) do
+    if Runtime.moverClassSet[d.ClassName] then Runtime.registerMover(d) end
+end
 sweepGhostPlayers()
 drainGhostQueueFully() -- apply at load rather than over the next few seconds
 local clearedAtLoad = releaseStuckBodies() -- clear pins left by a previous instance
