@@ -265,10 +265,10 @@ local CONFIG = {
     -- acting as the floor under your feet stays solid while it is slow, and
     -- turns ghost the moment it starts moving.
     GhostAllUnanchored = true,
-    GhostAllRadius = 14,         -- half-extent of the near box around the root
+    GhostAllRadius = 16,         -- half-extent of the near box around the root
     GhostAllHeight = 12,         -- half-height of that box
-    GhostAllRefresh = 0.06,      -- seconds between near-box refreshes (near list only)
-    GhostAllContactMargin = 4.5, -- studs outside the part surface: ghost before touch
+    GhostAllRefresh = 0,         -- seconds between near-box refreshes; 0 = every pre-physics frame
+    GhostAllContactMargin = 4.5, -- kept for spawned-part queue checks; box parts ghost on sight
     GhostAllMaxSpeedForSupport = 4, -- support stays solid below this speed (studs/s)
     GhostAllMinSupportSpan = 6,    -- floor/ramp must be at least this wide to count
                                    -- as standing support; smaller props always ghost
@@ -784,20 +784,22 @@ local function isMapPart(part)
 end
 
 local function isStandingSupport(part, rootPos)
-    -- A floor or ramp that is actually under the character's feet must stay
-    -- solid or the player drops through it. Use the part's own frame so tilted
-    -- ramps count by their real top surface: a world-axis top check put the
-    -- support too low on a slope and ghosted the ramp mid-climb. Near-vertical
-    -- parts (walls, signs) never count as standing support.
+    -- Only a real map floor slab under the character's feet may stay solid:
+    -- the unanchored Sand/Road/Floor/Deck tiles the game itself walks on.
+    -- Spawned/attacker parts (cubes, props, wall pieces) are NEVER support and
+    -- always ghost: a driven 6x6x6 block that pushes under the feet used to
+    -- qualify on span and get restored solid every near refresh, which turned
+    -- it back into a solid collider that flung and damaged the player.
+    if not isMapPart(part) then return false end
     local cf = part.CFrame
     local upY = cf.UpVector.Y
-    -- Near-vertical parts (walls, signs, fences) never hold a player up. Only
-    -- a real floor or ramp with a wide footprint qualifies: a small prop that
-    -- happens to sit under the feet must stay ghosted, not become a solid
-    -- pedestal the attacker can shove into the player.
+    -- Near-vertical parts (walls, signs, fences) never hold a player up.
     if upY <= 0.5 then return false end
     local sx, sy, sz = part.Size.X * 0.5, part.Size.Y * 0.5, part.Size.Z * 0.5
-    if math.max(part.Size.X, part.Size.Z) < CONFIG.GhostAllMinSupportSpan then return false end
+    -- A floor slab is thin in its local Y and wide in both horizontal axes.
+    -- Thick blocks and narrow props sit out: only a walkable tile qualifies.
+    if part.Size.Y > 2 then return false end
+    if math.min(part.Size.X, part.Size.Z) < CONFIG.GhostAllMinSupportSpan then return false end
     local lp = cf:PointToObjectSpace(rootPos)
     if math.abs(lp.X) > sx + 2.5 or math.abs(lp.Z) > sz + 2.5 then return false end
     local above = (lp.Y - sy) * upY
@@ -3142,11 +3144,13 @@ local function spearStep(myChar, myRoot)
                         -- no speed requirement, no waiting on the 0.06 s near
                         -- query refresh. The slow floor under the feet is the
                         -- one exception that stays solid.
-                        local halfDiag = part.Size.Magnitude * 0.5
-                        local surfDist = math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz) - halfDiag
-                        if surfDist <= CONFIG.GhostAllContactMargin
-                            and not isStandingSupport(part, myPos) then
-                            ghostLoosePart(part, now, true)
+                        local inNearBox = math.abs(ddx) <= CONFIG.GhostAllRadius
+                            and math.abs(ddy) <= CONFIG.GhostAllHeight
+                            and math.abs(ddz) <= CONFIG.GhostAllRadius
+                        if inNearBox then
+                            if not isStandingSupport(part, myPos) then
+                                ghostLoosePart(part, now, true)
+                            end
                         else
                             -- a part that is already driven at speed gets
                             -- ghosted on this frame too: waiting one more
@@ -3172,9 +3176,10 @@ local function spearStep(myChar, myRoot)
 
     local rootPos = myPos
     local tnq = os.clock()
-    -- Lean near-box watch: only parts close enough to touch us. Rebuilt at
-    -- GhostAllRefresh; iterated every frame. Kept tiny and separate from the
-    -- wide spear watch so storms cannot multiply per-frame work.
+    -- Lean near-box watch: only parts close enough to touch us. Rebuilt every
+    -- pre-physics frame (GhostAllRefresh 0) so a fast part can never cross the
+    -- box between refreshes; iterated every frame. Kept separate from the wide
+    -- spear watch so storms cannot multiply per-frame work.
     if CONFIG.GhostAllUnanchored and (now - lastNearQuery) >= CONFIG.GhostAllRefresh then
         lastNearQuery = now
         if not speckNearParams then
@@ -3263,19 +3268,16 @@ local function spearStep(myChar, myRoot)
                         end
                     end
                 else
-                    local pp = part.Position
-                    local rx, ry, rz = pp.X - rootPos.X, pp.Y - rootPos.Y, pp.Z - rootPos.Z
-                    local centerDist = math.sqrt(rx * rx + ry * ry + rz * rz)
-                    local surfaceDist = centerDist - halfDiag
-                    if surfaceDist <= CONFIG.GhostAllContactMargin then
-                        -- ALL unanchored geometry near the player is ghosted:
-                        -- map props, signs, paths, debris, spawned hazards,
-                        -- driven parts. The only exception is the slow floor
-                        -- currently supporting the character (isStandingSupport),
-                        -- which stays solid so the player never falls through.
-                        if not isStandingSupport(part, rootPos) then
-                            ghostLoosePart(part, now, true)
-                        end
+                    -- ALL unanchored geometry returned by the near box is
+                    -- ghosted the same pre-physics frame, no speed or margin
+                    -- gate: map props, signs, paths, debris, spawned hazards,
+                    -- driven and CFrame-pushed parts. A 1000 studs/s part can
+                    -- cross the old 4.5-stud margin inside one physics tick,
+                    -- so waiting for surface proximity let it hit first. The
+                    -- only exception is the slow map floor currently holding
+                    -- the character up (isStandingSupport).
+                    if not isStandingSupport(part, rootPos) then
+                        ghostLoosePart(part, now, true)
                     end
                 end
             end
