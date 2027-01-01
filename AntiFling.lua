@@ -188,11 +188,8 @@ local CONFIG = {
     PreFreezeMaxAssemblySpan = 80,  -- assembly bounding span over which only the threatening part is pinned
     PreFreezeHotLimit = 320,      -- max parts re-asserted non-collide every frame (hot watch)
     PreFreezeHotHold = 1.2,       -- seconds a threat stays in the every-frame hot watch
-    PreFreezeShieldRadius = 22,   -- every-frame near query half-width (UNANCHORED parts only)
-    PreFreezeShieldHeight = 20,   -- every-frame near query half-height
-    PreFreezeShieldMaxParts = 96, -- OverlapParams.MaxParts cap for that query
-    PreFreezeShieldFastSpeed = 18, -- map part speed that forfeits its solid shield slot
     PreFreezeFastGhostSpeed = 110, -- any unanchored part this fast inside PreFreezeRadius is ghosted on sight
+    MapGhostMinSpeed = 120,       -- map parts below this speed are NEVER ghosted (keeps floors/walls solid)
 
     -- storm mode: a disaster (tornado, earthquake, volcano) unanchors the map
     -- and turns a handful of props into hundreds. Two systems then dominate
@@ -665,7 +662,6 @@ local PreFreeze = {
     cooldownUntil = setmetatable({}, {__mode = "k"}), -- part -> time before it may be pinned again
     skip = setmetatable({}, {__mode = "k"}), -- part -> skip-until (oversize / mixed assembly)
     prev = setmetatable({}, {__mode = "k"}), -- part -> {x,y,z,at} last scan sample (displacement velocity)
-    shieldPrev = setmetatable({}, {__mode = "k"}), -- part -> {x,y,z,at} every-frame shield displacement sample
     newQueue = {}, -- freshly parented unanchored parts, checked every frame
     hot = setmetatable({}, {__mode = "k"}), -- part -> last hot time (every-frame shield)
     hotNum = 0,
@@ -784,6 +780,22 @@ local function isMapPart(part)
     end
     mapPartCache[part] = result
     return result
+end
+
+local function isStandingSupport(part, rootPos)
+    local pp = part.Position
+    local dx, dz = pp.X - rootPos.X, pp.Z - rootPos.Z
+    local rad = math.max(part.Size.X, part.Size.Z) * 0.5 + 2.5
+    if dx * dx + dz * dz > rad * rad then return false end
+    local topY = pp.Y + part.Size.Y * 0.5
+    local below = rootPos.Y - topY
+    if below < -0.5 or below > 6 then return false end
+    local maxSp = CONFIG.GhostAllMaxSpeedForSupport
+    local lv = part.AssemblyLinearVelocity
+    if lv:Dot(lv) > maxSp * maxSp then return false end
+    local av = part.AssemblyAngularVelocity
+    if av.Magnitude * math.max(part.Size.X, part.Size.Y, part.Size.Z) > maxSp then return false end
+    return true
 end
 
 -- Single authority on "is this a genuine freshly-spawned hazard". A stale tag
@@ -1581,7 +1593,13 @@ function PreFreeze.hold(myRoot, hardRelease)
                     local nearRoot = rootPos
                         and (part.Position - rootPos).Magnitude
                             <= CONFIG.PreFreezeRadius + part.Size.Magnitude + 16
-                    if nearRoot then
+                    -- Map/world geometry and the floor under the player's feet
+                    -- are never handed to the loose ghost on release: they go
+                    -- straight back to solid original collision.
+                    local keepGhost = nearRoot
+                        and not isMapPart(part)
+                        and not (rootPos and isStandingSupport(part, rootPos))
+                    if keepGhost then
                         if not looseGhosted[part] then
                             looseGhosted[part] = {
                                 collide = rec.collide, touch = rec.touch, lastSeen = now,
@@ -1934,7 +1952,7 @@ end
 -- Single ghost writer for the loose/targeted part guard: record original
 -- collision on first ghost, keep the record's lastSeen fresh while the part is
 -- still a threat, and only write when the engine currently shows it solid.
-local function ghostLoosePart(part, now, bodyChecked)
+local function ghostLoosePart(part, now, bodyChecked, measuredSpeed)
     -- anchored geometry is a wall/floor by definition, never fling debris and
     -- NEVER ghosted (that turned real map geometry into local noclip)
     if part.Anchored then return end
@@ -1945,11 +1963,36 @@ local function ghostLoosePart(part, now, bodyChecked)
     -- even when the caller passed bodyChecked: query filters can trail a fresh
     -- respawn and ghosting a rig collider drops a player through the floor
     if underHumanoid(part) then return end
+    -- Map geometry is the floor, walls and map props, not fling debris. It may
+    -- only be ghosted at real attack speed (Super Ring ~1000 studs/s); slow or
+    -- resting map parts stay solid, which is what stops the guard from turning
+    -- the room you stand in into local noclip.
+    if isMapPart(part) then
+        local minSp = CONFIG.MapGhostMinSpeed
+        local min2 = minSp * minSp
+        local fast = (measuredSpeed or 0) >= minSp
+        if not fast then
+            local lv = part.AssemblyLinearVelocity
+            if lv:Dot(lv) >= min2 then fast = true end
+        end
+        if not fast then
+            local av = part.AssemblyAngularVelocity
+            local lever = math.max(part.Size.Magnitude * 0.35, 0.5)
+            if av:Dot(av) * lever * lever >= min2 then fast = true end
+        end
+        if not fast then
+            if looseGhosted[part] then unGhostStoppedPart(part) end
+            return
+        end
+    end
     local rec = looseGhosted[part]
     if not rec then
-        rec = {collide = part.CanCollide, touch = part.CanTouch, lastSeen = now}
+        rec = {collide = part.CanCollide, touch = part.CanTouch, lastSeen = now,
+            speed = measuredSpeed}
         looseGhosted[part] = rec
         looseGhostedNum = looseGhostedNum + 1
+    elseif measuredSpeed then
+        rec.speed = measuredSpeed
     end
     rec.lastSeen = now
     if part.CanCollide or part.CanTouch then
@@ -1970,18 +2013,24 @@ local function scanLooseParts(myChar, myRoot)
             -- anchored parts cannot be flung; never keep them ghosted (that
             -- was the noclip-through-an-anchored-thing bug)
             table.insert(expired, part)
+        elseif isMapPart(part) and (rec.speed or math.huge) < CONFIG.MapGhostMinSpeed then
+            -- A map part that fell below attack speed is solid world again,
+            -- immediately: no waiting on the expiry timer while the player is
+            -- standing on or walking into it.
+            table.insert(expired, part)
         elseif (now - rec.lastSeen) > CONFIG.LooseGhostExpire then
             -- map geometry resting at walking speed is floor/wall/stair, not
             -- debris: it must go solid again even right against the player.
             -- Keeping unanchored house parts ghosted dropped the character
             -- through the floor to the map ground, head sticking out.
             local slowMap = false
-            if isMapPart(part) then
+            if isMapPart(part) or isStandingSupport(part, myRoot.Position) then
                 local okV, v2 = pcall(function()
                     local lv = part.AssemblyLinearVelocity
                     return lv:Dot(lv)
                 end)
-                local ms = CONFIG.GhostAllMaxSpeedForSupport
+                local ms = isMapPart(part) and CONFIG.MapGhostMinSpeed
+                    or CONFIG.GhostAllMaxSpeedForSupport
                 slowMap = okV and v2 < ms * ms
             end
             if slowMap then
@@ -2218,6 +2267,8 @@ local function scanLooseParts(myChar, myRoot)
             end
             local speed = math.max(contactSpeed, propSpinSpeed, dispSpeed)
             if speed > looseMaxSpeed then looseMaxSpeed = speed end
+            local ghostRec = looseGhosted[part]
+            if ghostRec then ghostRec.speed = speed end
             -- only horizontal/upward driven speed, spin or displacement counts
             -- as a fast ATTACK; straight vertical debris fall does not suspend
             -- storm stand-down
@@ -2266,7 +2317,7 @@ local function scanLooseParts(myChar, myRoot)
                 or (speed > closeSpeed
                     and surfaceDist < closeDist))
             if shouldGhost then
-                ghostLoosePart(part, now)
+                ghostLoosePart(part, now, true, speed)
             end
 
             -- freeze-pin fast path: only freshly spawned HAZARDS near YOU may
@@ -2640,22 +2691,6 @@ local function queueSpearCandidate(inst)
     end
 end
 
-local function isStandingSupport(part, rootPos)
-    local pp = part.Position
-    local dx, dz = pp.X - rootPos.X, pp.Z - rootPos.Z
-    local rad = math.max(part.Size.X, part.Size.Z) * 0.5 + 2.5
-    if dx * dx + dz * dz > rad * rad then return false end
-    local topY = pp.Y + part.Size.Y * 0.5
-    local below = rootPos.Y - topY
-    if below < -0.5 or below > 6 then return false end
-    local maxSp = CONFIG.GhostAllMaxSpeedForSupport
-    local lv = part.AssemblyLinearVelocity
-    if lv:Dot(lv) > maxSp * maxSp then return false end
-    local av = part.AssemblyAngularVelocity
-    if av.Magnitude * math.max(part.Size.X, part.Size.Y, part.Size.Z) > maxSp then return false end
-    return true
-end
-
 -- Register a threat in the every-frame hot watch. Bounded by PreFreezeHotLimit;
 -- once a part is in here it is re-asserted non-collide before physics every
 -- frame until PreFreezeHotHold passes without a fresh threat sighting.
@@ -2681,145 +2716,17 @@ end
 -- (unGhostStoppedPart below does the write). Anchored parts are never ghosted.
 
 
--- Tight every-frame shield query: UNANCHORED parts only, around the root.
--- Any unanchored part inside the small box is ghosted immediately unless it
--- is slow map geometry / the standing support under your feet, and marked hot
--- so the hot watch below re-asserts its collision every frame. Anchored parts
--- are skipped outright: anchored geometry is map, never noclip.
-function PreFreeze.shieldNear(myRoot, now, rootPos)
-    if not PreFreeze.paramsShield then
-        PreFreeze.paramsShield = OverlapParams.new()
-        PreFreeze.paramsShield.FilterType = Enum.RaycastFilterType.Exclude
-        PreFreeze.paramsShield.MaxParts = CONFIG.PreFreezeShieldMaxParts
-        PreFreeze.shieldFilterVersion = -1
-    end
-    if PreFreeze.shieldFilterVersion ~= queryFilterVersion then
-        PreFreeze.shieldFilterVersion = queryFilterVersion
-        PreFreeze.paramsShield.FilterDescendantsInstances = queryFilterChars
-    end
-    local half = CONFIG.PreFreezeShieldRadius
-    local box = Vector3.new(half * 2, CONFIG.PreFreezeShieldHeight * 2, half * 2)
-    local ok, list = pcall(function()
-        return workspace:GetPartBoundsInBox(myRoot.CFrame, box, PreFreeze.paramsShield)
-    end)
-    if not ok or type(list) ~= "table" then return end
-    if #list >= CONFIG.PreFreezeShieldMaxParts then
-        -- Saturated query: also sweep a tight core box so the parts closest to
-        -- the character are never crowded out by the query's MaxParts cap.
-        if not PreFreeze.paramsCore then
-            PreFreeze.paramsCore = OverlapParams.new()
-            PreFreeze.paramsCore.FilterType = Enum.RaycastFilterType.Exclude
-            PreFreeze.paramsCore.MaxParts = 64
-            PreFreeze.coreFilterVersion = -1
-        end
-        if PreFreeze.coreFilterVersion ~= queryFilterVersion then
-            PreFreeze.coreFilterVersion = queryFilterVersion
-            PreFreeze.paramsCore.FilterDescendantsInstances = queryFilterChars
-        end
-        local coreHalf = half * 0.5
-        local okC, core = pcall(function()
-            return workspace:GetPartBoundsInBox(myRoot.CFrame,
-                Vector3.new(coreHalf * 2, CONFIG.PreFreezeShieldHeight, coreHalf * 2),
-                PreFreeze.paramsCore)
-        end)
-        if okC and type(core) == "table" then
-            local merged = {}
-            local seen = {}
-            for i = 1, #core do
-                local c = core[i]
-                if not seen[c] then
-                    seen[c] = true
-                    merged[#merged + 1] = c
-                end
-            end
-            for i = 1, #list do
-                local c = list[i]
-                if not seen[c] then
-                    seen[c] = true
-                    merged[#merged + 1] = c
-                end
-            end
-            list = merged
-        end
-    end
-    local fastSpeed = CONFIG.PreFreezeShieldFastSpeed
-    local fastSpeed2 = fastSpeed * fastSpeed
-    for i = 1, #list do
-        local part = list[i]
-        if part.Parent and part.Anchored then
-            -- anchored geometry is never ghosted; heal any stale ghost now
-            if looseGhosted[part] then unGhostStoppedPart(part) end
-        elseif part.Parent and not PreFreeze.frozen[part] and not underHumanoid(part) then
-            -- Every unanchored part gets a speed test every frame, map debris
-            -- included. Super Ring drives map debris at 1000 studs/s; leaving
-            -- map parts solid here let a ring part cross the shield unseen.
-            local lv = part.AssemblyLinearVelocity
-            local speed2 = lv.X * lv.X + lv.Y * lv.Y + lv.Z * lv.Z
-            local fast = speed2 > fastSpeed2
-            local pp = part.Position
-            local prev = PreFreeze.shieldPrev[part]
-            if prev then
-                local dt = now - prev.at
-                if not fast and dt > 0.0005 and dt < 0.25 then
-                    local ddx, ddy, ddz = pp.X - prev.x, pp.Y - prev.y, pp.Z - prev.z
-                    local limit = fastSpeed * dt
-                    if ddx * ddx + ddy * ddy + ddz * ddz > limit * limit then
-                        fast = true
-                    end
-                end
-                prev.x, prev.y, prev.z, prev.at = pp.X, pp.Y, pp.Z, now
-            else
-                PreFreeze.shieldPrev[part] = {x = pp.X, y = pp.Y, z = pp.Z, at = now}
-            end
-            if not fast then
-                local dx, dy, dz = pp.X - rootPos.X, pp.Y - rootPos.Y, pp.Z - rootPos.Z
-                if dx * dx + dy * dy + dz * dz < 196 then
-                    local av = part.AssemblyAngularVelocity
-                    if av.Magnitude * math.max(part.Size.Magnitude * 0.35, 0.5) > fastSpeed then
-                        fast = true
-                    end
-                end
-            end
-            local keepSolid = false
-            if not fast then
-                if isMapPart(part) then
-                    keepSolid = true
-                else
-                    keepSolid = isStandingSupport(part, rootPos)
-                end
-            end
-            if keepSolid then
-                if PreFreeze.hot[part] then
-                    PreFreeze.hot[part] = nil
-                    PreFreeze.hotNum = math.max(0, PreFreeze.hotNum - 1)
-                end
-                if looseGhosted[part] then unGhostStoppedPart(part) end
-            else
-                local g = looseGhosted[part]
-                if g and not part.CanCollide and not part.CanTouch then
-                    g.lastSeen = now
-                else
-                    ghostLoosePart(part, now, true)
-                end
-                PreFreeze.markHot(part, now)
-            end
-        end
-    end
-end
-
 -- Every-frame shield, run from PreFreeze.step before physics. Two bounded
 -- passes over UNANCHORED parts only:
 --   1. frozen parts: re-anchor if an owner write flipped Anchored off, and
 --      re-assert non-collide (a replicated CanCollide=true from the attacker
 --      must never stand for even one physics frame);
---   2. hot watch: every part the near shield/scan/queue flagged is
+--   2. hot watch: every part a scan, queue or threat check flagged is
 --      re-asserted non-collide every frame while it is close. Parts that turn
 --      Anchored are dropped and restored solid.
+-- No spatial query runs here: moving parts are found by the spear watch every
+-- frame and by the bounded pre-freeze scan; resting props are left solid.
 function PreFreeze.shield(myRoot, now)
-    local rootPos = myRoot.Position
-    local tNear = os.clock()
-    PreFreeze.shieldNear(myRoot, now, rootPos)
-    mark("preNear", tNear)
     local tHot = os.clock()
     local frozenCount = 0
     for part, rec in pairs(PreFreeze.frozen) do
@@ -2960,20 +2867,31 @@ function PreFreeze.threat(part, rootPos, charSet, now)
             vx, vy, vz = dvx, dvy, dvz
         end
     end
+    local sp2 = vx * vx + vy * vy + vz * vz
+    local lever = math.max(part.Size.Magnitude * 0.35, 0.5)
+    local speedEst = math.sqrt(sp2)
+    -- Map parts are the solid world: only a real attack-speed drive makes one
+    -- a pre-freeze/ghost target. Slow collapse, sliding props and physics
+    -- jitter stay solid so floors and walls never become local noclip.
+    if isMapPart(part) then
+        local av = part.AssemblyAngularVelocity
+        local rim = av.Magnitude * lever
+        if rim > speedEst then speedEst = rim end
+        if speedEst < CONFIG.MapGhostMinSpeed then return nil end
+    end
     local hit, prio = PreFreeze.wouldHit(part, px, py, pz, vx, vy, vz, rootPos)
-    if hit then return prio end
+    if hit then return prio, speedEst end
     -- Fast tangential movers (a ring orbiting us, a part swinging past) never
     -- close on the root line, so collision-course prediction alone misses
     -- them. Inside the freeze radius any unanchored part moving at attack
     -- speed is treated as a threat and ghosted on sight.
-    local sp2 = vx * vx + vy * vy + vz * vz
     local fastGhost = CONFIG.PreFreezeFastGhostSpeed
-    if sp2 >= fastGhost * fastGhost then
+    if sp2 >= fastGhost * fastGhost or speedEst >= fastGhost then
         local halfDiag = part.Size.Magnitude * 0.5
         local reach = CONFIG.PreFreezeRadius + halfDiag
         local rx, ry, rz = px - rootPos.X, py - rootPos.Y, pz - rootPos.Z
         if rx * rx + ry * ry + rz * rz <= reach * reach then
-            return CONFIG.PreFreezeHorizon
+            return CONFIG.PreFreezeHorizon, speedEst
         end
     end
     return nil
@@ -3015,14 +2933,14 @@ function PreFreeze.scan(myRoot, now, charSet)
             if not seen[part] then
                 seen[part] = true
                 if part.Parent and not part.Anchored then
-                    local prio = PreFreeze.threat(part, rootPos, charSet, now)
+                    local prio, spd = PreFreeze.threat(part, rootPos, charSet, now)
                     if prio then
                         threats[#threats + 1] = {part, prio}
                         -- ghost NOW, before the pin budget is even consulted:
                         -- a threatening part is non-collide on this client
                         -- from the scan that saw it, pin or no pin
                         PreFreeze.markHot(part, now)
-                        ghostLoosePart(part, now, true)
+                        ghostLoosePart(part, now, true, spd)
                     end
                 end
             end
@@ -3052,11 +2970,11 @@ function PreFreeze.scan(myRoot, now, charSet)
                 if not seen[part] then
                     seen[part] = true
                     if part.Parent and not part.Anchored then
-                        local prio = PreFreeze.threat(part, rootPos, charSet, now)
+                        local prio, spd = PreFreeze.threat(part, rootPos, charSet, now)
                         if prio then
                             threats[#threats + 1] = {part, prio}
                             PreFreeze.markHot(part, now)
-                            ghostLoosePart(part, now, true)
+                            ghostLoosePart(part, now, true, spd)
                         end
                     end
                 end
@@ -3097,10 +3015,10 @@ function PreFreeze.step(myChar, myRoot)
         for i = 1, #PreFreeze.newQueue do
             local part = PreFreeze.newQueue[i]
             if part.Parent and not part.Anchored and not PreFreeze.frozen[part] then
-                local prio = PreFreeze.threat(part, rootPos, charSet, now)
+                local prio, spd = PreFreeze.threat(part, rootPos, charSet, now)
                 if prio then
                     PreFreeze.markHot(part, now)
-                    ghostLoosePart(part, now, true)
+                    ghostLoosePart(part, now, true, spd)
                     if budget > 0 and PreFreeze.frozenNum < CONFIG.PreFreezeMaxParts then
                         budget = budget - 1
                         PreFreeze.tryPin(part, now, charSet)
@@ -3345,7 +3263,11 @@ local function spearStep(myChar, myRoot)
     for part, rec in pairs(spearWatch) do
         if not part.Parent then
             spearWatch[part] = nil
-        elseif part.Anchored or ghosted[part] then
+        elseif part.Anchored then
+            -- anchored geometry is world geometry now: restore solid at once
+            if looseGhosted[part] then unGhostStoppedPart(part) end
+            spearWatch[part] = nil
+        elseif ghosted[part] then
             spearWatch[part] = nil
         elseif (now - rec.seen) > 1.5 then
             spearWatch[part] = nil
@@ -3403,7 +3325,7 @@ local function spearStep(myChar, myRoot)
             end
             if movingThreat then
                 local g0 = os.clock()
-                ghostLoosePart(part, now, true)
+                ghostLoosePart(part, now, true, math.max(speed, spinSpeed))
                 ghostTime = ghostTime + (os.clock() - g0)
                 anyThreat = true
                 if speed >= CONFIG.FastThreatSpeed or spinSpeed >= CONFIG.FastThreatSpeed then
