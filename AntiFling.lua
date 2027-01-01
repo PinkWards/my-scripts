@@ -189,7 +189,6 @@ local CONFIG = {
     PreFreezeHotLimit = 320,      -- max parts re-asserted non-collide every frame (hot watch)
     PreFreezeHotHold = 1.2,       -- seconds a threat stays in the every-frame hot watch
     PreFreezeFastGhostSpeed = 110, -- any unanchored part this fast inside PreFreezeRadius is ghosted on sight
-    MapGhostMinSpeed = 120,       -- map parts below this speed are NEVER ghosted (keeps floors/walls solid)
 
     -- storm mode: a disaster (tornado, earthquake, volcano) unanchors the map
     -- and turns a handful of props into hundreds. Two systems then dominate
@@ -271,6 +270,8 @@ local CONFIG = {
     GhostAllRefresh = 0.06,      -- seconds between near-box refreshes (near list only)
     GhostAllContactMargin = 4.5, -- studs outside the part surface: ghost before touch
     GhostAllMaxSpeedForSupport = 4, -- support stays solid below this speed (studs/s)
+    GhostAllMinSupportSpan = 6,    -- floor/ramp must be at least this wide to count
+                                   -- as standing support; smaller props always ghost
 
     -- tpua / disaster follower stop guard: Infinite Yield's `tpua <player>`
     -- (and custom variants) put a BodyPosition / velocity / CFrame driver on
@@ -783,13 +784,24 @@ local function isMapPart(part)
 end
 
 local function isStandingSupport(part, rootPos)
-    local pp = part.Position
-    local dx, dz = pp.X - rootPos.X, pp.Z - rootPos.Z
-    local rad = math.max(part.Size.X, part.Size.Z) * 0.5 + 2.5
-    if dx * dx + dz * dz > rad * rad then return false end
-    local topY = pp.Y + part.Size.Y * 0.5
-    local below = rootPos.Y - topY
-    if below < -0.5 or below > 6 then return false end
+    -- A floor or ramp that is actually under the character's feet must stay
+    -- solid or the player drops through it. Use the part's own frame so tilted
+    -- ramps count by their real top surface: a world-axis top check put the
+    -- support too low on a slope and ghosted the ramp mid-climb. Near-vertical
+    -- parts (walls, signs) never count as standing support.
+    local cf = part.CFrame
+    local upY = cf.UpVector.Y
+    -- Near-vertical parts (walls, signs, fences) never hold a player up. Only
+    -- a real floor or ramp with a wide footprint qualifies: a small prop that
+    -- happens to sit under the feet must stay ghosted, not become a solid
+    -- pedestal the attacker can shove into the player.
+    if upY <= 0.5 then return false end
+    local sx, sy, sz = part.Size.X * 0.5, part.Size.Y * 0.5, part.Size.Z * 0.5
+    if math.max(part.Size.X, part.Size.Z) < CONFIG.GhostAllMinSupportSpan then return false end
+    local lp = cf:PointToObjectSpace(rootPos)
+    if math.abs(lp.X) > sx + 2.5 or math.abs(lp.Z) > sz + 2.5 then return false end
+    local above = (lp.Y - sy) * upY
+    if above < -0.5 or above > 6 then return false end
     local maxSp = CONFIG.GhostAllMaxSpeedForSupport
     local lv = part.AssemblyLinearVelocity
     if lv:Dot(lv) > maxSp * maxSp then return false end
@@ -1963,28 +1975,10 @@ local function ghostLoosePart(part, now, bodyChecked, measuredSpeed)
     -- even when the caller passed bodyChecked: query filters can trail a fresh
     -- respawn and ghosting a rig collider drops a player through the floor
     if underHumanoid(part) then return end
-    -- Map geometry is the floor, walls and map props, not fling debris. It may
-    -- only be ghosted at real attack speed (Super Ring ~1000 studs/s); slow or
-    -- resting map parts stay solid, which is what stops the guard from turning
-    -- the room you stand in into local noclip.
-    if isMapPart(part) then
-        local minSp = CONFIG.MapGhostMinSpeed
-        local min2 = minSp * minSp
-        local fast = (measuredSpeed or 0) >= minSp
-        if not fast then
-            local lv = part.AssemblyLinearVelocity
-            if lv:Dot(lv) >= min2 then fast = true end
-        end
-        if not fast then
-            local av = part.AssemblyAngularVelocity
-            local lever = math.max(part.Size.Magnitude * 0.35, 0.5)
-            if av:Dot(av) * lever * lever >= min2 then fast = true end
-        end
-        if not fast then
-            if looseGhosted[part] then unGhostStoppedPart(part) end
-            return
-        end
-    end
+    -- All unanchored parts near the player are ghosted: map props, debris,
+    -- driven Super Ring parts, spawned hazards. Anchored geometry is the solid
+    -- world and is handled above; the one slow floor part under the feet is
+    -- protected by the near watch (isStandingSupport) before this is called.
     local rec = looseGhosted[part]
     if not rec then
         rec = {collide = part.CanCollide, touch = part.CanTouch, lastSeen = now,
@@ -2013,24 +2007,18 @@ local function scanLooseParts(myChar, myRoot)
             -- anchored parts cannot be flung; never keep them ghosted (that
             -- was the noclip-through-an-anchored-thing bug)
             table.insert(expired, part)
-        elseif isMapPart(part) and (rec.speed or math.huge) < CONFIG.MapGhostMinSpeed then
-            -- A map part that fell below attack speed is solid world again,
-            -- immediately: no waiting on the expiry timer while the player is
-            -- standing on or walking into it.
-            table.insert(expired, part)
         elseif (now - rec.lastSeen) > CONFIG.LooseGhostExpire then
-            -- map geometry resting at walking speed is floor/wall/stair, not
-            -- debris: it must go solid again even right against the player.
-            -- Keeping unanchored house parts ghosted dropped the character
-            -- through the floor to the map ground, head sticking out.
+            -- once out of the near watch, slow parts go back to solid world.
+            -- Map ground under the player's feet is restored immediately by
+            -- the near loop; here the expiry timer only fires after the part
+            -- has been left behind.
             local slowMap = false
             if isMapPart(part) or isStandingSupport(part, myRoot.Position) then
                 local okV, v2 = pcall(function()
                     local lv = part.AssemblyLinearVelocity
                     return lv:Dot(lv)
                 end)
-                local ms = isMapPart(part) and CONFIG.MapGhostMinSpeed
-                    or CONFIG.GhostAllMaxSpeedForSupport
+                local ms = CONFIG.GhostAllMaxSpeedForSupport
                 slowMap = okV and v2 < ms * ms
             end
             if slowMap then
@@ -2680,6 +2668,8 @@ local spearNewQueue = {}
 
 local speckNearParams = nil
 local speckNearFilterVersion = -1
+local speckCoreParams = nil
+local speckCoreFilterVersion = -1
 
 local function queueSpearCandidate(inst)
     if not CONFIG.SpearGuard and not CONFIG.GhostAllUnanchored then return end
@@ -2870,15 +2860,12 @@ function PreFreeze.threat(part, rootPos, charSet, now)
     local sp2 = vx * vx + vy * vy + vz * vz
     local lever = math.max(part.Size.Magnitude * 0.35, 0.5)
     local speedEst = math.sqrt(sp2)
-    -- Map parts are the solid world: only a real attack-speed drive makes one
-    -- a pre-freeze/ghost target. Slow collapse, sliding props and physics
-    -- jitter stay solid so floors and walls never become local noclip.
-    if isMapPart(part) then
-        local av = part.AssemblyAngularVelocity
-        local rim = av.Magnitude * lever
-        if rim > speedEst then speedEst = rim end
-        if speedEst < CONFIG.MapGhostMinSpeed then return nil end
-    end
+    -- Map parts are included at every speed now: a slow prop driven into the
+    -- player is a threat too, and the near watch already ghosts every unanchored
+    -- part in reach. Pinning stays blocked for map parts in tryPin.
+    local av = part.AssemblyAngularVelocity
+    local rim = av.Magnitude * lever
+    if rim > speedEst then speedEst = rim end
     local hit, prio = PreFreeze.wouldHit(part, px, py, pz, vx, vy, vz, rootPos)
     if hit then return prio, speedEst end
     -- Fast tangential movers (a ring orbiting us, a part swinging past) never
@@ -3150,18 +3137,30 @@ local function spearStep(myChar, myRoot)
                 local ddx, ddy, ddz = pp.X - myX, pp.Y - myY, pp.Z - myZ
                 if math.abs(ddy) <= hh and (ddx * ddx + ddz * ddz) <= hr2 then
                     if addSpearWatch(part, now) then
-                        -- a part that is already driven at speed gets ghosted on
-                        -- this frame: waiting one more sample to measure
-                        -- displacement lets a 1000 studs/s part cross 15 studs and
-                        -- hit before the second sample can see it move
-                        local lv = part.AssemblyLinearVelocity
-                        if lv:Dot(lv) >= CONFIG.SpearMinSpeed * CONFIG.SpearMinSpeed then
+                        -- EVERY unanchored part that arrives inside contact
+                        -- range is ghosted on this frame, before physics --
+                        -- no speed requirement, no waiting on the 0.06 s near
+                        -- query refresh. The slow floor under the feet is the
+                        -- one exception that stays solid.
+                        local halfDiag = part.Size.Magnitude * 0.5
+                        local surfDist = math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz) - halfDiag
+                        if surfDist <= CONFIG.GhostAllContactMargin
+                            and not isStandingSupport(part, myPos) then
                             ghostLoosePart(part, now, true)
                         else
-                            local av = part.AssemblyAngularVelocity
-                            if av.Magnitude * math.max(part.Size.Magnitude * 0.35, 0.5)
-                                >= CONFIG.SpearMinSpeed then
+                            -- a part that is already driven at speed gets
+                            -- ghosted on this frame too: waiting one more
+                            -- sample lets a 1000 studs/s part cross 15 studs
+                            -- and hit before the second sample can see it move
+                            local lv = part.AssemblyLinearVelocity
+                            if lv:Dot(lv) >= CONFIG.SpearMinSpeed * CONFIG.SpearMinSpeed then
                                 ghostLoosePart(part, now, true)
+                            else
+                                local av = part.AssemblyAngularVelocity
+                                if av.Magnitude * math.max(part.Size.Magnitude * 0.35, 0.5)
+                                    >= CONFIG.SpearMinSpeed then
+                                    ghostLoosePart(part, now, true)
+                                end
                             end
                         end
                     end
@@ -3181,12 +3180,20 @@ local function spearStep(myChar, myRoot)
         if not speckNearParams then
             speckNearParams = OverlapParams.new()
             speckNearParams.FilterType = Enum.RaycastFilterType.Exclude
-            speckNearParams.MaxParts = 64
+            speckNearParams.MaxParts = 128
             speckNearFilterVersion = -1
+            speckCoreParams = OverlapParams.new()
+            speckCoreParams.FilterType = Enum.RaycastFilterType.Exclude
+            speckCoreParams.MaxParts = 64
+            speckCoreFilterVersion = -1
         end
         if speckNearFilterVersion ~= queryFilterVersion then
             speckNearFilterVersion = queryFilterVersion
             speckNearParams.FilterDescendantsInstances = queryFilterChars
+        end
+        if speckCoreFilterVersion ~= queryFilterVersion then
+            speckCoreFilterVersion = queryFilterVersion
+            speckCoreParams.FilterDescendantsInstances = queryFilterChars
         end
         local okN, nearFresh = pcall(function()
             return workspace:GetPartBoundsInBox(myRoot.CFrame,
@@ -3200,6 +3207,27 @@ local function spearStep(myChar, myRoot)
                 if part.Parent and not part.Anchored and not ghosted[part]
                     and not underHumanoid(part) then
                     freshNear[part] = part.Size.Magnitude * 0.5
+                end
+            end
+            -- The query returns anchored geometry too, and a cluttered house
+            -- or debris field can fill MaxParts before every unanchored part
+            -- near the player is listed. When saturated, sweep a tight core
+            -- box so the parts closest to the character are never crowded out.
+            if #nearFresh >= speckNearParams.MaxParts then
+                local coreR = CONFIG.GhostAllRadius * 0.6
+                local coreH = CONFIG.GhostAllHeight * 0.6
+                local okC, coreFresh = pcall(function()
+                    return workspace:GetPartBoundsInBox(myRoot.CFrame,
+                        Vector3.new(coreR * 2, coreH * 2, coreR * 2), speckCoreParams)
+                end)
+                if okC and type(coreFresh) == "table" then
+                    for i = 1, #coreFresh do
+                        local part = coreFresh[i]
+                        if part.Parent and not part.Anchored and not ghosted[part]
+                            and not underHumanoid(part) then
+                            freshNear[part] = part.Size.Magnitude * 0.5
+                        end
+                    end
                 end
             end
         end
@@ -3218,20 +3246,21 @@ local function spearStep(myChar, myRoot)
             else
                 local g = looseGhosted[part]
                 if g then
-                    -- a slow map part near us must be solid floor/wall again;
-                    -- restore immediately instead of waiting for expiry
-                    local slowMap = false
-                    if isMapPart(part) then
-                        local lv = part.AssemblyLinearVelocity
-                        local ms = CONFIG.GhostAllMaxSpeedForSupport
-                        slowMap = lv:Dot(lv) < ms * ms
-                    end
-                    if slowMap then
+                    -- the slow floor slab under the player's feet is the only
+                    -- unanchored thing allowed back to solid while close; it
+                    -- must never be a ghost hole to fall through
+                    if isStandingSupport(part, rootPos) then
                         looseGhosted[part] = nil
                         looseGhostedNum = math.max(0, looseGhostedNum - 1)
                         pcall(writeCollide, part, g.collide, g.touch)
                     else
                         g.lastSeen = now
+                        -- an attacker-owned part that re-writes CanCollide=true
+                        -- every heartbeat must not stay solid for a physics
+                        -- frame while it sits inside ghost range
+                        if part.CanCollide or part.CanTouch then
+                            pcall(writeNoCollide, part)
+                        end
                     end
                 else
                     local pp = part.Position
@@ -3239,12 +3268,12 @@ local function spearStep(myChar, myRoot)
                     local centerDist = math.sqrt(rx * rx + ry * ry + rz * rz)
                     local surfaceDist = centerDist - halfDiag
                     if surfaceDist <= CONFIG.GhostAllContactMargin then
-                        local lv = part.AssemblyLinearVelocity
-                        local speed2 = lv:Dot(lv)
-                        local ms = CONFIG.GhostAllMaxSpeedForSupport
-                        -- slow map geometry is the house you walk in, not
-                        -- fling debris: never ghost it while it is slow
-                        if not (speed2 < ms * ms and (isMapPart(part) or isStandingSupport(part, rootPos))) then
+                        -- ALL unanchored geometry near the player is ghosted:
+                        -- map props, signs, paths, debris, spawned hazards,
+                        -- driven parts. The only exception is the slow floor
+                        -- currently supporting the character (isStandingSupport),
+                        -- which stays solid so the player never falls through.
+                        if not isStandingSupport(part, rootPos) then
                             ghostLoosePart(part, now, true)
                         end
                     end
