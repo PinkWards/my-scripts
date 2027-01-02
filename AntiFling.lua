@@ -1271,26 +1271,19 @@ local function buildCharSet()
     return charSet
 end
 
--- Cache-free authority on "does this part belong to somebody's body".
--- The set above is a 0.5 s snapshot of os.clock(), which on Windows is CPU
--- time and can trail wall time badly on a loaded client. A rig that spawned
--- inside that window is missing from the set, and in a place like Natural
--- Disaster Survival somebody respawns every few seconds -- the fresh body then
--- looked like loose debris and the whole assembly got pinned: one or two
--- players visibly frozen at a spot while they kept walking (user report).
--- A model with a Humanoid cannot be stale.
-local modelHumanoidCache = setmetatable({}, {__mode = "k"})
-local function modelHasHumanoid(model)
-    -- Only cache TRUE. A freshly spawned character can have its parts
-    -- (notably the engine's CollisionPart) parented before its Humanoid; a
-    -- cached false then stuck forever and let the loose/spear guard ghost the
-    -- player's own collider -> respawn fell through the floor. Cache miss
-    -- while there is no Humanoid is cheap (one ClassName lookup).
-    if modelHumanoidCache[model] == true then
+-- Authority on "does this part belong to a player's body". The set above is a
+-- 0.5 s snapshot and the old check treated ANY Model with a Humanoid as a
+-- player rig -- an attacker's spawned model kept every world guard off its
+-- parts for free. Only a model that Players:GetPlayerFromCharacter resolves
+-- to a real player character earns the rig skip.
+local modelPlayerCache = setmetatable({}, {__mode = "k"})
+local function modelIsPlayerCharacter(model)
+    -- Cache only TRUE: false can flip when a character is assigned/respawned.
+    if modelPlayerCache[model] == true then
         return true
     end
-    local v = model:FindFirstChildOfClass("Humanoid") ~= nil
-    if v then modelHumanoidCache[model] = true end
+    local v = Players:GetPlayerFromCharacter(model) ~= nil
+    if v then modelPlayerCache[model] = true end
     return v
 end
 
@@ -1298,7 +1291,7 @@ local partHumanoidParent = setmetatable({}, {__mode = "k"})
 local partHumanoidVal = setmetatable({}, {__mode = "k"})
 
 local function forgetHumanoidCaches()
-    modelHumanoidCache = setmetatable({}, {__mode = "k"})
+    modelPlayerCache = setmetatable({}, {__mode = "k"})
     partHumanoidParent = setmetatable({}, {__mode = "k"})
     partHumanoidVal = setmetatable({}, {__mode = "k"})
 end
@@ -1311,13 +1304,14 @@ local function underHumanoid(part)
     local anc = par
     local result = false
     while anc and anc ~= workspace do
-        if anc:IsA("Model") and modelHasHumanoid(anc) then
+        if anc:IsA("Model") and modelIsPlayerCharacter(anc) then
             result = true
             break
         end
         anc = anc.Parent
     end
-    -- Cache only TRUE: false can flip the moment a Humanoid is parented in.
+    -- Cache only TRUE: false can flip the moment the model becomes a player
+    -- character.
     if result then
         partHumanoidParent[part] = par
         partHumanoidVal[part] = true
@@ -1330,12 +1324,12 @@ end
 
 local function isCharDescendant(part, charSet)
     local anc = part.Parent
-    -- stop at workspace: workspace:IsA("Model") is true and looking for a
-    -- Humanoid on it on every loose part in every scan was pure engine-call
-    -- overhead in a debris field
+    -- stop at workspace: workspace:IsA("Model") is true and probing it on
+    -- every loose part in every scan was pure engine-call overhead in a
+    -- debris field
     while anc and anc ~= workspace do
         if charSet[anc] then return true end
-        if anc:IsA("Model") and anc:FindFirstChildOfClass("Humanoid") then return true end
+        if anc:IsA("Model") and modelIsPlayerCharacter(anc) then return true end
         anc = anc.Parent
     end
     return false
@@ -1534,7 +1528,7 @@ local stopLockUntil = 0   -- active stop box window after a stop
 -- New unanchored parts spawned during play (volcano/lava blocks, avalanche
 -- snow, acid rain droplets, tpua-spawned blocks) are queued as hazard
 -- candidates and marked after two heartbeats ONLY if they are still
--- unanchored, still hazard-sized and not under a Humanoid. The tiny delay
+-- unanchored, still hazard-sized and not under a player character. The tiny delay
 -- stops a map/prop loader that parents parts unanchored for a frame from
 -- misclassifying map geometry as a hazard; it is invisible for hazards.
 -- Existing map pieces were already in the workspace anchored and are
@@ -2373,9 +2367,11 @@ local function ghostLoosePart(part, now, bodyChecked, measuredSpeed)
     -- never ghost ANY part of our own rig (CollisionPart is the only collider
     -- in this game; disabling it drops us through the spawn platform)
     if player.Character and part:IsDescendantOf(player.Character) then return end
-    -- every character rig belongs to a player, never to the loose-part guard,
-    -- even when the caller passed bodyChecked: query filters can trail a fresh
-    -- respawn and ghosting a rig collider drops a player through the floor
+    -- real player character rigs belong to the player-ghost system, never to
+    -- the loose-part guard, even when the caller passed bodyChecked: query
+    -- filters can trail a fresh respawn and ghosting a body part messes with
+    -- the rig. Fake Models carrying a Humanoid are NOT player rigs and stay
+    -- in scope for every world guard.
     if underHumanoid(part) then return end
     -- All unanchored parts near the player are ghosted: map props, debris,
     -- driven Super Ring parts, spawned hazards. Anchored geometry is the solid
@@ -2526,7 +2522,7 @@ local function scanLooseParts(myChar, myRoot)
         -- ghosted parts include player rigs; a crowd of 20 standing still is
         -- 300 unanchored parts and must never read as a storm. A fresh
         -- respawn can sit outside the 0.5 s query filter, so check the
-        -- Humanoid ancestor directly instead of trusting charSet alone.
+        -- player-character ancestor directly instead of trusting charSet alone.
         if p.Parent and not Runtime.isFixedPart(p) and not ghosted[p] and not underHumanoid(p) then
             unanchoredInBox = unanchoredInBox + 1
             -- collapsing map geometry is not an attack: a disaster throwing
@@ -3328,8 +3324,8 @@ function PreFreeze.threatLess(a, b) return a[2] < b[2] end
 function PreFreeze.threat(part, rootPos, charSet, now)
     if not part.Parent or Runtime.isFixedPart(part) then return nil end
     if PreFreeze.frozen[part] or frozenParts[part] then return nil end
-    -- character rigs are NEVER ghosted, frozen or measured by this guard.
-    -- Cheap cached Humanoid ancestor test; never trust query filters alone.
+    -- real player character rigs are NEVER ghosted, frozen or measured by
+    -- this guard. Fake Models with a Humanoid are fair game.
     if underHumanoid(part) then return nil end
     -- Pin skip/cooldown/size only restrict PINNING (PreFreeze.tryPin). They
     -- must never suppress threat classification and ghosting: an attacker
